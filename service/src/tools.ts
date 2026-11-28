@@ -1,5 +1,4 @@
 // Общий набор MCP-инструментов store-combine (используется stdio и http входами).
-import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { checkImage, formatInfo } from "./core/registry.js";
@@ -31,7 +30,7 @@ export function registerTools(server: McpServer): void {
         name: z.string().optional(),
         descr: z.string().optional(),
         category: z.string().optional(),
-        env: z.record(z.string(), z.string()).optional(),
+        env: z.record(z.string(), z.string()).optional().describe("Устаревший параметр. Настройки приложения хранятся в БД."),
         ports: z.array(z.string()).optional().describe('["8080:80", "53:53/udp"]'),
         volumes: z.array(z.string()).optional().describe('["data:/var/lib/app"]'),
         arch: z.enum(["any", "arm64", "amd64", "chr", "both"]).optional().describe("требуемая архитектура: any (по умолчанию), arm64, amd64/chr, both"),
@@ -55,7 +54,7 @@ export function registerTools(server: McpServer): void {
           ? `\n\n✅ Опубликовано: ${res.commit}; стор: ${res.storeUrl}`
           : "\n\n⚠️ Изменений нет";
       } else {
-        out += "\n\n(dry-run; commit:true или publish_app для публикации)";
+        out += "\n\n(dry-run; повторите add_docker_image с commit:true для публикации)";
       }
       return text(out);
     },
@@ -76,19 +75,13 @@ export function registerTools(server: McpServer): void {
     },
     async (p) => {
       const { importCompose, loadCompose } = await import("./core/compose.js");
-      const isRemote = /^https?:\/\//.test(p.source);
       const r = await importCompose(await loadCompose(p.source), {
         name: p.name,
         arch: p.arch,
-        ...(isRemote
-          ? { allowEnvFile: false }
-          : { baseDir: path.dirname(path.resolve(p.source)) }),
       });
       let out = `apps/${r.name}/app.yaml:\n${r.files["app.yaml"]}`;
       if (r.warnings.length) out += `\n\n⚠️ Предупреждения:\n${r.warnings.map((w) => `- ${w}`).join("\n")}`;
-      if (r.secretLocalEnv.length) {
-        out += `\n\n🔒 Секреты вводятся при установке (значения НЕ в репо): ${r.secretLocalEnv.map((s) => s.split("=")[0]).join(", ")}`;
-      }
+
       if (p.commit) {
         const res = await publishApp(r.name, r.files);
         out += res.commit ? `\n\n✅ Опубликовано: ${res.commit}; стор: ${res.storeUrl}` : "\n\n⚠️ Изменений нет";
@@ -103,10 +96,11 @@ export function registerTools(server: McpServer): void {
     "publish_app",
     {
       description: "Опубликовать изменения (после ручной правки): валидация, пересборка store.yaml, push.",
-      inputSchema: { name: z.string().optional() },
+      inputSchema: { name: z.string().optional(), commit: z.boolean().optional() },
     },
-    async () => {
-      const res = await finalize("combine: publish");
+    async ({ name, commit }) => {
+      if (!commit) return text("Предпросмотр. Для публикации повторите вызов с commit:true.");
+      const res = await finalize("combine: publish", name);
       return text(res.commit ? `✅ ${res.commit}, стор: ${res.storeUrl}` : "Изменений нет");
     },
   );
@@ -116,7 +110,7 @@ export function registerTools(server: McpServer): void {
     return text(
       apps
         .map(({ dir, manifest }) => {
-          const imgs = Object.values<any>(manifest.services ?? {}).map((s) => s.image).join(", ");
+          const imgs = Object.values(manifest.services).map((s) => s.image).join(", ");
           return `- ${dir} [${manifest.category ?? "?"}] ${imgs}`;
         })
         .join("\n") || "(пусто)",
@@ -125,8 +119,9 @@ export function registerTools(server: McpServer): void {
 
   server.registerTool(
     "remove_app",
-    { description: "Удалить приложение из стора.", inputSchema: { name: z.string() } },
-    async ({ name }) => {
+    { description: "Удалить приложение из стора.", inputSchema: { name: z.string(), commit: z.boolean().optional() } },
+    async ({ name, commit }) => {
+      if (!commit) return text(`Предпросмотр удаления ${name}. Для удаления повторите вызов с commit:true.`);
       const res = await removeApp(name);
       return text(res.commit ? `✅ Удалено (${res.commit})` : "Изменений нет");
     },

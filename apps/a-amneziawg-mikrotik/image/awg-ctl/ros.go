@@ -192,22 +192,22 @@ func (c *ROSClient) SetTGNotifier(tg *TGNotifier) {
 	c.mu.Unlock()
 }
 
-// NewROSClient builds a RouterOS client initialized from environment variables.
+// NewROSClient builds a RouterOS client initialized from the local configuration.
 func NewROSClient(cfgDir string, logger *RingLogger) *ROSClient {
-	baseURL := normalizeROSBaseURL(os.Getenv("ROS_URL"))
-	user := strings.TrimSpace(os.Getenv("ROS_USER"))
-	pass := os.Getenv("ROS_PASS")
-	insecure := envOr("ROS_TLS_INSECURE", "true") == "true"
+	baseURL := normalizeROSBaseURL(configValue("ROS_URL", ""))
+	user := strings.TrimSpace(configValue("ROS_USER", ""))
+	pass := configValue("ROS_PASS", "")
+	insecure := configValue("ROS_TLS_INSECURE", "true") == "true"
 	urlErr := validateROSBaseURL(baseURL)
 
-	rawMode := strings.TrimSpace(os.Getenv("ROS_MODE"))
+	rawMode := strings.TrimSpace(configValue("ROS_MODE", ""))
 	if rawMode == "" && baseURL != "" {
 		rawMode = ROSModeManual
 	}
 	mode := normalizeROSMode(rawMode)
 
-	useBinAPI := envOr("ROS_USE_BINARY_API", "true") == "true"
-	apiTLS := envOr("ROS_API_TLS", "false") == "true"
+	useBinAPI := configValue("ROS_USE_BINARY_API", "true") == "true"
+	apiTLS := configValue("ROS_API_TLS", "false") == "true"
 	apiPort := 8728
 	if apiTLS {
 		apiPort = 8729
@@ -224,23 +224,23 @@ func NewROSClient(cfgDir string, logger *RingLogger) *ROSClient {
 		user:              user,
 		pass:              pass,
 		insecure:          insecure,
-		gatewayOverride:   normalizeROSContainerIP(os.Getenv("ROS_CONTAINER_IP")),
-		routeTable:        strings.TrimSpace(os.Getenv("ROS_ROUTE_TABLE")),
-		forwardDNS:        envOr("ROS_FORWARD_DNS", "AmneziaWGRoS"),
-		addrList:          envOr("ROS_ADDRESS_LIST", "AmneziaWGRoS"),
-		syncRoutes:        envOr("ROS_SYNC_ROUTES", "on") == "on",
-		syncDomains:       envOr("ROS_SYNC_DOMAINS", "on") == "on",
+		gatewayOverride:   normalizeROSContainerIP(configValue("ROS_CONTAINER_IP", "")),
+		routeTable:        strings.TrimSpace(configValue("ROS_ROUTE_TABLE", "")),
+		forwardDNS:        configValue("ROS_FORWARD_DNS", "AmneziaWGRoS"),
+		addrList:          configValue("ROS_ADDRESS_LIST", "AmneziaWGRoS"),
+		syncRoutes:        configValue("ROS_SYNC_ROUTES", "on") == "on",
+		syncDomains:       configValue("ROS_SYNC_DOMAINS", "on") == "on",
 		rosMode:           mode,
 		useBinAPI:         useBinAPI,
 		apiPort:           apiPort,
 		apiTLS:            apiTLS,
-		dynamicTimeout:    normalizeROSDynamicTimeout(os.Getenv("ROS_DYNAMIC_TIMEOUT")),
-		syncPolicyCIDRs:   envOr("ROS_SYNC_POLICY_CIDRS", "true") == "true",
+		dynamicTimeout:    normalizeROSDynamicTimeout(configValue("ROS_DYNAMIC_TIMEOUT", "")),
+		syncPolicyCIDRs:   configValue("ROS_SYNC_POLICY_CIDRS", "true") == "true",
 		staticPrefixLimit: 2500,
 		bgpLocalAS:        65511,
 		bgpRemoteAS:       65510,
-		bgpPeerIP:         normalizeROSContainerIP(os.Getenv("ROS_BGP_PEER_IP")),
-		bgpRouteTable:     envOr("ROS_BGP_ROUTE_TABLE", "main"),
+		bgpPeerIP:         normalizeROSContainerIP(configValue("ROS_BGP_PEER_IP", "")),
+		bgpRouteTable:     configValue("ROS_BGP_ROUTE_TABLE", "main"),
 		domainsFile:       filepath.Join(cfgDir, "domains.txt"),
 		logger:            logger,
 		httpClient:        newROSHTTPClient(insecure),
@@ -662,11 +662,8 @@ func (c *ROSClient) connSnapshot() rosConnConfig {
 
 // ReadDomains loads deduplicated domain names from domains.txt.
 func (c *ROSClient) ReadDomains() ([]string, error) {
-	b, err := os.ReadFile(c.domainsFile)
+	b, err := loadLegacyRecord(c.domainsFile, "domains", nil)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
 		return nil, err
 	}
 	return normalizeDomainLines(string(b)), nil
@@ -682,7 +679,7 @@ func (c *ROSClient) SaveDomains(raw string) error {
 	if data != "" {
 		data += "\n"
 	}
-	if err := os.WriteFile(c.domainsFile, []byte(data), 0o600); err != nil {
+	if err := writeConfigRecord(filepath.Dir(c.domainsFile), "domains", []byte(data)); err != nil {
 		return err
 	}
 	c.mu.Lock()

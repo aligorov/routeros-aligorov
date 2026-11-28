@@ -1,31 +1,26 @@
 // M2: импорт docker-compose.yml -> одно приложение RouterOS (/app).
 // Правила конвертации — docs/plan-store-combine.md §4.
 import YAML from "yaml";
+import { isIPv4 } from "node:net";
+import { composeDocument } from "./compose-input.js";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { assertImageArch, checkImage, type ImageInfo, type TargetArch } from "./registry.js";
-import { assertValid } from "./validate.js";
+import { assertValid, type AppManifest, type AppService } from "./validate.js";
 import { guessCategory } from "./converter.js";
 import { placeholderIcon } from "./icons.js";
-
-const SECRET_KEY_RE = /(PASS|SECRET|TOKEN|KEY|CERT|CRED)/i;
 
 export interface ComposeImportOptions {
   name?: string;
   checkArm64?: boolean; // устаревшее имя флага; включает проверку архитектур
   arch?: TargetArch; // default: "any" (arm64 или amd64 CHR)
-  baseDir?: string;
-  allowEnvFile?: boolean;
-  /** Читатель env_file (путь относительно compose-файла). По умолчанию fs. */
-  readEnvFile?: (p: string) => string;
+
 }
 
 export interface ComposeResult {
   name: string;
-  manifest: any;
+  manifest: AppManifest;
   warnings: string[];
-  /** Локальные значения секретов (НЕ в репо!): "имя=значение" */
-  secretLocalEnv: string[];
   files: Record<string, Buffer | string>;
 }
 
@@ -49,24 +44,7 @@ export async function importCompose(
   opts: ComposeImportOptions = {},
 ): Promise<ComposeResult> {
   const warnings: string[] = [];
-  const secretLocalEnv: string[] = [];
-  const doc = YAML.parse(content);
-  if (!doc || typeof doc !== "object" || !doc.services) {
-    throw new Error("В compose нет ключа services");
-  }
-  const readEnvFile =
-    opts.readEnvFile ??
-    ((p: string) => {
-      if (opts.allowEnvFile === false) {
-        throw new Error("env_file отключён для удалённого compose");
-      }
-      const root = path.resolve(opts.baseDir ?? ".");
-      const resolved = path.resolve(root, p);
-      if (resolved !== root && !resolved.startsWith(root + path.sep)) {
-        throw new Error(`path traversal: ${p}`);
-      }
-      return readFileSync(resolved, "utf8");
-    });
+  const doc = composeDocument.parse(YAML.parse(content, { prettyErrors: false }));
 
   const config = (await import("../config.js")).config;
   let name = opts.name ?? doc.name ?? "compose-app";
@@ -78,16 +56,19 @@ export async function importCompose(
     throw new Error(`Не получилось имя приложения: '${name}'`);
   }
 
-  const services: Record<string, any> = {};
+  const services: Record<string, AppService> = Object.create(null);
   const volumes: Record<string, null> = {};
-  const appEnvSecrets: Record<string, null> = {};
   let webAssigned = false;
 
   const total = Object.keys(doc.services).length;
   if (total > 8) warnings.push(`Сервисов много (${total}) — проверьте RAM роутера`);
 
-  for (const [rawSvc, raw] of Object.entries<any>(doc.services)) {
+  for (const [rawSvc, raw] of Object.entries(doc.services)) {
     const svc = svcName(rawSvc);
+    if (Object.hasOwn(services, svc)) throw new Error(`Повтор имени сервиса: ${svc}`);
+    if (Object.keys(raw.environment ?? {}).length || (raw.env_file && raw.env_file.length > 0)) {
+      throw new Error(`Сервис '${rawSvc}' задаёт настройки через окружение. Перенесите их в БД приложения (механизм migrate-compose в README), затем импортируйте манифест с подключённой БД.`);
+    }
 
     // build-only сервисы не переносим
     if (!raw?.image) {
@@ -104,18 +85,18 @@ export async function importCompose(
 
     // проверка архитектур (arm64 и/или amd64 CHR)
     if (opts.checkArm64 !== false) {
-      let info: ImageInfo;
+      let info: ImageInfo | undefined;
       try {
         info = await checkImage(raw.image);
-      } catch (e: any) {
+      } catch (e) {
         const firstSeg = String(raw.image).split("/")[0];
         const noRegistry = !firstSeg.includes(".");
         warnings.push(
-          `Сервис '${rawSvc}': не удалось проверить образ (${e.message})` +
+          `Сервис '${rawSvc}': не удалось проверить образ (${e instanceof Error ? e.message : "ошибка реестра"})` +
             (noRegistry ? "; похоже на ЛОКАЛЬНЫЙ образ без registry — RouterOS не сможет его скачать" : "") +
             " — продолжаю",
         );
-        info = null as any;
+
       }
       if (info) {
         assertImageArch(raw.image, info, opts.arch ?? "any", `сервис '${rawSvc}'`);
@@ -132,7 +113,8 @@ export async function importCompose(
     for (const p of raw.ports ?? []) {
       if (typeof p === "object") {
         // long syntax
-        const { target, published, protocol = "tcp" } = p;
+        const { target, published, protocol = "tcp", host_ip: bind } = p;
+        if (bind !== undefined && !isIPv4(bind)) throw new Error(`Сервис '${rawSvc}': RouterOS не поддерживает этот адрес привязки`);
         if (!target || !published) {
           warnings.push(`Сервис '${rawSvc}': порт ${JSON.stringify(p)} без target/published — пропущен`);
           continue;
@@ -142,7 +124,7 @@ export async function importCompose(
           continue;
         }
         const label = protocol === "tcp" && !webAssigned ? ((webAssigned = true), "web") : "";
-        ports.push(`${published}:${target}/${protocol}${label ? ":" + label : ""}`);
+        ports.push(`${bind ? bind + ":" : ""}${published}:${target}/${protocol}${label ? ":" + label : ""}`);
       } else {
         const s = String(p);
         if (s.includes("-")) {
@@ -152,10 +134,10 @@ export async function importCompose(
         // [ip:]host:container[/proto]
         const m = s.match(/^(?:([\d.]+):)?(\d+):(\d+)(?:\/(tcp|udp))?$/);
         if (!m) {
-          warnings.push(`Сервис '${rawSvc}': порт '${s}' не разобран — пропущен`);
-          continue;
+          throw new Error(`Сервис '${rawSvc}': привязку порта нельзя перенести в RouterOS`);
         }
         const [, ip, host, cont, proto = "tcp"] = m;
+        if (ip && !isIPv4(ip)) throw new Error(`Сервис '${rawSvc}': неверный IPv4`);
         const label = proto === "tcp" && !webAssigned ? ((webAssigned = true), "web") : "";
         ports.push(
           `${ip ? ip + ":" : ""}${host}:${cont}/${proto}${label ? ":" + label : ""}`,
@@ -163,67 +145,30 @@ export async function importCompose(
       }
     }
 
-    // environment + env_file (секреты -> secrets)
-    const env: Record<string, string> = {};
-    const envSources: Record<string, any>[] = [];
-    if (raw.environment && !Array.isArray(raw.environment) && typeof raw.environment === "object") {
-      envSources.push(raw.environment);
-    } else if (Array.isArray(raw.environment)) {
-      envSources.push(Object.fromEntries(raw.environment.map((s: string) => {
-        const i = s.indexOf("=");
-        return [s.slice(0, i), s.slice(i + 1)];
-      })));
-    }
-    const envFiles: string[] = Array.isArray(raw.env_file) ? raw.env_file : raw.env_file ? [raw.env_file] : [];
-    for (const f of envFiles) {
-      try {
-        const txt = readEnvFile(f);
-        for (const line of txt.split("\n")) {
-          const t = line.trim();
-          if (!t || t.startsWith("#")) continue;
-          const i = t.indexOf("=");
-          envSources.push({ [t.slice(0, i)]: t.slice(i + 1) });
-        }
-      } catch {
-        warnings.push(`Сервис '${rawSvc}': env_file '${f}' не прочитан — переменные из него НЕ перенесены`);
-      }
-    }
-    for (const src of envSources) {
-      for (const [k, v] of Object.entries(src)) {
-        if (v == null) continue;
-        if (SECRET_KEY_RE.test(k)) {
-          const sname = `${svcName(rawSvc)}-${k.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
-          appEnvSecrets[sname] = null;
-          env[k] = `[secret:${sname}]`;
-          secretLocalEnv.push(`${sname}=${v}`);
-        } else {
-          env[k] = String(v);
-        }
-      }
-    }
-
     // volumes
     const svcVolumes: string[] = [];
     for (const v of raw.volumes ?? []) {
-      if (typeof v === "object") {
+      let s: string;
+      if (typeof v === "string") {
+        s = v;
+      } else {
         if (v.type === "tmpfs") {
           warnings.push(`Сервис '${rawSvc}': tmpfs-том не поддерживается — пропущен`);
           continue;
         }
-        v.source && v.target ? svcVolumes.push(`${v.source}:${v.target}`) : null;
-        if (!v.source) warnings.push(`Сервис '${rawSvc}': анонимный том ${v.target} -> именованный`);
-        if (!v.source && v.target) {
+        if (!v.target) throw new Error(`Сервис '${rawSvc}': не задан каталог монтирования`);
+        if (!v.source) {
           const n = `${svc}-${slug(v.target)}`;
           volumes[n] = null;
-          svcVolumes.push(`${n}:${v.target}`);
+          svcVolumes.push(`${n}:${v.target}${v.read_only ? ":ro" : ""}`);
+          continue;
         }
-        continue;
+        s = `${v.source}:${v.target}${v.read_only ? ":ro" : ""}`;
       }
-      const s = String(v);
       const parts = s.split(":");
       if (parts.length >= 2) {
-        let [src, dst, mode] = parts;
-        if (src.startsWith(".") || src.startsWith("/") ) {
+        const [src, dst, mode] = parts;
+        if (src.startsWith(".") || src.startsWith("/")) {
           // bind mount -> именованный том (данные не переносятся)
           const n = slug(src);
           volumes[n] = null;
@@ -252,12 +197,11 @@ export async function importCompose(
     const memLimit = raw.deploy?.resources?.limits?.memory;
     if (memLimit) warnings.push(`Сервис '${rawSvc}': memory limit ${memLimit} — проверьте RAM роутера`);
     if (raw.extends) warnings.push(`Сервис '${rawSvc}': extends не поддерживается`);
-    if (raw.secrets) warnings.push(`Сервис '${rawSvc}': compose secrets (${raw.secrets}) — перенесите вручную в secrets:/configs:`);
+    if (raw.secrets) throw new Error(`Сервис '${rawSvc}': перенесите секреты в БД приложения до публикации`);
 
     services[svc] = {
       image: raw.image,
       ...(ports.length ? { ports } : {}),
-      ...(Object.keys(env).length ? { environment: env } : {}),
       ...(svcVolumes.length ? { volumes: svcVolumes } : {}),
       ...(raw.depends_on
         ? {
@@ -281,32 +225,27 @@ export async function importCompose(
   // верхние volumes из compose — просто объявляем
   for (const v of Object.keys(doc.volumes ?? {})) volumes[svcName(v)] = null;
 
-  const manifest: any = {
+  const manifest: AppManifest = {
     name,
     descr: doc.name ? `Импорт compose: ${doc.name}` : `Импорт docker-compose (${Object.keys(services).length} сервисов)`,
-    category: guessCategory({ name: Object.values<any>(services).map((s) => s.image).join(" ") }),
+    category: guessCategory({ name: Object.values(services).map((s) => s.image).join(" ") }),
     icon: "icon.png",
     "auto-update": false,
     services,
     ...(Object.keys(volumes).length ? { volumes } : {}),
-    ...(Object.keys(appEnvSecrets).length ? { secrets: appEnvSecrets } : {}),
   };
   assertValid(manifest, `apps/${name}/app.yaml`);
 
-  const appYaml = YAML.stringify(manifest, { lineWidth: 0 });
+  const appYaml = YAML.stringify(manifest, { lineWidth: 0, compat: "yaml-1.1" });
   const readme =
     `# ${name}\n\nИмпортировано из docker-compose.yml через store-combine.\n\n` +
     (warnings.length ? `## Предупреждения конвертации\n\n${warnings.map((w) => `- ⚠️ ${w}`).join("\n")}\n\n` : "") +
-    (secretLocalEnv.length
-      ? `## Секреты (значения ниже — только локально, при установке вводятся вручную)\n\n${secretLocalEnv.map((s) => `- \`${s.split("=")[0]}\``).join("\n")}\n\n`
-      : "") +
     `Манифест: \`apps/${name}/app.yaml\` — проверьте и поправьте при необходимости.\n`;
 
   return {
     name,
     manifest,
     warnings,
-    secretLocalEnv,
     files: {
       "app.yaml": appYaml,
       "README.md": readme,
@@ -318,8 +257,10 @@ export async function importCompose(
 /** Загрузка compose: путь или http(s) URL. */
 export async function loadCompose(source: string, baseDir = "."): Promise<string> {
   if (/^https?:\/\//.test(source)) {
-    const r = await fetch(source);
-    if (!r.ok) throw new Error(`Не скачался ${source}: HTTP ${r.status}`);
+    let r: Response;
+    try { r = await fetch(source); }
+    catch { throw new Error("Не удалось подключиться к источнику Compose"); }
+    if (!r.ok) throw new Error(`Не удалось скачать Compose (HTTP ${r.status})`);
     return r.text();
   }
   const p = path.isAbsolute(source) ? source : path.join(baseDir, source);

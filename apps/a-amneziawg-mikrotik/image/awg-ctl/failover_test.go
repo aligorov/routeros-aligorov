@@ -530,3 +530,18 @@ func TestFailoverPingAnyAndBothModesAndPingHost(t *testing.T) {
 	}
 }
 
+func TestNoRunningCandidateAfterFailedProbe(t *testing.T) {
+	now := time.Now()
+	monitor := &FailoverMonitor{
+		health:        map[string]TunnelHealth{"b.conf": {State: "unhealthy"}},
+		cooldownUntil: map[string]time.Time{},
+	}
+	configs := []ConfigMeta{{Name: "a.conf", Interface: "a"}, {Name: "b.conf", Interface: "b"}}
+	up := map[string]bool{"a": true, "b": true}
+	for _, until := range []time.Time{{}, now.Add(time.Minute)} {
+		monitor.cooldownUntil["b.conf"] = until
+		if got := monitor.pickCandidateLocked(configs, up, "a.conf", now); got != "" {
+			t.Fatalf("known unhealthy running candidate selected: %s", got)
+		}
+	}
+}

@@ -13,9 +13,9 @@ import (
 
 func newTestWebServer(t *testing.T, uiPass string) (*WebServer, *SettingsStore, *TunnelManager, *PolicyEngine) {
 	t.Helper()
-	t.Setenv("UI_PASSWORD", uiPass)
-	t.Setenv("TERM_ENABLE", "")
-	t.Setenv("AWG_ALLOW_HOOKS", "")
+
+	setTestConfig(t, "TERM_ENABLE", "")
+	setTestConfig(t, "AWG_ALLOW_HOOKS", "")
 	dir := t.TempDir()
 	logger := NewRingLogger(50)
 	mgr := NewTunnelManager(dir, filepath.Join(dir, "run"), "eth0", true, true, logger)
@@ -27,6 +27,9 @@ func newTestWebServer(t *testing.T, uiPass string) (*WebServer, *SettingsStore, 
 	pol := NewPolicyEngine(dir, st, geo, mgr, logger)
 	ros := NewROSClient(dir, logger)
 	w := NewWebServer(":0", mgr, nil, ros, st, geo, pol, logger)
+	if uiPass != "" {
+		setTestWebPassword(t, w, uiPass)
+	}
 	return w, st, mgr, pol
 }
 
@@ -291,7 +294,7 @@ func TestSecurityTerminalGating(t *testing.T) {
 	}
 
 	// TERM_ENABLE=off hard override disables even when stored term_enabled=true
-	t.Setenv("TERM_ENABLE", "off")
+	setTestConfig(t, "TERM_ENABLE", "off")
 	req3 := httptest.NewRequest(http.MethodPost, "/api/term/exec", strings.NewReader(`{"command":"echo ok"}`))
 	req3.Header.Set("Content-Type", "application/json")
 	req3.SetBasicAuth("admin", "SecretPass123")
@@ -407,15 +410,15 @@ func TestSecuritySecretExfiltrationGuardsAndRedaction(t *testing.T) {
 
 func TestROSAPITLSPortAutoSwitchAndServiceWarnings(t *testing.T) {
 	// 1. Env ROS_API_TLS=on defaults port to 8729
-	t.Setenv("ROS_API_TLS", "on")
-	t.Setenv("ROS_API_PORT", "")
-	def := defaultSettingsFromEnv()
+	setTestConfig(t, "ROS_API_TLS", "on")
+	setTestConfig(t, "ROS_API_PORT", "")
+	def := defaultSettings()
 	if !def.ROSAPITLS || def.ROSAPIPort != 8729 {
 		t.Fatalf("expected ROS_API_TLS=on -> port 8729, got tls=%v port=%d", def.ROSAPITLS, def.ROSAPIPort)
 	}
 
 	// 2. SettingsStore Update auto-switches 8728 <-> 8729 when toggling ROSAPITLS
-	t.Setenv("ROS_API_TLS", "off")
+	setTestConfig(t, "ROS_API_TLS", "off")
 	dir := t.TempDir()
 	st, err := NewSettingsStore(dir)
 	if err != nil {
@@ -506,7 +509,7 @@ func TestPolicyIPv6LeakGuard(t *testing.T) {
 		return nil
 	}
 
-	t.Setenv("AWG_ENABLE_IPV6", "")
+	setTestConfig(t, "AWG_ENABLE_IPV6", "off")
 	if err := pol.ApplyRouting(); err != nil {
 		t.Fatal(err)
 	}
@@ -517,7 +520,7 @@ func TestPolicyIPv6LeakGuard(t *testing.T) {
 
 	// When AWG_ENABLE_IPV6=on, IPv6 FORWARD DROP is not applied
 	cmds = nil
-	t.Setenv("AWG_ENABLE_IPV6", "on")
+	setTestConfig(t, "AWG_ENABLE_IPV6", "on")
 	if err := pol.ApplyRouting(); err != nil {
 		t.Fatal(err)
 	}

@@ -1,0 +1,126 @@
+--- a/cmd/push-gateway/main.go
++++ b/cmd/push-gateway/main.go
+@@ -12,7 +12,6 @@
+ 	"encoding/json"
+ 	"encoding/pem"
+ 	"errors"
+-	"flag"
+ 	"fmt"
+ 	"io"
+ 	"log"
+@@ -123,12 +122,6 @@
+ 	var resolvedCapKey [32]byte
+ 	if len(capKey) == 32 {
+ 		copy(resolvedCapKey[:], capKey)
+-	} else if envHex := strings.TrimSpace(os.Getenv("PUSH_CAP_KEY")); len(envHex) == 64 {
+-		if decoded, err := hex.DecodeString(envHex); err == nil && len(decoded) == 32 {
+-			copy(resolvedCapKey[:], decoded)
+-		} else {
+-			_, _ = io.ReadFull(rand.Reader, resolvedCapKey[:])
+-		}
+ 	} else {
+ 		_, _ = io.ReadFull(rand.Reader, resolvedCapKey[:])
+ 	}
+@@ -168,6 +161,10 @@
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	return parseAPNsPrivateKey(pemBytes)
++}
++
++func parseAPNsPrivateKey(pemBytes []byte) (*ecdsa.PrivateKey, error) {
+ 	block, _ := pem.Decode(pemBytes)
+ 	if block == nil {
+ 		return nil, errors.New("invalid PEM block in .p8 file")
+@@ -231,8 +228,8 @@
+ 		"status":    "healthy",
+ 		"service":   "openchat-blind-push-gateway",
+ 		"timestamp": time.Now().Unix(),
+-		"has_apns":  s.apnsKeyPath != "",
+-		"has_fcm":   s.fcmKeyPath != "",
++		"has_apns":  s.apnsKey != nil && s.apnsCfg.KeyID != "" && s.apnsCfg.TeamID != "",
++		"has_fcm":   false, // v1 has no FCM provider transport
+ 	})
+ }
+ 
+@@ -349,7 +346,9 @@
+ 	}
+ 	if err := s.RedeemCapability(req.PushCap, req.Badge); err != nil {
+ 		status := http.StatusInternalServerError
+-		if strings.Contains(err.Error(), "invalid") || strings.Contains(err.Error(), "unauthorized") || strings.Contains(err.Error(), "corrupt") || strings.Contains(err.Error(), "unsupported") {
++		if errors.Is(err, errProviderUnavailable) {
++			status = http.StatusServiceUnavailable
++		} else if strings.Contains(err.Error(), "invalid") || strings.Contains(err.Error(), "unauthorized") || strings.Contains(err.Error(), "corrupt") || strings.Contains(err.Error(), "unsupported") {
+ 			status = http.StatusBadRequest
+ 		}
+ 		http.Error(w, err.Error(), status)
+@@ -397,8 +396,10 @@
+ 	// 3. Отправка слепого уведомления
+ 	err := s.dispatchPush(platform, req.DeviceToken, cleanedToken, req.Badge)
+ 	if err != nil {
+-		log.Printf("[PushGateway] dispatch failed for blind_token %s: %v", cleanedToken, err)
+-		http.Error(w, fmt.Sprintf("dispatch error: %v", err), http.StatusInternalServerError)
++		status := http.StatusInternalServerError
++		if errors.Is(err, errProviderUnavailable) { status = http.StatusServiceUnavailable }
++		log.Printf("[PushGateway] dispatch failed: %v", err)
++		http.Error(w, fmt.Sprintf("dispatch error: %v", err), status)
+ 		return
+ 	}
+ 
+@@ -417,13 +418,11 @@
+ 	switch platform {
+ 	case "ios-voip", "ios-alert":
+ 		if s.apnsKey == nil || s.apnsCfg.KeyID == "" || s.apnsCfg.TeamID == "" {
+-			log.Printf("[PushGateway] APNs key/team/key-id not configured; simulated %s blind push (device token redacted)", platform)
+-			return nil
++			return errProviderUnavailable
+ 		}
+ 		return s.sendAPNsHTTP2(platform, deviceToken, blindToken, badge)
+ 	case "android-fcm":
+-		log.Printf("[PushGateway] Dispatching FCM data-only blind push (device token redacted)")
+-		return nil
++		return errProviderUnavailable
+ 	default:
+ 		return errors.New("unsupported push platform")
+ 	}
+@@ -508,33 +507,13 @@
+ }
+ 
+ func main() {
+-	port := flag.Int("port", 8088, "HTTP port for push gateway")
+-	apnsKey := flag.String("apns-key", os.Getenv("APNS_KEY_PATH"), "Path to APNs .p8 Auth Key")
+-	apnsKeyID := flag.String("apns-key-id", os.Getenv("APNS_KEY_ID"), "Apple APNs Key ID")
+-	apnsTeamID := flag.String("apns-team-id", os.Getenv("APNS_TEAM_ID"), "Apple Developer Team ID")
+-	apnsBundleID := flag.String("apns-bundle-id", firstNonEmpty(os.Getenv("APNS_BUNDLE_ID"), "org.openchat.ios"), "iOS Bundle Identifier")
+-	apnsSandbox := flag.Bool("apns-sandbox", strings.EqualFold(os.Getenv("APNS_SANDBOX"), "true") || os.Getenv("APNS_SANDBOX") == "1", "Use APNs sandbox environment")
+-	fcmKey := flag.String("fcm-key", os.Getenv("FCM_KEY_PATH"), "Path to FCM service-account.json")
+-	capKeyHex := flag.String("cap-key", os.Getenv("PUSH_CAP_KEY"), "32-byte hex key for XChaCha20-Poly1305 PushCapability sealing")
+-	flag.Parse()
+-
+-	var rawCapKey []byte
+-	if strings.TrimSpace(*capKeyHex) != "" {
+-		decoded, err := hex.DecodeString(strings.TrimSpace(*capKeyHex))
+-		if err != nil || len(decoded) != 32 {
+-			log.Fatalf("invalid -cap-key / PUSH_CAP_KEY: expected 64 hex characters (32 bytes)")
+-		}
+-		rawCapKey = decoded
+-	}
+-
+-	addr := fmt.Sprintf(":%d", *port)
+-	gw := NewPushGatewayServerWithCapKey(addr, APNsConfig{
+-		KeyPath:  *apnsKey,
+-		KeyID:    *apnsKeyID,
+-		TeamID:   *apnsTeamID,
+-		BundleID: *apnsBundleID,
+-		Sandbox:  *apnsSandbox,
+-	}, *fcmKey, rawCapKey)
++	gw, addr, err := gatewayCommand(os.Args[1:])
++	if err != nil {
++		log.Fatal(err)
++	}
++	if gw == nil {
++		return
++	}
+ 
+ 	mux := http.NewServeMux()
+ 	mux.HandleFunc("/health", gw.handleHealth)

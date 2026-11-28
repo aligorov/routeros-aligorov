@@ -24,9 +24,6 @@ services:
       - "8080:80/tcp:web"        # хост:контейнер/протокол:метка
                                  # метка "web" => в Winbox появится кнопка открытия UI
                                  # udp: "53:53/udp:dns"; наружу не публиковать — не указывайте
-    environment:                 # переменные окружения, ТОЛЬКО несекретные дефолты
-      SOME_KEY: some-value       # ключи: ВЕРХНИЙ регистр [A-Z_][A-Z0-9_]*
-      # ADMIN_PASSWORD: "[secret:admin-password]"   # секрет — вводится при установке
     volumes:
       - data:/var/lib/app        # именованный том; объявлен ниже в volumes:
     restart: unless-stopped      # no | always | on-failure | unless-stopped
@@ -46,7 +43,3 @@ volumes:                         # именованные тома (RouterOS с�
 #     content: |
 #       key=value
 #       another=setting
-
-# secrets:                       # объявления секретов (значения НЕ в репозитории)
-#   admin-password: {}           # при установке RouterOS спросит значение;
-                                 # в environment на него ссылаются [secret:admin-password]

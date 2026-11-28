@@ -1,5 +1,5 @@
 // M3: HTTP-вход — streamable HTTP MCP на /mcp (bearer MCP_TOKEN) + /healthz.
-// Запуск: MCP_TOKEN=... PORT=8765 npm run http
+// Запуск после настройки SQLite: npm run http
 import http from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -7,11 +7,11 @@ import { registerTools } from "./tools.js";
 import { config } from "./config.js";
 import { publisherMode, listApps } from "./core/publisher.js";
 
-if (!config.mcpToken && process.env.ALLOW_UNAUTH_MCP !== "1") {
+if (!config.mcpToken && !config.allowUnauthMcp) {
   console.warn("⚠️  MCP_TOKEN не задан — запросы к /mcp будут отклоняться с 401 (задайте MCP_TOKEN или ALLOW_UNAUTH_MCP=1)");
 }
 
-const esc = (s: any) =>
+const esc = (s: unknown) =>
   String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
 async function statusPage(res: http.ServerResponse): Promise<void> {
@@ -23,8 +23,8 @@ async function statusPage(res: http.ServerResponse): Promise<void> {
           .map((a) => `<li><b>${esc(a.dir)}</b> <code>${esc(a.manifest.category ?? "")}</code></li>`)
           .join("")}</ul>`
       : "<em>(стор пуст)</em>";
-  } catch (e: any) {
-    appsHtml = `<em>${esc(e.message)}</em>`;
+  } catch (e) {
+    appsHtml = `<em>${esc(e instanceof Error ? e.message : "Ошибка чтения каталога")}</em>`;
   }
   res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
   res.end(`<!doctype html><html lang="ru"><head><meta charset="utf-8">
@@ -38,7 +38,7 @@ async function statusPage(res: http.ServerResponse): Promise<void> {
 <h1>store-combine — комбайн app-store</h1>
 <p class="ok">✅ Сервис работает</p>
 <div class="box"><b>MCP-эндпоинт:</b> <code>POST /mcp</code><br>
-<b>Авторизация:</b> Bearer-токен (переменная MCP_TOKEN)<br>
+<b>Авторизация:</b> Bearer-токен (настройка SQLite MCP_TOKEN)<br>
 <b>Режим публикации:</b> ${esc(publisherMode())}<br>
 <b>Healthcheck:</b> <a href="/healthz" style="color:#60a5fa">/healthz</a></div>
 <div class="box"><b>Инструменты:</b> check_image, add_docker_image, import_compose,
@@ -57,7 +57,7 @@ function makeServer(): McpServer {
 
 const MAX_BODY_BYTES = 1024 * 1024;
 
-async function readBody(req: http.IncomingMessage): Promise<any> {
+async function readBody(req: http.IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const c of req) {
@@ -86,7 +86,7 @@ const srv = http.createServer(async (req, res) => {
   }
 
   if (url === "/mcp" || url === "/mcp/") {
-    if (!config.mcpToken && process.env.ALLOW_UNAUTH_MCP !== "1") {
+    if (!config.mcpToken && !config.allowUnauthMcp) {
       res.writeHead(401, {
         "Content-Type": "application/json",
         "WWW-Authenticate": 'Bearer realm="mcp"',
@@ -112,11 +112,11 @@ const srv = http.createServer(async (req, res) => {
         });
         await server.connect(transport);
         await transport.handleRequest(req, res, body);
-      } catch (e: any) {
+      } catch (e) {
         if (!res.headersSent) {
-          const status = e?.message === "Payload too large" ? 413 : 400;
+          const status = e instanceof Error && e.message === "Payload too large" ? 413 : 400;
           res.writeHead(status, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32700, message: e.message } }));
+          res.end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32700, message: e instanceof Error ? e.message : "Неверный запрос" } }));
         }
       }
       return;

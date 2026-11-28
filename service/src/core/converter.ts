@@ -1,6 +1,7 @@
 import YAML from "yaml";
+import { isIPv4 } from "node:net";
 import { assertImageArch, checkImage, formatArchList, type ImageInfo, type TargetArch } from "./registry.js";
-import { assertValid } from "./validate.js";
+import { assertValid, type AppManifest } from "./validate.js";
 
 export interface AddOptions {
   name?: string;
@@ -16,9 +17,6 @@ export interface AddOptions {
   arch?: TargetArch;
 }
 
-const SECRET_KEY_RE = /(PASS|SECRET|TOKEN|KEY|CERT|CRED|^SUB\d)/i;
-const NOISY_ENV_RE = /^(PATH|LANG|[\w.]*LC_[\w.]*|HOME|HOSTNAME|TERM|PWD|SHLVL|_|GDAL|JAVA_|PYTHON_VERSION)$/;
-
 const CATEGORIES = new Set([
   "productivity", "storage", "networking", "development", "communication",
   "file-management", "search", "video", "media", "media-management",
@@ -32,13 +30,15 @@ function slugFromImage(info: ImageInfo): string {
 }
 
 /** Занятые host-порты во всех приложениях стора. */
-export function takenHostPorts(appsDirFiles: { manifest: any }[]): number[] {
+export function takenHostPorts(appsDirFiles: { manifest: { services: Record<string, { ports?: unknown[] }> } }[]): number[] {
   const taken: number[] = [];
   for (const { manifest } of appsDirFiles) {
-    for (const svc of Object.values<any>(manifest.services ?? {})) {
+    for (const svc of Object.values(manifest.services)) {
       for (const p of svc.ports ?? []) {
-        const host = String(p).split(":")[0];
-        if (/^\d+$/.test(host)) taken.push(Number(host));
+        const host = typeof p === "string"
+          ? p.match(/^(?:(?:[\d.]+|\[[\w]+\]):)?(\d+):/)?.[1]
+          : (p && typeof p === "object" && "published" in p ? p.published : undefined);
+        if (typeof host === "number" || typeof host === "string") taken.push(Number(host));
       }
     }
   }
@@ -59,8 +59,9 @@ function allocHost(taken: number[], start = 8080, step = 10): number {
 export async function buildAppFiles(
   image: string,
   opts: AddOptions,
-  existing: { manifest: any }[] = [],
-): Promise<{ name: string; manifest: any; files: Record<string, Buffer | string>; info: ImageInfo }> {
+  existing: { manifest: { services: Record<string, { ports?: unknown[] }> } }[] = [],
+): Promise<{ name: string; manifest: AppManifest; files: Record<string, Buffer | string>; info: ImageInfo }> {
+  if (Object.keys(opts.env ?? {}).length) throw new Error("Задайте параметры в БД приложения. Публикация ENV отключена.");
   const info = await checkImage(image);
   assertImageArch(image, info, opts.arch ?? "any");
   if (opts.ramHintMB && info.sizeCompressed > opts.ramHintMB * 1024 * 1024 * 2) {
@@ -95,9 +96,12 @@ export async function buildAppFiles(
           `Порт '${raw}' — ожидается вид 8080:80[/tcp|/udp][:метка] (например 8090:80/tcp:web)`,
         );
       }
-      const [, , host, container, proto = "tcp", label = ""] = m;
+      const [, bind, host, container, proto = "tcp", label = ""] = m;
+      if ((bind && !isIPv4(bind)) || [host, container].some((n) => Number(n) < 1 || Number(n) > 65535)) {
+        throw new Error("Недопустимый IPv4 или порт");
+      }
       taken.push(Number(host));
-      portEntries.push(`${host}:${container}/${proto}${label ? ":" + label : ""}`);
+      portEntries.push(`${bind ? bind + ":" : ""}${host}:${container}/${proto}${label ? ":" + label : ""}`);
     }
   } else {
     const exposed = [...info.exposedPorts].sort((a, b) =>
@@ -112,37 +116,6 @@ export async function buildAppFiles(
     }
   }
 
-  // env: пользовательские + полезные из образа; секретоподобные -> secrets
-  const env: Record<string, string> = {};
-  const secrets: Record<string, null> = {};
-  const maskSecret = (key: string, _value: string) => {
-    const slug = key.toLowerCase().replace(/[^a-z0-9]+/g, "-");
-    secrets[slug] = null;
-    env[key] = `[secret:${slug}]`;
-    return slug;
-  };
-
-  const secretOriginals: Record<string, string> = {};
-  for (const [k, v] of Object.entries(opts.env ?? {})) {
-    if (!/^[A-Z_][A-Z0-9_]*$/.test(k)) {
-      throw new Error(`Ключ env '${k}' должен соответствовать [A-Z_][A-Z0-9_]*`);
-    }
-    if (SECRET_KEY_RE.test(k)) secretOriginals[maskSecret(k, String(v))] = String(v);
-    else env[k] = String(v);
-  }
-  for (const e of info.env) {
-    const i = e.indexOf("=");
-    if (i < 0) continue;
-    const k = e.slice(0, i);
-    const v = e.slice(i + 1);
-    if (k in env || NOISY_ENV_RE.test(k)) continue;
-    if (SECRET_KEY_RE.test(k) && v && v !== "*" && v !== "changeme") {
-      maskSecret(k, v); // значение из образа не сохраняем — только плейсхолдер
-    } else {
-      env[k] = v;
-    }
-  }
-
   const svcName = name.toLowerCase().slice(0, 30);
   const rootVolumes: Record<string, Record<string, never>> = {};
   const svcVolumes: string[] = [];
@@ -154,7 +127,7 @@ export async function buildAppFiles(
     rootVolumes[parts[0]] = {};
     svcVolumes.push(v);
   }
-  const manifest: any = {
+  const manifest: AppManifest = {
     name,
     descr: opts.descr ?? `${info.name} из Docker Hub (авто-конвертация store-combine)`,
     category,
@@ -162,31 +135,26 @@ export async function buildAppFiles(
     "auto-update": false,
     services: {
       [svcName]: {
-        image: `${info.registry}/${info.name}:${info.tag}`,
+        image: info.imageRef,
         ...(portEntries.length ? { ports: portEntries } : {}),
-        ...(Object.keys(env).length ? { environment: env } : {}),
         ...(svcVolumes.length ? { volumes: svcVolumes } : {}),
         restart: "unless-stopped",
       },
     },
   };
   if (Object.keys(rootVolumes).length) manifest.volumes = rootVolumes;
-  if (Object.keys(secrets).length) manifest.secrets = secrets;
 
   assertValid(manifest, `apps/${name}/app.yaml`);
 
-  const appYaml = YAML.stringify(manifest, { lineWidth: 0 });
+  const appYaml = YAML.stringify(manifest, { lineWidth: 0, compat: "yaml-1.1" });
   const readme = [
     `# ${name}`,
     "",
-    `Автоматически сгенерировано store-combine из образа \`${info.registry}/${info.name}:${info.tag}\`.`,
+    `Автоматически сгенерировано store-combine из образа \`${info.imageRef}\`.`,
     "",
     `- Архитектуры: ${formatArchList(info)}`,
     `- Размер (сжато): ${(info.sizeCompressed / 1024 / 1024).toFixed(1)} МБ`,
     portEntries.length ? `- Порты: ${portEntries.join(", ")}` : "- Порты наружу не публикуются",
-    Object.keys(secrets).length
-      ? `- Секреты (вводятся при установке): ${Object.keys(secrets).join(", ")}`
-      : "",
     "",
     "Отредактируйте вручную при необходимости: `apps/" + name + "/app.yaml`.",
   ]

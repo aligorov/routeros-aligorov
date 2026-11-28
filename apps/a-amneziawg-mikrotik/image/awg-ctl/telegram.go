@@ -222,8 +222,8 @@ func newTGDedicatedHTTPClient(mark int) *http.Client {
 
 func NewTGNotifier(settings *SettingsStore, mgr *TunnelManager, logger *RingLogger) *TGNotifier {
 	stateDir := ""
-	if settings != nil && settings.path != "" {
-		stateDir = filepath.Dir(settings.path)
+	if settings != nil && settings.dir != "" {
+		stateDir = settings.dir
 	}
 	n := &TGNotifier{
 		settings:     settings,
@@ -942,8 +942,8 @@ func (n *TGNotifier) sendEventWithFallback(st AppSettings, ev tgEvent, extraSile
 		}
 		if ev.replyToMsgID > 0 {
 			reqObj["reply_parameters"] = map[string]any{
-				"message_id":                    ev.replyToMsgID,
-				"allow_sending_without_reply":   true,
+				"message_id":                  ev.replyToMsgID,
+				"allow_sending_without_reply": true,
 			}
 		}
 

@@ -1,41 +1,70 @@
 # A-openchat-node-server
 
-Автономный узел **OpenChat Sovereign Mesh Node** (`openchat-node`) для RouterOS `/app`: STUN Rendezvous, Blind Mailbox (per-contact очереди), No-Exit Guardian Relay, MediaRelay и маскировочный TCP-туннель **ShadowTLS v3 / REALITY**.
+Узел OpenChat для RouterOS обслуживает Rendezvous, Blind Mailbox и Relay на UDP. Версия **1.2.1** хранит настройки в SQLite. Образ `ghcr.io/aligorov/routeros-aligorov/openchat-node-server:1.2.1` опубликован для Linux ARM64 и AMD64.
 
-- Образ: `ghcr.io/aligorov/routeros-aligorov/openchat-node-server:1` (`linux/arm64`, `linux/amd64`).
-- Порты:
-  - `4433/udp` — входящий UDP (Rendezvous / STUN / Blind Mailbox / Relay / MediaRelay).
-  - `8443/tcp` — ShadowTLS v3 TCP fallback (для обхода блокировки UDP). Порт `8443` выбран по умолчанию, чтобы не конфликтовать в каталоге с `A-ligament-ice` (`443/tcp`); при свободном `443/tcp` на роутере можно переназначить проброс на `443:8443/tcp`.
-- Том: `openchat-data` → `/var/lib/openchat` (`openchat.db`, `.node_pin`, `node_identity.mnemonic`).
+## Установка и порты
 
-## Установка
+В Winbox откройте **App → App → Update**, выберите **A-openchat-node-server** и нажмите **Enable**. Том `openchat-data` монтируется в `/var/lib/openchat`.
 
-1. В **Winbox → App → App** нажмите **Update** (обновить каталог).
-2. Выберите **`A-openchat-node-server`** и нажмите **Enable**.
-3. Убедитесь, что на WAN-интерфейсе роутера открыты входящие порты `4433/udp` и `8443/tcp` (или `443/tcp` при пробросе `443:8443/tcp`).
-4. В клиенте OpenChat (iOS / Android / macOS) в **Настройки → Точка встречи** укажите `<публичный-IP-или-домен>:4433`.
-
-## Подключение Push Gateway (`A-openchat-push-gateway`)
-
-Чтобы нода отправляла слепые push-уведомления через собственный **`A-openchat-push-gateway`**, задайте `OPENCHAT_PUSH_GATEWAY_URL` (например, `http://<IP-роутера>:8088` или ваш внешний `https://...` URL за обратным прокси) и перезапустите контейнер.
-
-## Переменные окружения
-
-| Переменная | Назначение | По умолчанию |
+| Служба | Проброс на RouterOS | Что должно попасть в карточку |
 |---|---|---|
-| `OPENCHAT_PORT` | UDP-порт сервера Rendezvous / STUN / Blind Mailbox / Relay (`0` = отключить) | `"4433"` |
-| `OPENCHAT_TLS_PORT` | TCP-порт ShadowTLS v3 / REALITY прокси (`0` = отключить) | `"8443"` |
-| `OPENCHAT_SNI_DONOR` | Домен-донор для маскировки ShadowTLS v3 и отклонения активного зондирования | `yastatic.net` |
-| `OPENCHAT_STRICT_NOISE` | Строгая аутентификация Noise IK по ключу узла (`"true"` / `"false"`) | `"true"` |
-| `OPENCHAT_PIN` | ПИН-код шифрования локальной БД ноды (`auto` = генерируется и сохраняется в `/var/lib/openchat/.node_pin`) | `auto` |
-| `OPENCHAT_ENABLE_TG` | Включить встроенный локальный модуль TG-шлюза (`"true"` / `"false"`) | `"false"` |
-| `OPENCHAT_SPONSOR` | Спонсорский канал для Telegram-шлюза | `@openchat_freedom` |
-| `OPENCHAT_PUSH_GATEWAY_URL` | URL шлюза слепых Push-уведомлений (`none` = отключено) | `none` |
-| `TZ` | Часовой пояс (`UTC`, `MSK-3` и т.п.) | `UTC` |
+| Rendezvous, Blind Mailbox, Relay | `4433:4433/udp` | Доступное клиенту имя или IP и внешний UDP-порт |
+| ShadowTLS v3 | `8443:8443/tcp` | При ином внешнем порте укажите его в `-tls-advertise` |
+| XTLS REALITY | `8444:8444/tcp` | Нода указывает порт своего слушателя. Внешний и внутренний порты должны совпадать |
 
-## Проверка
+В версии 1.2.1 команда настройки проверяет PIN существующей базы Telegram до записи профиля. При переходе со старой версии сохраните весь том и используйте исходный PIN.
 
-После запуска проверьте логи контейнера в Winbox (**App → A-openchat-node-server → Logs** или `/container print`): в выводе должны появиться строки:
-- `Сервер «Точка встречи» (Rendezvous + Blind Mailbox) запущен на UDP :4433`
-- `NodePubkey (Noise IK): ... (strict=true)`
-- `ТСПУ маскировка: ShadowTLS v3 на [::]:8443 -> донор yastatic.net:443`
+Для установленной 1.2.0 проверьте карточку перед передачей клиенту, особенно за NAT. При сбое автоопределения в неё может попасть внутренний IP контейнера. При отключении ShadowTLS в 1.2.0 также отключите REALITY. Команды в оболочке контейнера работают в обеих версиях.
+
+```sh
+/app/openchat-node version
+/app/openchat-node info -dir /var/lib/openchat -json
+/app/openchat-node uri -dir /var/lib/openchat
+```
+
+## Начальная настройка 1.2.1
+
+Пока профиль отсутствует, контейнер ждёт настройки и оставляет доступной оболочку. Войдите в неё от root, замените `node.example.org` на адрес, доступный клиентам, и запишите профиль. Нода запустится после успешного сохранения. Автоматическое определение публичного IP отсутствует.
+
+```sh
+su-exec openchat /app/openchat-node configure -dir /var/lib/openchat \
+  -listen '[::]:4433' -advertise node.example.org:4433 \
+  -tls-listen '[::]:8443' -tls-advertise node.example.org:8443 \
+  -reality-listen '[::]:8444' -sni-donor yastatic.net:443
+```
+
+Команда атомарно заменяет **полный профиль** в `node_config.db`. При последующих изменениях укажите все нужные параметры и перезапустите контейнер. Для IPv6 используйте адрес в квадратных скобках с портом, например `[2001:db8::1]:4433`. Для подключения Push Gateway добавьте к полной команде `-push-gateway https://push.example.org:443`. Остальные параметры выводит `/app/openchat-node configure -h`.
+
+- Для одной UDP-службы задайте `-tls-listen off` и уберите параметры ShadowTLS, REALITY и донора.
+- Для UDP и REALITY задайте `-tls-listen off`, `-reality-listen '[::]:8444'` и `-sni-donor yastatic.net:443`. Опустите `-tls-advertise`.
+- При пробросе ShadowTLS `443:8443/tcp` задайте `-tls-advertise node.example.org:443`. Согласуйте внешний порт с другими сервисами на роутере.
+- В старом режиме `:1` значение UDP-порта `0` отключало UDP. В 1.2.1 порт привязки `0` выбирает свободный порт. Для узла, которому требуется только TCP, сохраните прежний образ, пока поддержка отключения UDP не появится в бинарнике.
+
+## Обновление существующего тома
+
+1. Остановите старый узел. Сохраните **весь** том, включая файлы SQLite WAL/SHM, идентичность и ключи. На копии тома проверьте профиль и карточку подключения до переключения. Для отката восстановите копию вместе с прежней версией образа.
+2. При переходе с 1.2.0 запустите команду `configure` **в новом образе 1.2.1**. Передайте ей `-import-addresses /var/lib/openchat/node_info.json` вместо сетевых аргументов. Проверьте прежний внешний адрес, при необходимости переопределите его явным `-advertise` и `-tls-advertise`. Импорт переносит только адреса. Заново задайте нужную политику, Push Gateway и параметры Telegram. При переходе с `:1` используйте явные адреса из предыдущего раздела.
+3. При включённом Telegram перенесите исходный PIN БД и пароль SOCKS как защищённые входные файлы. У версии `:1` автоматически созданный PIN хранится в `/var/lib/openchat/.node_pin`. Ручной PIN оператор должен предоставить самостоятельно. У версии 1.2.0 сначала проверьте сохранённые `.secrets/node_pin` и `.secrets/tg_password`. Если исходный PIN потерян, сохраните старый том и восстановите ключ из своей резервной копии. Создание нового PIN не откроет существующую БД.
+4. Включите в полную команду `configure` параметры ниже, заменив пути на свои. Каталог с секретами должен принадлежать `openchat` и иметь режим `0700`, входные файлы — `0600` или `0400` и быть доступны этому пользователю. Передавайте содержимое через защищённые файлы, не включайте его в команду или журнал.
+
+```text
+-enable-tg-gateway -tg-listen 0.0.0.0:1080 -tg-user openchat
+-pin-file /var/lib/openchat/.node_pin
+-tg-password-file /var/lib/openchat/.secrets/tg_password
+-tg-invitation-file /var/lib/openchat/.secrets/tg_invitation
+```
+
+Для новой установки подготовьте приватный каталог и создайте нужные **новые** секреты штатной командой `su-exec openchat /app/openchat-node provision -secret-file /абсолютный/путь`. Команда откажется перезаписывать существующий файл. При старой БД используйте прежний PIN. При неверном PIN команда `configure` отклоняет профиль до его записи. При выключенном Telegram PIN не требуется. SOCKS-порт пробрасывайте только клиентам, которым нужен доступ.
+
+После успешного импорта 1.2.1 читает конфигурацию и импортированные учётные данные из приватной SQLite. Исходные временные файлы можно убрать после проверки запуска. Профиль содержит секреты в обратимом виде, поэтому защищайте резервную копию тома и ограничьте доступ к `node_config.db`.
+
+## Сборка и выпуск
+
+Нужны Go с поддержкой версии, указанной в `node-server/go.mod`, Docker Buildx и локальная копия репозитория `aligorov/openchat` с коммитом `9eed9f000d31a3e723699d7d9e4abbbf9dcf9cd6`. Скрипт экспортирует зафиксированные исходники и собирает бинарники Linux ARM64 и AMD64. Команды выполняются из каталога этого приложения.
+
+```sh
+./build-image.sh /path/to/openchat
+./test-image.sh openchat-node-server:1.2.1-local
+```
+
+При выпуске новой версии задайте обе архитектуры, отдельный тег и `--push`. Проверьте анонимную доступность образа в реестре, обновите манифест, пересоберите каталог через `scripts/build.sh` из корня и выполните `scripts/validate.sh`.

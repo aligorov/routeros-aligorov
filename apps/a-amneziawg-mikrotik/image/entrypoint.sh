@@ -51,10 +51,6 @@ fix_ip_rules() {
 }
 
 detect_lan_iface() {
-    if [ -n "${AWG_LAN_IFACE:-}" ]; then
-        printf '%s\n' "$AWG_LAN_IFACE"
-        return 0
-    fi
     iface=$(ip -o -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
     if [ -z "$iface" ]; then
         iface=$(ip -o link show | awk -F': ' '$2 != "lo" {sub(/@.*/, "", $2); print $2; exit}')
@@ -62,26 +58,40 @@ detect_lan_iface() {
     printf '%s\n' "$iface"
 }
 
+if [ "$#" -gt 0 ]; then
+    exec /usr/bin/awg-ctl "$@"
+fi
+# A legacy volume can depend on settings previously supplied outside it (including the UI password).
+migration_state=$(/usr/bin/awg-ctl config migration-state)
+if [ "$migration_state" = pending ]; then
+    echo '[entrypoint] Waiting for legacy settings import. Run awg-ctl config import with the saved operator options via stdin.' >&2
+    trap 'exit 0' INT TERM
+    while [ "$migration_state" = pending ]; do
+        sleep 2
+        migration_state=$(/usr/bin/awg-ctl config migration-state)
+    done
+fi
+lan_iface=$(/usr/bin/awg-ctl config lan-interface)
+ipv6=$(/usr/bin/awg-ctl config ipv6)
 ensure_tun
 fix_resolvconf
-if [ -z "${AWG_LAN_IFACE:-}" ]; then
-    AWG_LAN_IFACE=$(detect_lan_iface)
-    export AWG_LAN_IFACE
+if [ -z "$lan_iface" ]; then
+    lan_iface=$(detect_lan_iface)
 fi
-printf '[entrypoint] Detected veth interface: %s\n' "${AWG_LAN_IFACE:-none}"
+printf '[entrypoint] Detected veth interface: %s\n' "${lan_iface:-none}"
 
 sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || printf '[entrypoint] WARN: could not set net.ipv4.ip_forward=1\n'
-if [ "${AWG_ENABLE_IPV6:-on}" = "on" ]; then
+if [ "$ipv6" = "on" ]; then
     # Set disable_ipv6=0 and accept_ra=2 BEFORE enabling forwarding=1 so Linux does not flush existing RA routes.
     sysctl -w net.ipv6.conf.all.disable_ipv6=0 >/dev/null 2>&1 || true
     sysctl -w net.ipv6.conf.default.disable_ipv6=0 >/dev/null 2>&1 || true
     sysctl -w net.ipv6.conf.all.accept_ra=2 >/dev/null 2>&1 || true
     sysctl -w net.ipv6.conf.default.accept_ra=2 >/dev/null 2>&1 || true
-    if [ -n "${AWG_LAN_IFACE:-}" ] && [ "${AWG_LAN_IFACE}" != "none" ]; then
-        sysctl -w "net.ipv6.conf.${AWG_LAN_IFACE}.disable_ipv6=0" >/dev/null 2>&1 || true
-        sysctl -w "net.ipv6.conf.${AWG_LAN_IFACE}.accept_ra=2" >/dev/null 2>&1 || true
-        sysctl -w "net.ipv6.conf.${AWG_LAN_IFACE}.accept_ra_defrtr=1" >/dev/null 2>&1 || true
-        sysctl -w "net.ipv6.conf.${AWG_LAN_IFACE}.accept_ra_rt_info_max_plen=64" >/dev/null 2>&1 || true
+    if [ -n "${lan_iface:-}" ] && [ "${lan_iface}" != "none" ]; then
+        sysctl -w "net.ipv6.conf.${lan_iface}.disable_ipv6=0" >/dev/null 2>&1 || true
+        sysctl -w "net.ipv6.conf.${lan_iface}.accept_ra=2" >/dev/null 2>&1 || true
+        sysctl -w "net.ipv6.conf.${lan_iface}.accept_ra_defrtr=1" >/dev/null 2>&1 || true
+        sysctl -w "net.ipv6.conf.${lan_iface}.accept_ra_rt_info_max_plen=64" >/dev/null 2>&1 || true
     fi
     sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true
     sysctl -w net.ipv6.conf.default.forwarding=1 >/dev/null 2>&1 || true
@@ -92,12 +102,12 @@ else
 fi
 fix_ip_rules
 
-if [ "${AWG_ENABLE_IPV6:-on}" = "on" ] && [ -n "${AWG_LAN_IFACE:-}" ] && [ "${AWG_LAN_IFACE}" != "none" ]; then
+if [ "$ipv6" = "on" ] && [ -n "${lan_iface:-}" ] && [ "${lan_iface}" != "none" ]; then
     # Dynamic Dual-Stack: if LAN interface lacks a global/ULA IPv6, derive ULA fallback from IPv4
     # Use metric 2048 so any native RouterOS RA/SLAAC route (metric 1024) automatically takes precedence.
-    if ! ip -6 -o addr show dev "${AWG_LAN_IFACE}" scope global 2>/dev/null | grep -q 'inet6'; then
-        v4_cidr=$(ip -o -4 addr show dev "${AWG_LAN_IFACE}" 2>/dev/null | awk '{print $4; exit}')
-        v4_gw=$(ip -o -4 route show default dev "${AWG_LAN_IFACE}" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}')
+    if ! ip -6 -o addr show dev "${lan_iface}" scope global 2>/dev/null | grep -q 'inet6'; then
+        v4_cidr=$(ip -o -4 addr show dev "${lan_iface}" 2>/dev/null | awk '{print $4; exit}')
+        v4_gw=$(ip -o -4 route show default dev "${lan_iface}" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}')
         if [ -n "$v4_cidr" ] && [ -n "$v4_gw" ]; then
             v4_ip="${v4_cidr%%/*}"
             o1=$(printf '%s' "$v4_ip" | cut -d. -f1)
@@ -107,11 +117,11 @@ if [ "${AWG_ENABLE_IPV6:-on}" = "on" ] && [ -n "${AWG_LAN_IFACE:-}" ] && [ "${AW
             gw_o4=$(printf '%s' "$v4_gw" | cut -d. -f4)
             ula_ip="fd00:${o1}:${o2}:${o3}::${o4}/64"
             ula_gw="fd00:${o1}:${o2}:${o3}::${gw_o4}"
-            ip -6 addr add "$ula_ip" dev "${AWG_LAN_IFACE}" 2>/dev/null || true
-            ip -6 route add default via "$ula_gw" dev "${AWG_LAN_IFACE}" metric 2048 2>/dev/null || true
+            ip -6 addr add "$ula_ip" dev "${lan_iface}" 2>/dev/null || true
+            ip -6 route add default via "$ula_gw" dev "${lan_iface}" metric 2048 2>/dev/null || true
             printf '[entrypoint] Auto-configured dynamic ULA IPv6 fallback: %s via %s\n' "$ula_ip" "$ula_gw"
         fi
     fi
 fi
 
-exec /usr/bin/awg-ctl
+exec /usr/bin/awg-ctl --lan-interface "$lan_iface"

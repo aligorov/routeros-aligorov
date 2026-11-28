@@ -3,7 +3,7 @@
 #  Источники приложений: apps/*/app.yaml
 # =============================================================
 - name: A-amneziawg-mikrotik
-  descr: AmneziaWG 3.1 (v1.7.7) — Dynamic Dual-Stack IPv6, VPS Fleet & Client Manager,
+  descr: AmneziaWG 3.1 (v1.7.8) — Dynamic Dual-Stack IPv6, VPS Fleet & Client Manager,
     Stateful Telegram Monitoring & Delivery, Multi-Tunnel, Failover, DoH, GeoSite/GeoIP,
     RouterOS (Address-List/BGP/Binary API)
   page: https://github.com/aligorov/routeros-aligorov/tree/main/apps/a-amneziawg-mikrotik
@@ -12,21 +12,11 @@
   auto-update: false
   services:
     a-amneziawg-mikrotik:
-      image: ghcr.io/aligorov/routeros-aligorov/amneziawg-mikrotik:1
+      image: ghcr.io/aligorov/routeros-aligorov/amneziawg-mikrotik:1.7.8
       hostname: amneziawg
       ports:
       - 8092:8080/tcp:web
       - 51821:51820/udp
-      environment:
-        LOG_LEVEL: error
-        WG_QUICK_USERSPACE_IMPLEMENTATION: amneziawg-go
-        AWG_AUTO_ROUTE: 'on'
-        AWG_KILLSWITCH: 'on'
-        DNS_ENABLE: 'on'
-        DNS_UPSTREAM: 1.1.1.1:53,8.8.8.8:53
-        UI_USER: admin
-        AWG_HEALTH_MAX_HANDSHAKE_SEC: '0'
-        TZ: UTC
       volumes:
       - awg-config:/etc/amnezia/amneziawg
       restart: unless-stopped
@@ -38,23 +28,18 @@
   page: https://github.com/aligorov/ligament-ice
   category: networking
   icon: https://aligorov.github.io/routeros-aligorov/apps/ligament-ice/icon.png
-  default-credentials: ligament:change-me
   auto-update: false
   services:
     certbot:
-      image: ghcr.io/aligorov/routeros-aligorov/ligament-ice-certbot:1
+      image: ghcr.io/aligorov/routeros-aligorov/ligament-ice-certbot:1.1.0
       hostname: ligament-ice-certbot
       ports:
       - 80:80/tcp
-      environment:
-        REALM: turn.example.com
-        ACME_EMAIL: admin@example.com
-        TZ: UTC
       volumes:
       - certs:/etc/letsencrypt
       restart: unless-stopped
     ice:
-      image: ghcr.io/aligorov/routeros-aligorov/ligament-ice:1
+      image: ghcr.io/aligorov/routeros-aligorov/ligament-ice:1.1.0
       hostname: ligament-ice
       depends_on:
       - certbot
@@ -65,14 +50,6 @@
       - 3478:3478/udp
       - 5349:5349/tcp
       - 5349:5349/udp
-      environment:
-        REALM: turn.example.com
-        EXTERNAL_IP: auto
-        TURN_USER: ligament
-        TURN_PASSWORD: change-me
-        TURN_MIN_PORT: '49152'
-        TURN_MAX_PORT: '49250'
-        TZ: UTC
       volumes:
       - certs:/etc/coturn/certs
       - ice-config:/etc/coturn
@@ -89,38 +66,11 @@
   auto-update: false
   services:
     ligament-relay:
-      image: ghcr.io/aligorov/routeros-aligorov/ligament-relay:1
+      image: ghcr.io/aligorov/routeros-aligorov/ligament-relay:1.1.0
       hostname: ligament-relay
       ports:
       - 1812:1812/udp
       - 8082:8082/tcp
-      environment:
-        CONFIG_MODE: env
-        RELAY_ID: branch-routeros
-        RELAY_NAME: RouterOS Branch
-        RELAY_HOST_IP: auto
-        RELAY_MAX_OFFLINE_TTL: 72h
-        CORE_URL: https://2fa.example.com
-        RELAY_CORE_PASSWORD: change-me-core-password
-        CORE_INSECURE_SKIP_VERIFY: 'false'
-        CORE_ALLOW_INSECURE: 'false'
-        RADIUS_ENABLED: 'true'
-        RELAY_RADIUS_SECRET: change-me-radius-secret
-        RADIUS_TRUST_DAYS: '7'
-        RADIUS_REQUIRE_MSG_AUTH: 'true'
-        RADIUS_VERIFY_NAS_IP: 'false'
-        LDAP_ENABLED: 'true'
-        LDAP_URL: ldaps://dc01.example.local:636
-        LDAP_BASE_DN: DC=example,DC=local
-        LDAP_BIND_DN: CN=svc_2fa,OU=Service Accounts,DC=example,DC=local
-        RELAY_LDAP_PASSWORD: change-me-ldap-password
-        LDAP_USER_FILTER: (sAMAccountName=%s)
-        LDAP_INSECURE_SKIP_VERIFY: 'false'
-        RELAY_API_TOKEN: auto
-        DISCOVERY_ENABLED: 'true'
-        DISCOVERY_PORT: '8082'
-        BASTION_ALLOW_CIDRS: 192.168.0.0/16,10.0.0.0/8
-        TZ: UTC
       volumes:
       - relay-config:/app/config
       - relay-data:/app/data
@@ -144,43 +94,10 @@
   auto-update: false
   services:
     mikrotik-mcp:
-      image: ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:2.0.5
+      image: ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:2.0.5-db.1
       hostname: mikrotik-mcp
       ports:
       - 3000:3000/tcp:web
-      environment:
-        MCP_TRANSPORT: http
-        MCP_HOST: 0.0.0.0
-        MCP_PORT: '3000'
-        MCP_PATH: /mcp
-        MCP_ALLOWED_HOSTS: '*'
-        MCP_BEARER_TOKEN: auto
-        MCP_READONLY_TOKENS: ''
-        MCP_DENY_POWER_ACTIONS: 'false'
-        MCP_DB_PATH: /app/data/gateway.db
-        MCP_WATCH_ENABLED: 'true'
-        MCP_WATCH_INTERVAL_SEC: '60'
-        MCP_DASHBOARD_ENABLED: 'true'
-        MCP_DASHBOARD_ALLOWED_IPS: ''
-        MCP_TRUSTED_PROXIES: ''
-        MIKROTIK_HOST: auto
-        MIKROTIK_ROUTER_ID: local-router
-        MIKROTIK_USERNAME: mcp
-        MIKROTIK_PASSWORD: change-me-router-password
-        MIKROTIK_READ_USERNAME: ''
-        MIKROTIK_READ_PASSWORD: ''
-        MIKROTIK_TRANSPORT_PREF: auto
-        MIKROTIK_REST_PROTOCOL: https
-        MIKROTIK_REST_PORT: '443'
-        MIKROTIK_API_TLS: 'true'
-        MIKROTIK_API_PORT: '8729'
-        MIKROTIK_TLS_VERIFY: 'false'
-        MIKROTIK_TIMEOUT_MS: '30000'
-        MCP_AUDIT_LOG_PATH: /app/data/mcp-audit.jsonl
-        MCP_SNAPSHOT_DIR: /app/data/snapshots
-        MIKROTIK_ROUTER_AUDIT_LOG: 'true'
-        MIKROTIK_ROUTER_LOG_MARKERS: 'true'
-        TZ: UTC
       volumes:
       - mcp-config:/app/config
       - mcp-data:/app/data
@@ -189,29 +106,20 @@
     mcp-config: {}
     mcp-data: {}
 - name: A-openchat-node-server
-  descr: OpenChat Sovereign Mesh Node — STUN Rendezvous, Blind Mailbox, No-Exit Relay,
-    MediaRelay (UDP :4433) & ShadowTLS v3 (TCP :8443)
+  descr: OpenChat Sovereign Mesh Node v1.2.1 — STUN Rendezvous, Blind Mailbox, No-Exit
+    Relay, MediaRelay (UDP :4433), ShadowTLS v3 (TCP :8443) & XTLS REALITY (TCP :8444)
   page: https://github.com/aligorov/routeros-aligorov/tree/main/apps/openchat-node-server
   category: messaging
   icon: https://aligorov.github.io/routeros-aligorov/apps/openchat-node-server/icon.png
   auto-update: false
   services:
     openchat-node-server:
-      image: ghcr.io/aligorov/routeros-aligorov/openchat-node-server:1
+      image: ghcr.io/aligorov/routeros-aligorov/openchat-node-server:1.2.1
       hostname: openchat-node-server
       ports:
       - 4433:4433/udp
       - 8443:8443/tcp
-      environment:
-        OPENCHAT_PORT: '4433'
-        OPENCHAT_TLS_PORT: '8443'
-        OPENCHAT_SNI_DONOR: yastatic.net
-        OPENCHAT_STRICT_NOISE: 'true'
-        OPENCHAT_PIN: auto
-        OPENCHAT_ENABLE_TG: 'false'
-        OPENCHAT_SPONSOR: '@openchat_freedom'
-        OPENCHAT_PUSH_GATEWAY_URL: none
-        TZ: UTC
+      - 8444:8444/tcp
       volumes:
       - openchat-data:/var/lib/openchat
       restart: unless-stopped
@@ -219,7 +127,7 @@
     openchat-data: {}
 - name: A-openchat-push-gateway
   descr: OpenChat Blind Push Gateway — слепые PushCapability (XChaCha20-Poly1305)
-    и APNs/FCM пробуждение без раскрытия контактов
+    и пробуждение клиентов Apple через APNs без раскрытия контактов
   page: https://github.com/aligorov/routeros-aligorov/tree/main/apps/openchat-push-gateway
   category: messaging
   icon: https://aligorov.github.io/routeros-aligorov/apps/openchat-push-gateway/icon.png
@@ -227,20 +135,10 @@
   auto-update: false
   services:
     openchat-push-gateway:
-      image: ghcr.io/aligorov/routeros-aligorov/openchat-push-gateway:1
+      image: ghcr.io/aligorov/routeros-aligorov/openchat-node-server:push-gateway-1.1.0
       hostname: openchat-push-gateway
       ports:
       - 8088:8088/tcp:web
-      environment:
-        PUSH_GATEWAY_PORT: '8088'
-        PUSH_CAP_KEY: auto
-        APNS_KEY_PATH: auto
-        APNS_KEY_ID: none
-        APNS_TEAM_ID: none
-        APNS_BUNDLE_ID: org.openchat.ios
-        APNS_SANDBOX: 'false'
-        FCM_KEY_PATH: auto
-        TZ: UTC
       volumes:
       - push-data:/var/lib/openchat-push
       - push-keys:/app/keys

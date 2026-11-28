@@ -3,12 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/binary"
 	"fmt"
 	"net/netip"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -95,20 +94,20 @@ type BackfillDomainIPs struct {
 }
 
 type PolicyEngine struct {
-	rulesPath string
+	configDir string
 	settings  *SettingsStore
 	geo       *GeoStore
 	mgr       *TunnelManager
 	logger    *RingLogger
 
-	mu           sync.RWMutex
-	applyMu      sync.Mutex
-	rawText      string
-	rules        []PolicyRule
-	learned      map[netip.Addr]learnedEntry
-	learnedOrder []netip.Addr
-	recentDNS    map[string]recentDNSEntry
-	recentOrder  []string
+	mu            sync.RWMutex
+	applyMu       sync.Mutex
+	rawText       string
+	rules         []PolicyRule
+	learned       map[netip.Addr]learnedEntry
+	learnedOrder  []netip.Addr
+	recentDNS     map[string]recentDNSEntry
+	recentOrder   []string
 	lastGateway   string
 	lastTunIface  string
 	staticCount   int
@@ -144,7 +143,7 @@ const defaultRulesTemplate = `# Правила маршрутизации Amnezi
 
 func NewPolicyEngine(cfgDir string, settings *SettingsStore, geo *GeoStore, mgr *TunnelManager, logger *RingLogger) *PolicyEngine {
 	pe := &PolicyEngine{
-		rulesPath: filepath.Join(cfgDir, "rules.conf"),
+		configDir: cfgDir,
 		settings:  settings,
 		geo:       geo,
 		mgr:       mgr,
@@ -172,17 +171,16 @@ func NewPolicyEngine(cfgDir string, settings *SettingsStore, geo *GeoStore, mgr 
 }
 
 func (p *PolicyEngine) LoadAndInit() error {
-	raw := defaultRulesTemplate
-	if b, err := os.ReadFile(p.rulesPath); err == nil {
-		raw = normalizeLF(string(b))
-	} else if os.IsNotExist(err) {
-		_ = os.MkdirAll(filepath.Dir(p.rulesPath), 0o700)
-		_ = os.WriteFile(p.rulesPath, []byte(raw), 0o600)
-	} else {
+	p.mu.Lock()
+	var raw string
+	err := withTunnelDB(p.configDir, func(db *sql.DB) error {
+		return db.QueryRow("SELECT rules FROM tunnel_state WHERE id=1").Scan(&raw)
+	})
+	if err != nil {
+		p.mu.Unlock()
 		return err
 	}
 	rules := ParseRulesText(raw)
-	p.mu.Lock()
 	p.rawText = raw
 	p.rules = rules
 	p.mu.Unlock()
@@ -222,19 +220,15 @@ func (p *PolicyEngine) SaveRules(raw string) ([]PolicyRule, error) {
 	norm := normalizeLF(raw)
 	rules := ParseRulesText(norm)
 
-	if err := os.MkdirAll(filepath.Dir(p.rulesPath), 0o700); err != nil {
-		return nil, err
-	}
-	tmp := p.rulesPath + ".tmp"
-	if err := os.WriteFile(tmp, []byte(norm), 0o600); err != nil {
-		return nil, err
-	}
-	if err := os.Rename(tmp, p.rulesPath); err != nil {
-		_ = os.Remove(tmp)
-		return nil, err
-	}
-
 	p.mu.Lock()
+	err := withTunnelDB(p.configDir, func(db *sql.DB) error {
+		_, err := db.Exec("UPDATE tunnel_state SET rules=? WHERE id=1", norm)
+		return err
+	})
+	if err != nil {
+		p.mu.Unlock()
+		return nil, err
+	}
 	p.rawText = norm
 	p.rules = rules
 	p.learned = make(map[netip.Addr]learnedEntry)
@@ -1310,7 +1304,7 @@ func (p *PolicyEngine) ApplyRouting() error {
 
 	// Defense-in-depth IPv6 leak guard: unless AWG_ENABLE_IPV6=on (or an IPv6 tunnel is configured),
 	// keep IPv6 forwarding disabled and default-drop IPv6 FORWARD chain. Best-effort on kernels without IPv6.
-	if os.Getenv("AWG_ENABLE_IPV6") != "on" && !p.hasIPv6Config() {
+	if configValue("AWG_ENABLE_IPV6", "on") != "on" && !p.hasIPv6Config() {
 		_ = p.runCmdFn("sysctl", "-w", "net.ipv6.conf.all.forwarding=0")
 		_ = p.runCmdFn("ip6tables", "-P", "FORWARD", "DROP")
 	}
@@ -1791,26 +1785,12 @@ func defaultDetectRoute6(lanIface string) (string, []netip.Prefix) {
 }
 
 func (p *PolicyEngine) hasIPv6Config() bool {
-	cfgDir := filepath.Dir(p.rulesPath)
-	if cfgDir == "" || cfgDir == "." {
-		return false
-	}
-	entries, err := os.ReadDir(cfgDir)
+	profiles, err := storedTunnelProfiles(p.configDir)
 	if err != nil {
 		return false
 	}
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".conf") {
-			continue
-		}
-		if strings.EqualFold(e.Name(), "rules.conf") {
-			continue
-		}
-		raw, err := os.ReadFile(filepath.Join(cfgDir, e.Name()))
-		if err != nil {
-			continue
-		}
-		for _, line := range strings.Split(string(raw), "\n") {
+	for _, profile := range profiles {
+		for _, line := range strings.Split(profile.content, "\n") {
 			trim := strings.TrimSpace(line)
 			if strings.HasPrefix(trim, "#") || strings.HasPrefix(trim, ";") {
 				continue

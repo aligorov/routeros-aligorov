@@ -1,26 +1,34 @@
 // Telegram-бот: добавление Docker-образов в стор по команде + кнопка подтверждения.
-// Запуск: TELEGRAM_BOT_TOKEN=... TELEGRAM_ALLOWED_IDS=123,456 npm run bot
+// Запуск после загрузки настроек SQLite: npm run bot
 import { Bot, Context, InlineKeyboard } from "grammy";
 import { checkImage, formatInfo } from "./core/registry.js";
 import { buildAppFiles } from "./core/converter.js";
 import { listApps, publishApp, removeApp } from "./core/publisher.js";
 import { config } from "./config.js";
 
-interface Pending {
-  kind: "add" | "remove";
-  name: string;
-  files?: Record<string, Buffer | string>;
-  info?: string;
+import { Confirmations, type StoreAction } from "./confirmations.js";
+
+const confirmations = new Confirmations();
+
+async function offer(ctx: Context, action: StoreAction, body: string) {
+  if (!ctx.from || !ctx.chat) return;
+  await confirmations.offer(ctx.from.id, ctx.chat.id, action, (id) =>
+    ctx.reply(body, {
+      parse_mode: "HTML",
+      reply_markup: new InlineKeyboard()
+        .text(action.kind === "add" ? "✅ Опубликовать" : "🗑 Удалить", `pub:${id}`)
+        .text("Отмена", `cancel:${id}`),
+    }),
+  );
 }
-const pending = new Map<number, Pending>(); // userId -> последнее предложение
 
 if (!config.telegramBotToken) {
-  console.error("Нет TELEGRAM_BOT_TOKEN (см. .env.example). Бот не запущен.");
+  console.error("Нет TELEGRAM_BOT_TOKEN (см. настройки SQLite). Бот не запущен.");
   process.exit(1);
 }
 if (!config.telegramAllowedIds.length) {
   console.error(
-    "TELEGRAM_ALLOWED_IDS пуст — бот никому не ответит. Укажите свой Telegram ID (см. .env.example).",
+    "TELEGRAM_ALLOWED_IDS пуст — бот никому не ответит. Укажите свой Telegram ID (см. настройки SQLite).",
   );
   process.exit(1);
 }
@@ -42,8 +50,8 @@ bot.command("check", async (ctx) => {
   await ctx.replyWithChatAction("typing");
   try {
     ctx.reply(formatInfo(await checkImage(image)));
-  } catch (e: any) {
-    ctx.reply(`❌ ${e.message}`);
+  } catch (e) {
+    ctx.reply(`❌ ${e instanceof Error ? e.message : "Ошибка обработки"}`);
   }
 });
 
@@ -58,32 +66,24 @@ bot.command("add", async (ctx) => {
   await ctx.replyWithChatAction("typing");
   try {
     const r = await buildAppFiles(image, { name: parts[1] }, await listApps());
-    pending.set(ctx.from!.id, { kind: "add", name: r.name, files: r.files, info: formatInfo(r.info) });
     const yaml = String(r.files["app.yaml"]);
     const body = yaml.length > 2800 ? yaml.slice(0, 2800) + "\n…" : yaml;
-    await ctx.reply(
-      `${formatInfo(r.info)}\n\n<b>apps/${r.name}/app.yaml</b>\n<pre>${escape(body)}</pre>\n\nПубликовать в стор?`,
-      {
-        parse_mode: "HTML",
-        reply_markup: new InlineKeyboard()
-          .text("✅ Опубликовать", "pub")
-          .text("Отмена", "cancel"),
-      },
-    );
-  } catch (e: any) {
-    ctx.reply(`❌ ${e.message}`);
+    await offer(ctx, { kind: "add", name: r.name, files: r.files },
+      `${escape(formatInfo(r.info))}\n\n<b>apps/${r.name}/app.yaml</b>\n<pre>${escape(body)}</pre>\n\nПубликовать в стор?`);
+  } catch (e) {
+    ctx.reply(`❌ ${e instanceof Error ? e.message : "Ошибка обработки"}`);
   }
 });
 
 bot.command("import", async (ctx) => {
   const source = ctx.match?.trim();
-  if (!source) {
+  if (!/^https?:\/\//i.test(source ?? "")) {
     return ctx.reply(
       "Использование: /import <URL docker-compose.yml>\n" +
         "Или просто пришлите файл docker-compose.yml документом 📎",
     );
   }
-  await doImport(ctx, source);
+  await doImport(ctx, source!);
 });
 
 // приём compose-файла документом
@@ -100,31 +100,25 @@ async function doImport(ctx: Context, source: string, label?: string) {
   await ctx.replyWithChatAction("typing");
   try {
     const { importCompose, loadCompose } = await import("./core/compose.js");
-    const r = await importCompose(await loadCompose(source), { allowEnvFile: false });
-    pending.set(ctx.from!.id, { kind: "add", name: r.name, files: r.files });
+    const r = await importCompose(await loadCompose(source));
     const yaml = String(r.files["app.yaml"]);
     const body = yaml.length > 2600 ? yaml.slice(0, 2600) + "\n…" : yaml;
     let msg = `<b>${escape(label ?? "docker-compose.yml")} → apps/${escape(r.name)}</b>\n`;
     if (r.warnings.length) {
       msg += `\n⚠️ Предупреждения:\n${r.warnings.slice(0, 10).map((w) => `• ${escape(w)}`).join("\n")}\n`;
     }
-    if (r.secretLocalEnv.length) {
-      msg += `\n🔒 Секреты (${r.secretLocalEnv.length} шт.) — значения вводятся при установке на роутере.\n`;
-    }
+
     msg += `\n<pre>${escape(body)}</pre>\n\nПубликовать в стор?`;
-    await ctx.reply(msg, {
-      parse_mode: "HTML",
-      reply_markup: new InlineKeyboard().text("✅ Опубликовать", "pub").text("Отмена", "cancel"),
-    });
-  } catch (e: any) {
-    ctx.reply(`❌ ${e.message}`);
+    await offer(ctx, { kind: "add", name: r.name, files: r.files }, msg);
+  } catch (e) {
+    ctx.reply(`❌ ${e instanceof Error ? e.message : "Ошибка обработки"}`);
   }
 }
 
 bot.command("list", async (ctx) => {
   const apps = (await listApps())
     .map(({ dir, manifest }) => {
-      const imgs = Object.values<any>(manifest.services ?? {}).map((s) => s.image).join(", ");
+      const imgs = Object.values(manifest.services).map((s) => s.image).join(", ");
       return `• <b>${escape(dir)}</b> [${escape(manifest.category ?? "?")}] <code>${escape(imgs)}</code>`;
     })
     .join("\n");
@@ -135,22 +129,20 @@ bot.command("remove", async (ctx) => {
   const name = ctx.match?.trim();
   if (!name) return ctx.reply("Использование: /remove <имя>");
   if (!(await listApps()).some((a) => a.dir === name)) return ctx.reply(`Нет приложения: ${name}`);
-  pending.set(ctx.from!.id, { kind: "remove", name });
-  ctx.reply(`Удалить <b>${escape(name)}</b> из стора?`, {
-    parse_mode: "HTML",
-    reply_markup: new InlineKeyboard().text("🗑 Удалить", "pub").text("Отмена", "cancel"),
-  });
+  await offer(ctx, { kind: "remove", name }, `Удалить <b>${escape(name)}</b> из стора?`);
 });
 
-bot.callbackQuery("pub", async (ctx) => {
-  const p = pending.get(ctx.from.id);
-  if (!p) return ctx.answerCallbackQuery({ text: "Нечего публиковать" });
+bot.callbackQuery(/^(pub|cancel):([a-f0-9-]{36})$/, async (ctx) => {
+  const message = ctx.callbackQuery.message;
+  const p = message && confirmations.take(ctx.from.id, message.chat.id, message.message_id, ctx.match[2]);
+  if (!p) return ctx.answerCallbackQuery({ text: "Подтверждение устарело" });
   await ctx.answerCallbackQuery();
+  if (ctx.match[1] === "cancel") return ctx.editMessageText("Отменено.");
   await ctx.editMessageText("⏳ Публикую…");
   try {
     const res =
       p.kind === "add"
-        ? await publishApp(p.name, p.files!)
+        ? await publishApp(p.name, p.files)
         : await removeApp(p.name);
     await ctx.editMessageText(
       res.commit
@@ -158,17 +150,9 @@ bot.callbackQuery("pub", async (ctx) => {
         : "Изменений нет (уже опубликовано в таком виде).",
       { parse_mode: undefined },
     );
-  } catch (e: any) {
-    ctx.editMessageText(`❌ ${e.message}`);
-  } finally {
-    pending.delete(ctx.from.id);
+  } catch (e) {
+    ctx.editMessageText(`❌ ${e instanceof Error ? e.message : "Ошибка обработки"}`);
   }
-});
-
-bot.callbackQuery("cancel", async (ctx) => {
-  pending.delete(ctx.from.id);
-  await ctx.answerCallbackQuery({ text: "Отменено" });
-  ctx.editMessageText("Отменено.");
 });
 
 function help(): string {
@@ -189,7 +173,7 @@ function escape(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-bot.catch((err) => console.error("bot error:", err.error));
+bot.catch(() => console.error("Ошибка обработки обновления Telegram"));
 bot.start({ drop_pending_updates: true }).catch((e) => {
   console.error("Бот упал:", e.message);
   process.exit(1);

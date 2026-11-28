@@ -99,9 +99,9 @@ func TestROSSyncMock(t *testing.T) {
 
 	tmp := t.TempDir()
 	logger := NewRingLogger(20)
-	t.Setenv("ROS_URL", srv.URL)
-	t.Setenv("ROS_USER", "admin")
-	t.Setenv("ROS_PASS", "pass")
+	setTestConfig(t, "ROS_URL", srv.URL)
+	setTestConfig(t, "ROS_USER", "admin")
+	setTestConfig(t, "ROS_PASS", "pass")
 	ros := NewROSClient(tmp, logger)
 	if err := ros.SaveDomains("example.com\nexample.com\n"); err != nil {
 		t.Fatal(err)
@@ -161,7 +161,7 @@ func TestSaveConfigValidationRejectsMalformedEndpoint(t *testing.T) {
 	ros := NewROSClient(tmp, logger)
 	w := NewWebServer(":0", mgr, nil, ros, st, geo, pol, logger)
 	w.uiUser = "admin"
-	w.uiPass = "secret123"
+	setTestWebPassword(t, w, "secret123")
 	handler := w.Handler()
 
 	badCases := []struct {
@@ -237,7 +237,7 @@ func TestStatusNonBlockingDuringSlowStartAll(t *testing.T) {
 	ros := NewROSClient(tmp, logger)
 	w := NewWebServer(":0", mgr, nil, ros, st, geo, pol, logger)
 	w.uiUser = "admin"
-	w.uiPass = "secret123"
+	setTestWebPassword(t, w, "secret123")
 	handler := w.Handler()
 
 	applyDone := make(chan error, 1)
@@ -394,7 +394,7 @@ func TestSanitizeRuntimeConfigMTUAndIPv6(t *testing.T) {
 }
 
 func TestPrepareRuntimeConfigAndFastSwitchIPv6(t *testing.T) {
-	t.Setenv("AWG_ENABLE_IPV6", "on")
+	setTestConfig(t, "AWG_ENABLE_IPV6", "on")
 	tmp := t.TempDir()
 	logger := NewRingLogger(30)
 	mgr := NewTunnelManager(tmp, filepath.Join(tmp, "run"), "veth-app", true, true, logger)
@@ -511,5 +511,41 @@ func TestHandleSaveConfigKeepPrimary(t *testing.T) {
 	}
 	if got := mgr.GetActiveConfig(); got != "sec.conf" {
 		t.Fatalf("expected active config switched to sec.conf when keep_primary=false, got %q", got)
+	}
+}
+
+func TestFailedIPv6SwitchRestoresIPv4AndKeepsSelection(t *testing.T) {
+	if !isRuntimeIPv6Active() {
+		t.Skip("dual-stack routing is disabled")
+	}
+	dir := t.TempDir()
+	mgr := NewTunnelManager(dir, dir, "eth0", true, true, NewRingLogger(30))
+	for _, name := range []string{"first.conf", "second.conf"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("[Interface]"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := mgr.SetActiveConfig("first.conf"); err != nil {
+		t.Fatal(err)
+	}
+	mgr.primaryCfg = "first.conf"
+	mgr.ifaceTable = map[string]string{"first": "awg", "second": "202"}
+	var routed string
+	mgr.ipCmdFn = func(args ...string) error {
+		cmd := strings.Join(args, " ")
+		if strings.HasPrefix(cmd, "-6 route replace ::/0") {
+			return os.ErrInvalid
+		}
+		if strings.HasPrefix(cmd, "route replace default dev ") {
+			routed = args[4]
+		}
+		return nil
+	}
+	if err := mgr.SwitchPrimaryFast("second.conf"); err == nil {
+		t.Fatal("partial IPv6 switchover reported success")
+	}
+	if routed != "first" || mgr.GetActiveConfig() != "first.conf" || mgr.primaryCfg != "first.conf" ||
+		mgr.ifaceTable["first"] != "awg" || mgr.ifaceTable["second"] != "202" {
+		t.Fatal("prior route or selection was lost")
 	}
 }

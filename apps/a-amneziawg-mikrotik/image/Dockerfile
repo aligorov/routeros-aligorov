@@ -60,32 +60,18 @@ RUN apk add --no-cache bash ca-certificates iptables iptables-legacy openresolv 
     ln -s /usr/sbin/ip6tables-legacy-restore /usr/sbin/ip6tables-restore && \
     mkdir -p /etc/amnezia/amneziawg /run/awg
 
-COPY --from=build-go /src/amneziawg-go/amneziawg-go /usr/bin/amneziawg-go
-COPY --from=build-ctl /tmp/awg-ctl /usr/bin/awg-ctl
-COPY --from=build-tools /src/amneziawg-tools/src/wg /usr/bin/awg
-COPY --from=build-tools /src/amneziawg-tools/src/wg-quick/linux.bash /usr/bin/awg-quick
+COPY --chmod=0755 --from=build-go /src/amneziawg-go/amneziawg-go /usr/bin/amneziawg-go
+COPY --chmod=0755 --from=build-ctl /tmp/awg-ctl /usr/bin/awg-ctl
+COPY --chmod=0755 --from=build-tools /src/amneziawg-tools/src/wg /usr/bin/awg
+COPY --chmod=0755 --from=build-tools /src/amneziawg-tools/src/wg-quick/linux.bash /usr/bin/awg-quick
 COPY rt_tables /etc/iproute2/rt_tables
-COPY entrypoint.sh /entrypoint.sh
-COPY healthcheck.sh /usr/local/bin/healthcheck.sh
-
-RUN chmod +x /usr/bin/amneziawg-go /usr/bin/awg-ctl /usr/bin/awg /usr/bin/awg-quick /entrypoint.sh /usr/local/bin/healthcheck.sh
-
-ENV WG_QUICK_USERSPACE_IMPLEMENTATION=amneziawg-go \
-    LOG_LEVEL=error \
-    AWG_AUTO_ROUTE=on \
-    AWG_KILLSWITCH=on \
-    AWG_ENABLE_IPV6=on \
-    DNS_ENABLE=on \
-    DNS_LISTEN=:53 \
-    DNS_UPSTREAM=1.1.1.1:53,8.8.8.8:53 \
-    UI_LISTEN=:8080 \
-    HEALTH_LISTEN=:8081 \
-    AWG_HEALTH_MAX_HANDSHAKE_SEC=0 \
-    TZ=UTC
+COPY --chmod=0755 entrypoint.sh /entrypoint.sh
+COPY --chmod=0755 healthcheck.sh /usr/local/bin/healthcheck.sh
 
 EXPOSE 53/udp 53/tcp 8080/tcp 8081/tcp 51820/udp
 
 HEALTHCHECK --interval=60s --timeout=10s --start-period=15s --retries=3 \
     CMD ["/usr/local/bin/healthcheck.sh"]
 
-ENTRYPOINT ["/entrypoint.sh"]
+# The packaged userspace tools also interpret inherited process settings. Supply only the system binary search path.
+ENTRYPOINT ["/usr/bin/env", "-i", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "/entrypoint.sh"]

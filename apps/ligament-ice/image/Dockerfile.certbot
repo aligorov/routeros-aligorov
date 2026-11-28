@@ -1,5 +1,6 @@
 FROM certbot/certbot:latest
 
+COPY settings.py /usr/local/bin/ice-settings
 COPY entrypoint-certbot.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 

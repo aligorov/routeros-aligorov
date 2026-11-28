@@ -12,10 +12,26 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install --quiet pyyaml jsonschema
-      - name: Валидация манифестов и store.yaml
+      - name: Схема Store Combine совпадает со схемой каталога
+        run: cmp schemas/routeros-app-yaml.schema.json service/schemas/routeros-app-yaml.schema.json
+      - name: Валидация манифестов, кандидатов release-*.yaml и store.yaml
         run: python3 scripts/_validate.py
       - name: store.yaml актуален
         run: |
           ./scripts/build.sh
           git diff --exit-code -- store.yaml default.yaml index.html \
             || { echo "store.yaml устарел: запустите ./scripts/build.sh и закоммитьте"; exit 1; }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: service/package-lock.json
+      - name: Установка зависимостей Store Combine
+        run: npm ci
+        working-directory: service
+      - name: Проверка типов и регрессионные тесты Store Combine
+        working-directory: service
+        run: |
+          npm run typecheck
+          node --import tsx src/check-catalog-assets.ts
+          npm test

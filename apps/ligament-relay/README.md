@@ -2,7 +2,7 @@
 
 Периферийный edge-узел филиала **Ligament Relay** для экосистемы **Ligament 2FA**, адаптированный для запуска на MikroTik RouterOS (`/app`).
 
-- Образ: `ghcr.io/aligorov/routeros-aligorov/ligament-relay:1` (`linux/arm64`, `linux/amd64` для CHR).
+- Образ: `ghcr.io/aligorov/routeros-aligorov/ligament-relay:1.1.0` (`linux/arm64`, `linux/amd64` для CHR).
 - Порты:
   - `1812/udp` — локальный RADIUS-сервер (с проверкой `Message-Authenticator` против BlastRADIUS).
   - `8082/tcp` — локальный HTTP API (`/healthz`, `/api/v1/status`, `/api/v1/auth/verify`, `/api/v1/ws`).
@@ -12,31 +12,42 @@
   - `relay-keys` → `/app/keys` (`relay.key` AES-GCM ключ + авто-токен `.api_token`, права `0700`).
   - `relay-certs` → `/app/certs` (опциональные PEM-сертификаты: `core-ca.pem`, `ad-ca.pem`, `relay-cert.pem`, `relay-key.pem`).
 
-## Установка и настройка
+## Настройки SQLite и обновление до 1.1.0
+
+Образ версии 1.1.0 опубликован. Сохраните копию томов. При обновлении сначала запустите новый образ с прежними параметрами и томами, затем используйте релизную карточку без переменных. Импорт переносит профиль, прежний токен и настройки в `/app/config/relay-settings.db`. В режиме `file` сохраняется содержимое пользовательского YAML. Приложение по-прежнему использует отдельные `/app/data/relay.db` и `/app/keys/relay.key`.
+
+В таблице `settings` строка с `id=1` содержит JSON конфигурации Relay и часовой пояс. Для начальной настройки или изменения подготовьте полный защищённый YAML с параметрами филиала, Core, RADIUS, LDAP и API и импортируйте его командой `python3 /usr/local/bin/relay-profile import < config.yaml` в контейнере. Укажите значения секретов в защищённом входном файле. Перезапустите сервис. Адаптер проверяет пару сертификата и ключа и передаёт конфигурацию процессу Relay через приватный файловый дескриптор в памяти.
+
+## Установка версии 1.1.0
 
 1. В **Winbox → App → App** нажмите **Update** и включите **`A-ligament-relay`**.
-2. В настройках приложения (**Environment**) укажите реальные параметры вашего филиала и перезапустите контейнер:
-   - `RELAY_ID`, `RELAY_NAME` — идентификатор и имя филиала (как заведено в Core).
-   - `CORE_URL`, `RELAY_CORE_PASSWORD` — адрес ядра Ligament 2FA (`https://...` или `wss://...`) и пароль филиала.
-   - `RELAY_RADIUS_SECRET` — shared secret для NAS / MikroTik `/radius`.
-   - `LDAP_URL`, `LDAP_BASE_DN`, `LDAP_BIND_DN`, `RELAY_LDAP_PASSWORD` — параметры локального AD/LDAP.
-   - `RELAY_API_TOKEN` — оставьте `auto` (автогенерируется 32-символьный токен в `/app/keys/.api_token`) или задайте свой токен (минимум 16 символов).
+2. Импортируйте полный профиль через `relay-profile import` согласно разделу выше и перезапустите контейнер. Проверьте адрес Core и параметры филиала, RADIUS и LDAP.
+
+## Настройка старого образа :1
+
+При переносе используйте ранее заданные параметры:
+
+- `RELAY_ID`, `RELAY_NAME` — идентификатор и имя филиала (как заведено в Core).
+- `CORE_URL`, `RELAY_CORE_PASSWORD` — адрес ядра Ligament 2FA (`https://...` или `wss://...`) и пароль филиала.
+- `RELAY_RADIUS_SECRET` — shared secret для NAS / MikroTik `/radius`.
+- `LDAP_URL`, `LDAP_BASE_DN`, `LDAP_BIND_DN`, `RELAY_LDAP_PASSWORD` — параметры локального AD/LDAP.
+- `RELAY_API_TOKEN` — сохраните действующий токен или путь к файлу `/app/keys/.api_token`.
 
 ## Работа с сертификатами (`/app/certs`)
 
-По умолчанию том `relay-certs` пуст. Если положить туда файлы (через файл-менеджер RouterOS в каталог тома `relay-certs`), entrypoint автоматически подключит их в `config.yaml`:
+По умолчанию том `relay-certs` пуст. В полном профиле укажите пути к доверенным CA Core и LDAP. Пара `relay-cert.pem` и `relay-key.pem` в стандартном каталоге подключается при запуске автоматически:
 - `core-ca.pem` → `core.ca_file` (доверенный CA для Core вместо `CORE_INSECURE_SKIP_VERIFY=true`)
 - `ad-ca.pem` → `ldap.ca_file` (доверенный CA для LDAPS вместо `LDAP_INSECURE_SKIP_VERIFY=true`)
 - `relay-cert.pem` + `relay-key.pem` → `http.tls.cert` / `http.tls.key` (TLS для локального HTTP API `:8082`)
 
-Пути можно также явно переопределить переменными `CORE_CA_FILE`, `LDAP_CA_FILE`, `HTTP_TLS_CERT`, `HTTP_TLS_KEY`.
+В версии 1.1.0 пути также можно указать в импортируемом профиле.
 
-## Режимы конфигурации (`CONFIG_MODE`)
+## Режимы конфигурации старого образа :1
 
 - `CONFIG_MODE=env` *(по умолчанию)* — при каждом старте генерирует `/app/config/config.yaml` из переменных окружения Winbox (секреты передаются как `${VAR}`, не записываясь в файл открытым текстом).
 - `CONFIG_MODE=file` — не перезаписывает `/app/config/config.yaml`; используйте, если хотите редактировать YAML вручную на диске роутера.
 
-## Переменные окружения
+## Параметры старого образа :1 для миграции
 
 | Переменная | Назначение | По умолчанию |
 |---|---|---|

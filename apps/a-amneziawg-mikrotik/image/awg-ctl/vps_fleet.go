@@ -15,7 +15,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -199,6 +198,7 @@ type remoteClientsResp struct {
 
 type VPSFleetManager struct {
 	path     string
+	loadErr  error
 	settings *SettingsStore
 	mgr      *TunnelManager
 	subMgr   *SubscriptionManager
@@ -226,18 +226,18 @@ func NewVPSFleetManager(srcDir string, settings *SettingsStore, mgr *TunnelManag
 		pollFailures: make(map[string]int),
 		stopCh:       make(chan struct{}),
 	}
-	_ = fm.load()
+	fm.loadErr = fm.load()
 	return fm
 }
 
 func (fm *VPSFleetManager) load() error {
 	fm.mu.Lock()
 	defer fm.mu.Unlock()
-	b, err := os.ReadFile(fm.path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
+	b, err := loadLegacyRecord(fm.path, "vps-fleet", func(b []byte) error {
+		var previous vpsFleetDisk
+		return json.Unmarshal(b, &previous)
+	})
+	if err != nil || len(b) == 0 {
 		return err
 	}
 	var disk vpsFleetDisk
@@ -252,18 +252,14 @@ func (fm *VPSFleetManager) saveLocked() error {
 	if fm.path == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(fm.path), 0o700); err != nil {
-		return err
+	if fm.loadErr != nil {
+		return fm.loadErr
 	}
-	b, err := json.MarshalIndent(fm.state, "", "  ")
+	b, err := json.Marshal(fm.state)
 	if err != nil {
 		return err
 	}
-	tmp := fm.path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, fm.path)
+	return writeConfigRecord(filepath.Dir(fm.path), "vps-fleet", b)
 }
 
 func fleetRandID(prefix string) string {
@@ -1510,11 +1506,11 @@ func (fm *VPSFleetManager) syncLocalTunnelsForVPS(srv VPSServer) {
 }
 
 type ServerActionResult struct {
-	Server       *remoteServerMeta `json:"server"`
-	NotifiedTG   int               `json:"notified_tg"`
-	ClientCount  int               `json:"client_count"`
-	LocalSynced  bool              `json:"local_synced"`
-	Output       string            `json:"output,omitempty"`
+	Server      *remoteServerMeta `json:"server"`
+	NotifiedTG  int               `json:"notified_tg"`
+	ClientCount int               `json:"client_count"`
+	LocalSynced bool              `json:"local_synced"`
+	Output      string            `json:"output,omitempty"`
 }
 
 func (fm *VPSFleetManager) SwitchServerEndpoint(ctx context.Context, vpsID, target string, resetOverrides bool) (ServerActionResult, error) {

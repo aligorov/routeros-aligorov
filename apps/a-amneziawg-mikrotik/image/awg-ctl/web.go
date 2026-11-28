@@ -15,7 +15,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,7 +67,6 @@ type WebServer struct {
 	listenAddr string
 	healthAddr string
 	uiUser     string
-	uiPass     string
 	maxHSAge   int64
 	mgr        *TunnelManager
 	dns        *DNSForwarder
@@ -105,16 +103,15 @@ func (w *WebServer) SetVPSFleet(vf *VPSFleetManager) {
 }
 
 func NewWebServer(listenAddr string, mgr *TunnelManager, dns *DNSForwarder, ros *ROSClient, settings *SettingsStore, geo *GeoStore, policy *PolicyEngine, logger *RingLogger) *WebServer {
-	maxHS, _ := strconv.ParseInt(envOr("AWG_HEALTH_MAX_HANDSHAKE_SEC", "0"), 10, 64)
+	maxHS, _ := strconv.ParseInt(configValue("AWG_HEALTH_MAX_HANDSHAKE_SEC", "0"), 10, 64)
 	srcDir := ""
 	if mgr != nil {
 		srcDir = mgr.srcDir
 	}
 	return &WebServer{
 		listenAddr: listenAddr,
-		healthAddr: strings.TrimSpace(os.Getenv("HEALTH_LISTEN")),
-		uiUser:     envOr("UI_USER", "admin"),
-		uiPass:     strings.TrimSpace(os.Getenv("UI_PASSWORD")),
+		healthAddr: configValue("HEALTH_LISTEN", ":8081"),
+		uiUser:     configValue("UI_USER", "admin"),
 		maxHSAge:   maxHS,
 		mgr:        mgr,
 		dns:        dns,
@@ -215,7 +212,7 @@ func (w *WebServer) Start() error {
 		}()
 	}
 
-	configured, src, _, _, _ := w.authState()
+	configured, src, _, _ := w.authState()
 	w.logger.Logf("WebUI listening on %s (auth_configured=%v, source=%s, term=%v)", w.listenAddr, configured, src, w.isTermEnabled())
 	srv := &http.Server{
 		Addr:              w.listenAddr,
@@ -310,28 +307,25 @@ func (w *WebServer) activeUIUser() string {
 	return "admin"
 }
 
-func (w *WebServer) authState() (configured bool, source, user, envPass, passHash string) {
+func (w *WebServer) authState() (configured bool, source, user, passHash string) {
 	user = w.activeUIUser()
-	if strings.TrimSpace(w.uiPass) != "" {
-		return true, "env", user, w.uiPass, ""
-	}
 	if w.settings != nil {
 		st := w.settings.Get()
 		if st.UIPassHash != "" {
-			return true, "setup", user, "", st.UIPassHash
+			return true, "setup", user, st.UIPassHash
 		}
 	}
-	return false, "", user, "", ""
+	return false, "", user, ""
 }
 
 func (w *WebServer) isTermEnabled() bool {
-	if termEnvFlag() == "off" {
+	if terminalPolicy() == "off" {
 		return false
 	}
 	if w.settings != nil {
 		return w.settings.Get().TermEnabled
 	}
-	return termEnvFlag() == "on"
+	return terminalPolicy() == "on"
 }
 
 func clientIPFromRequest(r *http.Request) string {
@@ -493,17 +487,12 @@ func (w *WebServer) clearAllSessions() {
 }
 
 func (w *WebServer) verifyCredentials(user, pass string) (bool, string) {
-	configured, _, expectUser, envPass, passHash := w.authState()
+	configured, _, expectUser, passHash := w.authState()
 	if !configured {
 		return false, ""
 	}
 	uMatch := subtle.ConstantTimeCompare([]byte(user), []byte(expectUser)) == 1
-	pMatch := false
-	if envPass != "" {
-		pMatch = subtle.ConstantTimeCompare([]byte(pass), []byte(envPass)) == 1
-	} else if passHash != "" {
-		pMatch = VerifyPasswordHash(passHash, pass)
-	}
+	pMatch := VerifyPasswordHash(passHash, pass)
 	if uMatch && pMatch {
 		return true, expectUser
 	}
@@ -525,7 +514,7 @@ func (w *WebServer) authenticateRequest(r *http.Request) (authed bool, via strin
 
 func (w *WebServer) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(rw http.ResponseWriter, r *http.Request) {
-		configured, _, _, _, _ := w.authState()
+		configured, _, _, _ := w.authState()
 		isAPI := strings.HasPrefix(r.URL.Path, "/api/")
 		if !configured {
 			if isAPI {
@@ -572,7 +561,7 @@ func (w *WebServer) withAuth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (w *WebServer) handleAuthStatus(rw http.ResponseWriter, r *http.Request) {
-	configured, src, expectUser, _, _ := w.authState()
+	configured, src, expectUser, _ := w.authState()
 	authed := false
 	via := ""
 	user := ""
@@ -592,7 +581,7 @@ func (w *WebServer) handleAuthStatus(rw http.ResponseWriter, r *http.Request) {
 		"user":              user,
 		"default_user":      defUser,
 		"term_enabled":      w.isTermEnabled(),
-		"term_env_disabled": termEnvFlag() == "off",
+		"term_env_disabled": terminalPolicy() == "off",
 	})
 }
 
@@ -604,7 +593,7 @@ func (w *WebServer) handleAuthSetup(rw http.ResponseWriter, r *http.Request) {
 	w.setupMu.Lock()
 	defer w.setupMu.Unlock()
 
-	configured, _, _, _, _ := w.authState()
+	configured, _, _, _ := w.authState()
 	if configured {
 		writeJSON(rw, http.StatusConflict, map[string]string{"error": "аутентификация уже настроена"})
 		return
@@ -640,7 +629,7 @@ func (w *WebServer) handleAuthSetup(rw http.ResponseWriter, r *http.Request) {
 }
 
 func (w *WebServer) handleAuthLogin(rw http.ResponseWriter, r *http.Request) {
-	configured, _, _, _, _ := w.authState()
+	configured, _, _, _ := w.authState()
 	if !configured {
 		writeJSON(rw, http.StatusConflict, map[string]any{
 			"error":       "сначала задайте пароль при первом входе",
@@ -710,10 +699,10 @@ func (w *WebServer) handleAuthPassword(rw http.ResponseWriter, r *http.Request) 
 		writeJSON(rw, http.StatusServiceUnavailable, map[string]string{"error": "settings store unavailable"})
 		return
 	}
-	_, src, expectUser, _, passHash := w.authState()
-	if src != "setup" {
+	_, _, expectUser, passHash := w.authState()
+	if passHash == "" {
 		writeJSON(rw, http.StatusBadRequest, map[string]string{
-			"error": "пароль задан переменной окружения UI_PASSWORD и изменяется в настройках контейнера",
+			"error": "сначала настройте пароль WebUI",
 		})
 		return
 	}
@@ -898,30 +887,30 @@ func (w *WebServer) handleStatus(rw http.ResponseWriter, _ *http.Request) {
 	conflicts := w.mgr.DetectConflicts(cfgs)
 	applying, applyingOp := w.mgr.ApplyingState()
 	writeJSON(rw, http.StatusOK, map[string]any{
-		"version":        AppVersion,
-		"interfaces":     ifaces,
-		"configs":        cfgs,
-		"conflicts":      conflicts,
-		"applying":       applying,
-		"applying_op":    applyingOp,
-		"lan_iface":      w.mgr.lanIface,
-		"container_ip":   containerIP,
-		"gateway":        gw,
-		"container_ip6":  containerIP6,
-		"gateway6":       gw6,
-		"auto_route":     w.mgr.autoRoute,
-		"kill_switch":    w.mgr.killSwitch,
-		"multi_tunnel":   multiTun,
-		"subscriptions":  subs,
-		"default_policy": defPol,
-		"dns_upstreams":  upstreams,
-		"direct_dns":     directUpstreams,
-		"policy":         policyStats,
-		"failover":       foStatus,
-		"tg":             tgStatus,
+		"version":           AppVersion,
+		"interfaces":        ifaces,
+		"configs":           cfgs,
+		"conflicts":         conflicts,
+		"applying":          applying,
+		"applying_op":       applyingOp,
+		"lan_iface":         w.mgr.lanIface,
+		"container_ip":      containerIP,
+		"gateway":           gw,
+		"container_ip6":     containerIP6,
+		"gateway6":          gw6,
+		"auto_route":        w.mgr.autoRoute,
+		"kill_switch":       w.mgr.killSwitch,
+		"multi_tunnel":      multiTun,
+		"subscriptions":     subs,
+		"default_policy":    defPol,
+		"dns_upstreams":     upstreams,
+		"direct_dns":        directUpstreams,
+		"policy":            policyStats,
+		"failover":          foStatus,
+		"tg":                tgStatus,
 		"ros":               w.ros.Status(),
 		"term_enabled":      w.isTermEnabled(),
-		"term_env_disabled": termEnvFlag() == "off",
+		"term_env_disabled": terminalPolicy() == "off",
 		"logs":              w.logger.Lines(),
 	})
 }

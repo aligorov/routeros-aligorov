@@ -12,4 +12,4 @@ if [ ! -x .venv/bin/python3 ]; then
     .venv/bin/pip install --quiet pyyaml jsonschema
 fi
 
-exec .venv/bin/python3 scripts/_validate.py
+exec .venv/bin/python3 scripts/_validate.py "$@"

@@ -457,7 +457,7 @@
         <label class="chk"><input type="checkbox" id="setTermEnabled"> Включить Web-терминал (root sh)</label>
         <label class="chk"><input type="checkbox" id="setAllowConfigHooks"> Разрешить shell-хуки в .conf (PreUp/PostUp)</label>
       </div>
-      <div id="termEnvNote" class="mut hide" style="margin-bottom:10px;color:var(--warn)">TERM_ENABLE=off: Web-терминал принудительно отключён переменной окружения контейнера.</div>
+      <div id="termEnvNote" class="mut hide" style="margin-bottom:10px;color:var(--warn)">TERM_ENABLE=off: Web-терминал принудительно отключён в SQLite-профиле контейнера.</div>
       <div class="grid">
         <div><label class="mut">GeoSite URL</label><input id="setGeoSiteURL"></div>
         <div><label class="mut">GeoIP URL</label><input id="setGeoIPURL"></div>
@@ -1250,7 +1250,7 @@ function updateTermDisabledBanner(enabled, envDisabled = false) {
   const goBtn = document.getElementById('btnGoSettingsTerm');
   if (txt) {
     txt.textContent = envDisabled
-      ? 'TERM_ENABLE=off: Web-терминал принудительно отключён переменной окружения контейнера.'
+      ? 'TERM_ENABLE=off: Web-терминал принудительно отключён в SQLite-профиле контейнера.'
       : 'Включите «Включить Web-терминал (root sh)» во вкладке «Настройки».';
   }
   if (goBtn) goBtn.classList.toggle('hide', !!envDisabled);
@@ -2341,10 +2341,7 @@ async function loadSettings() {
     const webInfo = document.getElementById('webAuthInfo');
     const webForm = document.getElementById('webAuthPassForm');
     if (webInfo && webForm) {
-      if (s.ui_auth_source === 'env') {
-        webInfo.textContent = 'Пароль WebUI задан переменной окружения UI_PASSWORD (логин: ' + (s.ui_user || 'admin') + '). Для смены отредактируйте env контейнера.';
-        webForm.classList.add('hide');
-      } else if (s.ui_auth_source === 'setup') {
+      if (s.ui_auth_source === 'setup') {
         webInfo.textContent = 'Локальный пароль WebUI активен (PBKDF2-HMAC-SHA256, логин: ' + (s.ui_user || 'admin') + ').';
         document.getElementById('setWebUser').value = s.ui_user || 'admin';
         webForm.classList.remove('hide');

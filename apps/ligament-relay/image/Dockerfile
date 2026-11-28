@@ -7,7 +7,7 @@ FROM alpine:3.21
 
 ARG TARGETARCH
 
-RUN apk add --no-cache ca-certificates tzdata && \
+RUN apk add --no-cache ca-certificates tzdata python3 py3-yaml && \
     addgroup -g 1000 relay && adduser -D -u 1000 -G relay relay && \
     mkdir -p /app/config /app/data /app/keys /app/certs && \
     chown -R relay:relay /app
@@ -15,6 +15,7 @@ RUN apk add --no-cache ca-certificates tzdata && \
 WORKDIR /app
 
 COPY relay-linux-${TARGETARCH} /app/relay
+COPY profile.py /usr/local/bin/relay-profile
 COPY entrypoint.sh /entrypoint.sh
 
 RUN chmod +x /app/relay /entrypoint.sh

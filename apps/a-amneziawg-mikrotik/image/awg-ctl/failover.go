@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"html"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -114,9 +113,7 @@ func NewFailoverMonitor(mgr *TunnelManager, settings *SettingsStore, tg *TGNotif
 		f.markFn = mgr.ProbeMarkForInterface
 		f.switchFn = func(target string, standbyFast bool) error {
 			if standbyFast {
-				if err := mgr.SwitchPrimaryFast(target); err == nil {
-					return nil
-				}
+				return mgr.SwitchPrimaryFast(target)
 			}
 			return mgr.ActivateConfig(target)
 		}
@@ -302,7 +299,6 @@ func (f *FailoverMonitor) SwitchTo(target string, reason string) error {
 		f.logger.Logf("Failover: switched %s -> %s (%s)", currentPrimary, target, reason)
 	}
 	if f.tg != nil {
-		f.tg.ResolveIncident("blackout", "VPN-связь восстановлена", fmt.Sprintf("Переключено на <b>%s</b>", html.EscapeString(target)))
 		if sendFlapWarn {
 			f.tg.Notify(
 				TGKindWarn,
@@ -721,30 +717,17 @@ func (f *FailoverMonitor) pickCandidateLocked(enabled []ConfigMeta, upMap map[st
 		}
 		return c.Name
 	}
-	// Pass 3: everyone is in cooldown -> pick earliest expiring cooldown
+	// An untested cold spare may still be useful. A running tunnel that
+	// failed its probes cannot restore connectivity, even after cooldown.
 	var best string
 	var earliest time.Time
 	for _, c := range enabled {
-		if c.Name == exclude {
+		if c.Name == exclude || (upMap[c.Interface] && f.health[c.Name].State == "unhealthy") {
 			continue
 		}
 		cd := f.cooldownUntil[c.Name]
-		if best == "" || cd.Before(earliest) {
-			best = c.Name
-			earliest = cd
-		}
-	}
-	if best == "" {
-		// Sort deterministically fallback
-		names := make([]string, 0, len(enabled))
-		for _, c := range enabled {
-			if c.Name != exclude {
-				names = append(names, c.Name)
-			}
-		}
-		sort.Strings(names)
-		if len(names) > 0 {
-			return names[0]
+		if cd.After(now) && (best == "" || cd.Before(earliest)) {
+			best, earliest = c.Name, cd
 		}
 	}
 	return best

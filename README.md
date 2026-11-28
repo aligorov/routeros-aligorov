@@ -26,8 +26,7 @@ https://aligorov.github.io/routeros-aligorov/store.yaml
    ```sh
    ./scripts/new-app.sh my-app "Моё приложение"
    ```
-2. Отредактировать `apps/my-app/app.yaml` — внутри подробные комментарии по всем полям
-   (порты, переменные окружения, тома, inline-конфиги, секреты).
+2. Отредактировать порты и тома в `apps/my-app/app.yaml`. Для настроек приложения подключить постоянный том с приватной БД. Формат БД и способ первичной записи задаёт само приложение.
 3. Положить `apps/my-app/icon.png` (квадратная, от 128×128; плейсхолдер уже там).
 4. Пересобрать каталог и проверить:
    ```sh
@@ -36,14 +35,17 @@ https://aligorov.github.io/routeros-aligorov/store.yaml
    ```
 5. Закоммитить и запушить:
    ```sh
-   git add -A && git commit -m "add my-app" && git push
+   git add -- apps/my-app/app.yaml apps/my-app/README.md apps/my-app/icon.png store.yaml default.yaml index.html
+   git diff --cached --stat
+   git commit -m "add my-app"
+   git push
    ```
    Через ~1 минуту GitHub Pages обновится — приложение появится в App Store на роутере.
 
 ## store-combine: добавление контейнеров через Telegram-бота / MCP / CLI
 
-В `service/` живёт комбайн: проверяет Docker-образ (arm64 / amd64 для CHR, размер, env),
-генерирует манифест по официальной схеме, маскирует секреты, валидирует
+В `service/` живёт комбайн: проверяет Docker-образ (arm64 / amd64 для CHR, размер, порты),
+генерирует манифест по официальной схеме, валидирует
 и публикует в стор одной командой:
 
 ```sh
@@ -51,10 +53,10 @@ cd service && npm install
 npm run cli -- add docker.io/library/redis:7-alpine --port 6390:6379 --commit
 ```
 
-Интерфейсы: **Telegram-бот** (`/add <образ>` → YAML + кнопка «Опубликовать`),
+Интерфейсы: **Telegram-бот** (`/add <образ>` → YAML + кнопка «Опубликовать»),
 **MCP-сервер** (`npm run mcp` — инструменты `check_image`, `add_docker_image`, …
 для ИИ-агента), **CLI** (dry-run по умолчанию, `--commit` для публикации).
-Настройка и запуск бота как сервиса — `service/README.md`, переменные — `service/.env.example`.
+Настройки хранятся в приватной SQLite-БД. [Запуск сервиса и миграция настроек](service/README.md).
 
 ## Свои образы (GHCR)
 
@@ -82,10 +84,8 @@ npm run cli -- add docker.io/library/redis:7-alpine --port 6390:6379 --commit
 
 - Репозиторий **публичный**: никаких паролей, ключей, внутренних IP и доменов
   в `app.yaml`, README и иконках.
-- Пароли по умолчанию — только заглушки (`changeme`), менять после установки
-  (env меняется через `/app` → приложение → редактирование, затем перезапуск).
-- Для настоящих секретов — механизм `secrets:` и плейсхолдеры `[secret:name]`
-  (значение вводится при установке, в репозитории не хранится). Пример — в шаблоне.
+- Храните настройки и секреты новых образов в приватной БД на постоянном томе. Держите БД и резервные копии вне дерева публичного репозитория.
+- Карточки приложений используют образы с настройками в БД. Порядок переноса существующего тома указан в README каждого приложения.
 - `auto-update: false` — обновления контролируемо, тегом образа.
 
 ## Структура
@@ -109,7 +109,7 @@ scripts/ghcr-push.sh       # сборка arm64+amd64 образа (ARM64 + CHR)
 |---|---|---|
 | `A-amneziawg-mikrotik` | AmneziaWG 3.1 (`amneziawg-go` + `awg-quick`) с WebUI, QR, DNS-форвардером, Netwatch и REST-синком RouterOS | `http://<ip-роутера>:8092`, порт `51821:51820/udp` |
 | `A-openchat-node-server` | OpenChat Sovereign Mesh Node: STUN Rendezvous, Blind Mailbox, No-Exit Relay, MediaRelay и ShadowTLS v3 | порты `4433/udp`, `8443/tcp`, см. `apps/openchat-node-server/README.md` |
-| `A-openchat-push-gateway` | OpenChat Blind Push Gateway: обезличенные PushCapability (XChaCha20-Poly1305), APNs HTTP/2 и FCM | `http://<ip-роутера>:8088/health`, см. `apps/openchat-push-gateway/README.md` |
+| `A-openchat-push-gateway` | OpenChat Blind Push Gateway выдаёт обезличенные PushCapability и поддерживает APNs HTTP/2. В версии протокола v1 запросы FCM записываются в журнал | `http://<ip-роутера>:8088/health`, см. `apps/openchat-push-gateway/README.md` |
 | `A-ligament-ice` | Ligament ICE (`coturn` + `certbot`): WebRTC STUN/TURN/TURNS TLS с автовыпуском Let's Encrypt | порты `80/tcp`, `443`, `3478`, `5349`, см. `apps/ligament-ice/README.md` |
 | `A-ligament-relay` | Ligament Relay: edge-узел филиала Ligament 2FA (RADIUS 1812, HTTP/WS 8082, LDAP/LDAPS, offline TOTP) | порты `1812/udp`, `8082/tcp`, см. `apps/ligament-relay/README.md` |
 | `A-mikrotik-mcp` | Мульти-роутерный MCP-шлюз для RouterOS 7.24+ (REST API + Binary API over Streamable HTTP) | `http://<ip-роутера>:3000/healthz`, endpoint `/mcp` |

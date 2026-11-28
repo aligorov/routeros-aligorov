@@ -10,3 +10,16 @@ service/*.log
 .playwright-cli/
 .playwright-mcp/
 .zcode/
+
+# Private SQLite profiles and journals on application data volumes.
+apps/**/*.db
+apps/**/*.db3
+apps/**/*.sqlite
+apps/**/*.sqlite3
+apps/**/*.sqlite2
+apps/**/*.sqlitedb
+apps/**/*.s3db
+apps/**/*-wal
+apps/**/*-wal2
+apps/**/*-shm
+apps/**/*-journal

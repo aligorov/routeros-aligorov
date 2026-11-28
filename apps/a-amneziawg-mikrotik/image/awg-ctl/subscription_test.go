@@ -183,9 +183,9 @@ AllowedIPs = 0.0.0.0/0
 		t.Errorf("expected ETag %s, got %s", currentETag, st.LastETag)
 	}
 
-	// Check file was saved
-	saved, err := os.ReadFile(filepath.Join(srcDir, "awg0.conf"))
-	if err != nil || !strings.Contains(string(saved), "40000") {
+	// Check the persisted profile.
+	saved, err := mgr.ReadConfig("awg0.conf")
+	if err != nil || !strings.Contains(saved, "40000") {
 		t.Errorf("config file was not saved properly: %v", err)
 	}
 
@@ -275,9 +275,9 @@ AllowedIPs = 0.0.0.0/0, ::/0
 		t.Fatalf("initial sync failed: %v", err)
 	}
 
-	// Simulate modified local file while server still holds same ETag.
+	// Simulate an edited local profile while the server still holds the same ETag.
 	staleConf := strings.ReplaceAll(serverConf, "0.0.0.0/0, ::/0", "0.0.0.0/0")
-	if err := os.WriteFile(filepath.Join(srcDir, "dom25.conf"), []byte(staleConf), 0o600); err != nil {
+	if err := mgr.SaveConfig("dom25.conf", staleConf); err != nil {
 		t.Fatal(err)
 	}
 
@@ -287,8 +287,8 @@ AllowedIPs = 0.0.0.0/0, ::/0
 	if st := settings.Get().Subscriptions["dom25.conf"]; st.LastStatus != "ok" {
 		t.Errorf("expected LastStatus 'ok' after restore, got %q", st.LastStatus)
 	}
-	restored, err := os.ReadFile(filepath.Join(srcDir, "dom25.conf"))
-	if err != nil || !strings.Contains(string(restored), "::/0") {
+	restored, err := mgr.ReadConfig("dom25.conf")
+	if err != nil || !strings.Contains(restored, "::/0") {
 		t.Fatalf("expected SyncForce to restore server config with ::/0, err=%v content=%s", err, string(restored))
 	}
 
@@ -314,7 +314,7 @@ func TestWebStatusIncludesSubscriptionsAndSaveNormalizesURL(t *testing.T) {
 	ros := NewROSClient(dir, logger)
 	w := NewWebServer(":0", mgr, nil, ros, st, geo, pol, logger)
 	w.uiUser = "admin"
-	w.uiPass = "secret"
+	setTestWebPassword(t, w, "secret")
 
 	if _, err := st.SetSubscription("dom25.conf", SubscriptionConfig{
 		Token:      "awg_tok_980e538dba0a824da223d4a87f9d4c99",
@@ -412,8 +412,8 @@ func TestSubscriptionSyncPreservesPrimaryInMultiTunnel(t *testing.T) {
 	if active := mgr.GetActiveConfig(); active != "dom25.conf" {
 		t.Fatalf("expected primary to remain dom25.conf, got %q", active)
 	}
-	updated, err := os.ReadFile(filepath.Join(srcDir, "tok.conf"))
-	if err != nil || !strings.Contains(string(updated), "::/0") {
-		t.Fatalf("expected tok.conf updated on disk, err=%v content=%s", err, string(updated))
+	updated, err := mgr.ReadConfig("tok.conf")
+	if err != nil || !strings.Contains(updated, "::/0") {
+		t.Fatalf("expected persisted tok.conf update, err=%v content=%s", err, string(updated))
 	}
 }

@@ -1,119 +1,78 @@
-// Минимальный клиент GitHub REST API: атомарные коммиты через Git Data API.
+import { z } from "zod";
 import { config } from "../config.js";
 
-export interface TreeItem {
-  path: string;
-  mode: "100644";
-  type: "blob";
-  sha: string | null; // null = удалить
+export interface GitFile { sha: string; mode: string }
+export interface Snapshot { head: string; tree: string; files: Map<string, GitFile> }
+export interface GitWrite { path: string; data: Buffer; mode: "100644" | "100755" }
+export interface StoreRepository {
+  snapshot(): Promise<Snapshot>;
+  read(path: string, file: GitFile): Promise<Buffer>;
+  commit(snapshot: Snapshot, writes: GitWrite[], removes: string[], message: string): Promise<string>;
 }
+export class ChangedHead extends Error {}
 
-export class GitHub {
-  constructor(
-    private token: string,
-    private repo: string = config.githubRepo,
-  ) {}
+const sha = z.object({ sha: z.string() });
+const ref = z.object({ object: sha });
+const commitObject = z.object({ tree: sha });
+const tree = z.object({
+  truncated: z.boolean(),
+  tree: z.array(z.object({ path: z.string(), sha: z.string(), mode: z.string(), type: z.string() })),
+});
+const blob = z.object({ content: z.string(), encoding: z.literal("base64") });
 
-  private async api(path: string, init: RequestInit = {}): Promise<any> {
-    const r = await fetch(`https://api.github.com/repos/${this.repo}${path}`, {
-      ...init,
-      headers: {
-        Authorization: `Bearer ${this.token}`,
-        Accept: "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "store-combine",
-        ...(init.body ? { "Content-Type": "application/json" } : {}),
-        ...(init.headers ?? {}),
+export class GitHub implements StoreRepository {
+  constructor(private readonly token: string, private readonly repo = config.githubRepo) {}
+
+  private async request(path: string, method = "GET", body?: unknown): Promise<Response> {
+    return fetch(`https://api.github.com/repos/${this.repo}${path}`, {
+      method, headers: {
+        Authorization: `Bearer ${this.token}`, Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "store-combine",
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
       },
+      body: body === undefined ? undefined : JSON.stringify(body),
     });
-    if (!r.ok) {
-      const t = await r.text().catch(() => "");
-      throw new Error(`GitHub API ${path}: HTTP ${r.status} ${t.slice(0, 200)}`);
+  }
+
+  private async api(path: string, method = "GET", body?: unknown): Promise<unknown> {
+    const r = await this.request(path, method, body);
+    if (!r.ok) throw new Error(`GitHub ${method} ${path}: HTTP ${r.status}`);
+    return r.json();
+  }
+
+  private async head(): Promise<string> {
+    return ref.parse(await this.api("/git/ref/heads/main")).object.sha;
+  }
+
+  async snapshot(): Promise<Snapshot> {
+    const head = await this.head();
+    const treeSha = commitObject.parse(await this.api(`/git/commits/${head}`)).tree.sha;
+    const listing = tree.parse(await this.api(`/git/trees/${treeSha}?recursive=1`));
+    if (listing.truncated) throw new Error("GitHub вернул неполное дерево каталога");
+    return { head, tree: treeSha, files: new Map(listing.tree.filter((e) => e.type === "blob").map((e) => [e.path, e])) };
+  }
+
+  async read(_path: string, file: GitFile): Promise<Buffer> {
+    const result = blob.parse(await this.api(`/git/blobs/${file.sha}`));
+    return Buffer.from(result.content, "base64");
+  }
+
+  async commit(base: Snapshot, writes: GitWrite[], removes: string[], message: string): Promise<string> {
+    const changes: Array<{path: string; mode: string; type: "blob"; sha: string | null}> = [];
+    for (const { path, data, mode } of writes) {
+      const result = sha.parse(await this.api("/git/blobs", "POST", { encoding: "base64", content: data.toString("base64") }));
+      changes.push({ path, mode, type: "blob", sha: result.sha });
     }
-    return r.status === 204 ? null : r.json();
-  }
-
-  /** sha последнего коммита ветки */
-  ref(branch = "main"): Promise<{ object: { sha: string } }> {
-    return this.api(`/git/ref/heads/${branch}`);
-  }
-
-  commit(sha: string): Promise<{ tree: { sha: string } }> {
-    return this.api(`/git/commits/${sha}`);
-  }
-
-  createBlob(content: string | Buffer, encoding: "utf-8" | "base64"): Promise<{ sha: string }> {
-    return this.api(`/git/blobs`, {
-      method: "POST",
-      body: JSON.stringify({
-        content: Buffer.isBuffer(content) ? content.toString("base64") : content,
-        encoding,
-      }),
-    });
-  }
-
-  createTree(baseTree: string, tree: TreeItem[]): Promise<{ sha: string }> {
-    return this.api(`/git/trees`, {
-      method: "POST",
-      body: JSON.stringify({ base_tree: baseTree, tree }),
-    });
-  }
-
-  createCommit(message: string, tree: string, parents: string[]): Promise<{ sha: string }> {
-    return this.api(`/git/commits`, {
-      method: "POST",
-      body: JSON.stringify({ message, tree, parents }),
-    });
-  }
-
-  updateRef(branch: string, sha: string): Promise<unknown> {
-    return this.api(`/git/refs/heads/${branch}`, {
-      method: "PATCH",
-      body: JSON.stringify({ sha, force: false }),
-    });
-  }
-
-  /** Содержимое каталога: [{name, path, sha, type}] */
-  listDir(dirPath: string): Promise<Array<{ name: string; path: string; sha: string; type: string }>> {
-    return this.api(`/contents/${dirPath}`);
-  }
-
-  /** Текст файла (utf-8), null если 404 */
-  async fileText(path: string): Promise<string | null> {
-    const r = await fetch(`https://api.github.com/repos/${this.repo}/contents/${path}`, {
-      headers: {
-        Authorization: `Bearer ${this.token}`,
-        Accept: "application/vnd.github.raw+json",
-        "User-Agent": "store-combine",
-      },
-    });
-    if (r.status === 404) return null;
-    if (!r.ok) throw new Error(`GitHub contents ${path}: HTTP ${r.status}`);
-    return r.text();
-  }
-
-  /** Атомарный коммит набора изменений в ветку. Возвращает короткий sha. */
-  async applyChanges(
-    adds: Record<string, Buffer | string>,
-    removes: string[],
-    message: string,
-    branch = "main",
-  ): Promise<string> {
-    const { object } = await this.ref(branch);
-    const { tree } = await this.commit(object.sha);
-
-    const treeItems: TreeItem[] = [];
-    for (const [p, content] of Object.entries(adds)) {
-      const encoding = Buffer.isBuffer(content) ? "base64" : "utf-8";
-      const sha = await this.createBlob(content, encoding).then((b) => b.sha);
-      treeItems.push({ path: p, mode: "100644", type: "blob", sha });
+    for (const path of removes) changes.push({ path, mode: base.files.get(path)!.mode, type: "blob", sha: null });
+    const newTree = sha.parse(await this.api("/git/trees", "POST", { base_tree: base.tree, tree: changes }));
+    const commit = sha.parse(await this.api("/git/commits", "POST", { message, tree: newTree.sha, parents: [base.head] }));
+    const response = await this.request("/git/refs/heads/main", "PATCH", { sha: commit.sha, force: false });
+    if (!response.ok) {
+      if ((response.status === 409 || response.status === 422) && await this.head() !== base.head) {
+        throw new ChangedHead("Ветка обновлена во время публикации");
+      }
+      throw new Error(`GitHub: обновление main: HTTP ${response.status}`);
     }
-    for (const p of removes) {
-      treeItems.push({ path: p, mode: "100644", type: "blob", sha: null });
-    }
-    const newTree = await this.createTree(tree.sha, treeItems);
-    const commit = await this.createCommit(message, newTree.sha, [object.sha]);
-    await this.updateRef(branch, commit.sha);
-    return commit.sha.slice(0, 7);
+    return commit.sha;
   }
 }

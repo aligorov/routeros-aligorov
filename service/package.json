@@ -9,7 +9,11 @@
     "http": "tsx src/http.ts",
     "bot": "tsx src/bot.ts",
     "cli": "tsx src/cli.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "settings": "python3 src/settings.py",
+    "migrate-config": "tsx src/migrate-config.ts",
+    "migrate-compose": "tsx src/migrate-compose.ts",
+    "test": "node --import tsx --test test/*.test.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",

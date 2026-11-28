@@ -1,37 +1,31 @@
-import * as AjvNS from "ajv";
-import * as FormatsNS from "ajv-formats";
+import { Ajv, type Plugin } from "ajv";
+import formats from "ajv-formats";
 import { readFileSync } from "node:fs";
 import { schemaPath } from "../config.js";
 
-const AjvCtor: any = (AjvNS as any).default ?? AjvNS; // CJS-интероп под NodeNext
-const addFormats: any = (FormatsNS as any).default ?? FormatsNS;
-const ajv = new AjvCtor({ allErrors: true, strict: false });
-addFormats(ajv);
-const schema = JSON.parse(readFileSync(schemaPath, "utf8"));
-const validateFn = ajv.compile(schema);
+const ajv = new Ajv({ allErrors: true, strict: false });
+(formats as unknown as Plugin<unknown>)(ajv);
+const validateFn = ajv.compile(JSON.parse(readFileSync(schemaPath, "utf8")));
 
-export interface AppManifest {
-  [k: string]: any;
+export interface AppService extends Record<string, unknown> {
+  image: string;
+  ports?: (string | { published: number; target: number; protocol?: string })[];
+}
+export interface AppManifest extends Record<string, unknown> {
+  name?: string;
+  category?: string;
+  icon?: string;
+  services: Record<string, AppService>;
 }
 
-/** Ошибки манифеста по официальной схеме RouterOS; пустой список = валиден. */
-export function manifestErrors(doc: AppManifest): string[] {
-  // в исходнике apps/*/app.yaml иконка может быть относительной (build.ts
-  // перепишет её на абсолютный URL) — для проверки схемы подставляем заглушку
-  const probe =
-    doc.icon && !String(doc.icon).startsWith("http")
-      ? { ...doc, icon: "https://example.com/icon.png" }
-      : doc;
-  const ok = validateFn(probe);
-  if (ok) return [];
-  return (validateFn.errors ?? []).map(
-    (e: any) => `${e.instancePath || "/"}: ${e.message ?? e.keyword}`,
-  );
+export function manifestErrors(doc: unknown): string[] {
+  const probe = doc && typeof doc === "object" && "icon" in doc && typeof doc.icon === "string"
+    && !/^https?:\/\//.test(doc.icon) ? { ...doc, icon: "https://example.com/icon.png" } : doc;
+  if (validateFn(probe)) return [];
+  return (validateFn.errors ?? []).map((e) => `${e.instancePath || "/"}: ${e.message ?? e.keyword}`);
 }
 
-export function assertValid(doc: AppManifest, label: string): void {
+export function assertValid(doc: unknown, label: string): asserts doc is AppManifest {
   const errors = manifestErrors(doc);
-  if (errors.length) {
-    throw new Error(`${label}: манифест не прошёл схему:\n  - ${errors.join("\n  - ")}`);
-  }
+  if (errors.length) throw new Error(`${label}: манифест не прошёл схему:\n  - ${errors.join("\n  - ")}`);
 }

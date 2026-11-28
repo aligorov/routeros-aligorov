@@ -1,136 +1,79 @@
-# store-combine — комбайн app-store
+# Store Combine
 
-Сервис добавления контейнеров в стор `routeros-aligorov` тремя способами:
-**Telegram-бот**, **MCP-инструменты** (для ИИ-агента) и **CLI**.
+Store Combine проверяет архитектуру Docker-образов, создаёт манифесты RouterOS, собирает каталог и публикует изменения через локальный Git или GitHub API. У сервиса есть CLI, Telegram-бот и MCP по stdio или HTTP.
 
-Что делает: проверяет образ (arm64 / amd64 для CHR! размер, порты, env) → генерирует
-`apps/<имя>/app.yaml` по официальной схеме RouterOS → placeholder-иконка →
-валидация → пересборка `store.yaml` → коммит+push → стор обновляется на GitHub Pages.
+## Локальный запуск
 
-Образ в Docker Hub: `aligorov/store-combine:latest` (arm64+amd64).
+Нужны Node.js 20.12+ и Python 3.9+ с SQLite. Для проверки схемы и сборки нужны PyYAML и jsonschema. Из корня репозитория выполните команды ниже. Шаг сборки подготавливает Python-зависимости при их отсутствии.
 
-## Быстрый старт (CLI, без токенов)
+```sh
+./scripts/build.sh
+cd service
+npm ci
+npm run settings -- init
+npm run cli -- check docker.io/library/nginx:1.27-alpine
+npm run cli -- add docker.io/library/redis:7-alpine --name redis --port 6390:6379
+npm run cli -- list
+```
+
+Команда `add` показывает манифест. Для публикации повторите её с `--commit`. `import` принимает локальный Compose или HTTP(S) URL, `remove` принимает имя приложения. Без `--commit` эти команды показывают предпросмотр.
+
+## Настройки SQLite
+
+БД находится в `service/data/store-combine.sqlite3`, в контейнере — `/app/data/store-combine.sqlite3`. Каталог приватный, файл имеет права `0600`. Резервная копия содержит секреты. Сервис читает настройки при старте. После их изменения перезапустите соответствующий процесс.
+
+```sh
+npm run settings -- set TELEGRAM_BOT_TOKEN
+npm run settings -- set TELEGRAM_ALLOWED_IDS
+npm run settings -- set MCP_TOKEN
+```
+
+Команда попросит значение. Секрет вводится без отображения. В автоматической конфигурации можно передать значение через стандартный ввод. Для однократной миграции прежнего файла выполните `npm run migrate-config -- .env`. Импорт атомарен и остановится при конфликте с изменённой настройкой БД. Прежний файл остаётся у владельца. Переключатель автоматических коммитов больше не действует.
+
+| Ключ | Назначение |
+|---|---|
+| `PUBLISHER` | `local`, `github-api` или `auto`. Для контейнера без клона выберите `github-api`. |
+| `REPO_DIR` | Абсолютный путь к клону в режиме `local`. При запуске из репозитория исходное значение можно оставить пустым. |
+| `STORE_BASE_URL`, `GITHUB_REPO` | Базовый URL каталога и репозиторий назначения в формате owner/repo. |
+| `GITHUB_TOKEN` | Токен GitHub для выбранного репозитория с Metadata read и Contents read/write. |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_IDS` | Токен бота и список разрешённых числовых ID через запятую. |
+| `MCP_TOKEN`, `PORT` | Bearer для HTTP MCP и порт прослушивания. Порт по умолчанию 8765. |
+| `ALLOW_UNAUTH_MCP` | `0` по умолчанию, HTTP MCP требует Bearer. Значение `1` разрешает доступ без Bearer при пустом токене. |
+| `APP_NAME_PREFIX` | Префикс имён новых приложений, по умолчанию `A-`. |
+
+## Запуск интерфейсов
+
+- `npm run bot` запускает Telegram-бота. Команды `/add`, `/import`, `/remove` предлагают конкретное действие. Кнопка подтверждения действует один раз и привязана к сообщению и пользователю. `/check` и `/list` доступны для чтения.
+- `npm run mcp` запускает MCP по stdio. `npm run http` поднимает HTTP MCP на `/mcp` и проверку готовности процесса на `/healthz`. Для HTTP передайте заголовок `Authorization: Bearer <токен из БД>`.
+- `check_image`, `list_apps`, `store_status` читают состояние. `add_docker_image`, `import_compose`, `remove_app`, `publish_app` требуют `commit: true` для записи. После предпросмотра повторите то же действие с подтверждением. В локальном Git `publish_app` с именем публикует ручные изменения указанного приложения. Вызов без имени пересобирает индекс зафиксированных приложений. В режиме GitHub API пересборка использует содержимое удалённой ветки.
+
+## Запуск из Docker
+
+Compose собирает сервис из этого checkout и монтирует `./data` в `/app/data`. На хосте сначала инициализируйте БД и укажите `PUBLISHER`, `GITHUB_TOKEN` и параметры нужного входа.
 
 ```sh
 cd service
-npm install
-npm run cli -- check docker.io/library/nginx:1.27-alpine   # проверка образа
-npm run cli -- add docker.io/library/redis:7-alpine        # dry-run (показ YAML)
-npm run cli -- add docker.io/library/redis:7-alpine --commit --name redis --port 6379:6379
-npm run cli -- import /путь/docker-compose.yml [--name имя] [--commit]   # импорт compose (M2)
-npm run cli -- import https://example.com/docker-compose.yml             # compose по URL
+docker compose up --build -d bot
+docker compose --profile mcp up --build -d mcp-http
 ```
 
-## Telegram-бот
+Если порт сервера в БД изменён, укажите этот внутренний порт в правой части сопоставления `ports` у `mcp-http`. Для локального публикатора смонтируйте клон, задайте в БД `REPO_DIR` на путь внутри контейнера и настройте Git-доступ к upstream.
 
-1. В `@BotFather` → `/newbot` → получить токен.
-2. В `@userinfobot` узнать свой ID.
-3. `cp .env.example .env`, заполнить `TELEGRAM_BOT_TOKEN` и `TELEGRAM_ALLOWED_IDS`.
-4. Запуск: `npm run bot` (читает `.env`? — нет, экспортируйте: `set -a; source .env; set +a; npm run bot`).
+## Перенос настроек сторонних приложений
 
-Команды бота:
-
-- `/add docker.io/library/redis:7-alpine redis` → бот пришлёт YAML и кнопки
-  «✅ Опубликовать / Отмена»
-- `/import <URL docker-compose.yml>` или просто прислать файл `.yml/.yaml`
-  документом 📎 → импорт compose с отчётом о предупреждениях
-- `/check <образ>` — проверка без добавления
-- `/list`, `/remove <имя>`
-
-Чужим пользователям бот не отвечает (белый список ID).
-
-## Запуск в Docker
-
-**Вариант A — remote-режим (рекомендуется, без монтирования репо):**
+Новые манифесты не копируют параметры окружения из метаданных образа. Образ, которому нужны настройки, должен уметь получать их из своей БД. При обнаружении явных `environment` или `env_file` импорт остановится до публикации.
 
 ```sh
-docker run -d --name store-combine \
-  -e GITHUB_TOKEN=github_pat_... \
-  -e PUBLISHER=github-api \
-  -e TELEGRAM_BOT_TOKEN=... -e TELEGRAM_ALLOWED_IDS=... \
-  aligorov/store-combine:latest
+npm run migrate-compose -- ./docker-compose.yml имя-сервиса /приватный/путь/profile.sqlite3
 ```
 
-Нужен fine-grained PAT (только этот репо, Metadata:R + Contents:RW) —
-публикация идёт через GitHub Git Data API атомарным коммитом.
+Это локальная операция. Она создаёт **новый** SQLite-файл с таблицей `settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)`. Явные значения сервиса имеют приоритет над файлами, последние файлы имеют приоритет над предыдущими. Команда не заменяет существующий файл. БД следует поместить в постоянный том приложения, если оно поддерживает эту схему. Для других приложений перенесите данные в их нативную схему. Уберите старые директивы окружения после проверки запуска с БД. В публичный каталог попадают декларации томов и манифест, секреты остаются в частном хранилище.
 
-**Вариант B — локальный режим (клон репо в контейнере):**
+## Проверки
 
 ```sh
-docker run -d --name store-combine \
-  -v /путь/к/routeros-aligorov:/repo -e REPO_DIR=/repo \
-  -e STORE_BASE_URL=https://aligorov.github.io/routeros-aligorov \
-  -e TELEGRAM_BOT_TOKEN=... -e TELEGRAM_ALLOWED_IDS=... \
-  aligorov/store-combine:latest
+npm run typecheck
+npm test
 ```
 
-Для `git push` в варианте B нужен настроенный git-доступ к GitHub внутри тома.
-
-## HTTP API (MCP)
-
-`MCP_TOKEN=... PORT=8765 npm run http` — streamable HTTP MCP на `/mcp`
-(bearer-авторизация) + `GET /healthz`. Подключение агентом:
-
-```json
-{ "mcpServers": { "store-combine": {
-    "type": "http", "url": "http://host:8765/mcp",
-    "headers": { "Authorization": "Bearer ..." } } } }
-```
-
-Инструменты: `check_image`, `add_docker_image`, `import_compose`,
-`publish_app`, `list_apps`, `remove_app`, `store_status`.
-
-## MCP (для агента)
-
-```sh
-npm run mcp   # stdio-сервер: check_image, add_docker_image, publish_app, list_apps, remove_app, store_status
-```
-
-Регистрация в проекте (`.mcp.json`):
-
-```json
-{
-  "mcpServers": {
-    "store-combine": { "command": "npm", "args": ["run", "--prefix", "/Users/aleksey/Documents/routeros-aligorov/service", "mcp"] }
-  }
-}
-```
-
-## Запуск бота как сервис (macOS, launchd)
-
-`~/Library/LaunchAgents/app.aligorov.store-combine.plist`:
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>app.aligorov.store-combine</string>
-  <key>WorkingDirectory</key><string>/Users/aleksey/Documents/routeros-aligorov/service</string>
-  <key>EnvironmentVariables</key><dict>
-    <key>TELEGRAM_BOT_TOKEN</key><string>ВАШ_ТОКЕН</string>
-    <key>TELEGRAM_ALLOWED_IDS</key><string>ВАШ_ID</string>
-  </dict></dict>
-  <key>ProgramArguments</key><array>
-    <string>/usr/local/bin/npm</string><string>run</string><string>bot</string>
-  </array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>/tmp/store-combine.log</string>
-  <key>StandardErrorPath</key><string>/tmp/store-combine.err</string>
-</dict></plist>
-```
-
-`launchctl load ~/Library/LaunchAgents/app.aligorov.store-combine.plist`
-(путь к npm: `which npm`; Homebrew на arm — `/opt/homebrew/bin/npm`).
-
-## Безопасность
-
-- Репозиторий публичный: перед коммитом — авто-скан на токены/ключи/пароли/приватные IP.
-- Ключи env вида `*PASSWORD*`, `*SECRET*`, `*TOKEN*`, `*KEY*` превращаются в
-  `secrets:` + `[secret:имя]` — значения не попадают в репо.
-- Бот отвечает только ID из `TELEGRAM_ALLOWED_IDS`.
-- Коммит из CLI/MCP — только с явным `--commit` / `commit: true`.
-
-## Конфигурация
-
-См. `.env.example`: `REPO_DIR`, `STORE_BASE_URL`, `TELEGRAM_*`, `ALLOW_COMMIT`.
+Регрессионные проверки используют временный Git-репозиторий и локальные фикстуры. Для проверки текущего каталога из корня выполните `./scripts/validate.sh`.

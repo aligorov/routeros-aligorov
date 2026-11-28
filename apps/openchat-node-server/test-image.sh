@@ -1,0 +1,67 @@
+#!/bin/sh
+# Exercise the packaged entrypoint on a disposable volume, without host ports or network access.
+set -eu
+image=${1:-openchat-node-server:1.2.1-local}
+container=$(docker run --pull never --network none --detach "$image")
+trap 'docker rm -f -v "$container" >/dev/null' EXIT
+trap 'exit 1' HUP INT TERM
+docker exec -i --user openchat "$container" /bin/sh -se <<'CHECK'
+set -eu
+node=/app/openchat-node
+data=/var/lib/openchat
+"$node" version | grep -F '1.2.1'
+test ! -e "$data/node_config.db"
+"$node" configure -dir "$data" -listen '[::]:4433' -advertise node.example:9443 \
+    -tls-listen off -reality-listen '[::]:8444' -sni-donor donor.example:443
+i=0
+until "$node" uri -dir "$data" >/dev/null 2>&1; do
+    i=$((i + 1))
+    [ "$i" -lt 15 ] || exit 1
+    sleep 1
+done
+"$node" uri -dir "$data" | grep -q 'node.example:9443'
+"$node" uri -dir "$data" | grep -q 'reality=8444'
+test "$(stat -c %a "$data/node_config.db")" = 600
+CHECK
+docker restart "$container" >/dev/null
+docker exec --user openchat "$container" /app/openchat-node run -dir /var/lib/openchat -check-config
+docker exec -i --user openchat "$container" /bin/sh -se <<'CHECK'
+set -eu
+umask 077
+node=/app/openchat-node
+data=$(mktemp -d)
+for secret in original wrong password; do
+    "$node" provision -secret-file "$data/$secret" >/dev/null
+done
+configure_tg() {
+    "$node" configure -dir "$data" -listen 127.0.0.1:0 -advertise listener \
+        -tls-listen off -enable-tg-gateway -tg-listen 127.0.0.1:1080 -tg-user fixture \
+        -tg-password-file "$data/password" -pin-file "$1" -tg-invitation-file "$data/invitation"
+}
+start_tg() {
+    "$node" run -dir "$data" >/dev/null 2>&1 &
+    daemon=$!
+    i=0
+    until [ -s "$data/invitation" ]; do
+        kill -0 "$daemon"
+        i=$((i + 1))
+        [ "$i" -lt 15 ] || exit 1
+        sleep 1
+    done
+    kill -TERM "$daemon"
+    wait "$daemon"
+}
+configure_tg "$data/original"
+start_tg
+test -s "$data/openchat.db"
+before=$(sha256sum "$data/node_config.db")
+if configure_tg "$data/wrong" 2>"$data/import-error"; then
+    echo 'Unexpectedly accepted the wrong PIN for an existing gateway database' >&2
+    exit 1
+fi
+grep -q 'cannot unlock the existing gateway database' "$data/import-error"
+test "$before" = "$(sha256sum "$data/node_config.db")"
+rm "$data/original" "$data/wrong" "$data/password" "$data/invitation"
+start_tg
+CHECK
+echo 'Passed SQLite bootstrap, restart, REALITY-only mode and rejection of an incorrect gateway PIN.'

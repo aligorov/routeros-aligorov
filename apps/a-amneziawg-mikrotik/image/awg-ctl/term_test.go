@@ -77,7 +77,7 @@ func TestTermRunnerCDStreamAndKill(t *testing.T) {
 }
 
 func TestWebETagGzipAndTermEndpoint(t *testing.T) {
-	t.Setenv("TERM_ENABLE", "on")
+	setTestConfig(t, "TERM_ENABLE", "on")
 	dir := t.TempDir()
 	logger := NewRingLogger(20)
 	mgr := NewTunnelManager(dir, filepath.Join(dir, "run"), "eth0", true, true, logger)
@@ -87,7 +87,7 @@ func TestWebETagGzipAndTermEndpoint(t *testing.T) {
 	ros := NewROSClient(dir, logger)
 	w := NewWebServer(":0", mgr, nil, ros, st, geo, pol, logger)
 	w.uiUser = "admin"
-	w.uiPass = "secret"
+	setTestWebPassword(t, w, "secret")
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /", w.withAuth(w.handleIndex))

@@ -1,13 +1,11 @@
 // CLI: npm run cli -- <команда>
 //   check <image>
-//   add <image> [--name n] [--descr "d"] [--category c] [--arch any|arm64|amd64|chr|both] [--env K=V]... [--port 8080:80]... [--commit]
+//   add <image> [--name n] [--descr "d"] [--category c] [--arch any|arm64|amd64|chr|both] [--port 8080:80]... [--commit]
 //   list
 //   remove <name> [--commit]
-import path from "node:path";
 import { checkImage, formatInfo, type TargetArch } from "./core/registry.js";
 import { buildAppFiles } from "./core/converter.js";
 import { listApps, publishApp, removeApp, publisherMode } from "./core/publisher.js";
-import { config } from "./config.js";
 
 const VALID_ARCHES = new Set<TargetArch>(["any", "arm64", "amd64", "chr", "both"]);
 function parseArch(raw?: string): TargetArch | undefined {
@@ -72,7 +70,7 @@ async function main() {
       }, await listApps());
       console.log(formatInfo(r.info));
       console.log(`\n--- apps/${r.name}/app.yaml ---\n${r.files["app.yaml"]}`);
-      if (commit || config.allowCommit) {
+      if (commit) {
         const res = await publishApp(r.name, r.files);
         console.log(
           res.commit
@@ -91,22 +89,15 @@ async function main() {
       const source = rest[0];
       if (!source) throw new Error("usage: import <docker-compose.yml | URL> [--name n] [--arch any|arm64|amd64|chr|both] [--commit]");
       const { importCompose, loadCompose } = await import("./core/compose.js");
-      const isRemote = /^https?:\/\//.test(source);
       const content = await loadCompose(source);
       const r = await importCompose(content, {
         name,
         arch,
-        ...(isRemote
-          ? { allowEnvFile: false }
-          : { baseDir: path.dirname(path.resolve(source)) }),
       });
       if (r.warnings.length) console.log(`\n⚠️ Предупреждения:\n${r.warnings.map((w) => `  - ${w}`).join("\n")}`);
-      if (r.secretLocalEnv.length) {
-        console.log(`\n🔒 Секреты сохранены ТОЛЬКО локально (введите при установке):`);
-        for (const s of r.secretLocalEnv) console.log(`  ${s.split("=")[0]}=***`);
-      }
+
       console.log(`\n--- apps/${r.name}/app.yaml ---\n${r.files["app.yaml"]}`);
-      if (commit || config.allowCommit) {
+      if (commit) {
         const res = await publishApp(r.name, r.files);
         console.log(
           res.commit
@@ -120,7 +111,7 @@ async function main() {
     }
     case "list": {
       for (const { dir, manifest } of await listApps()) {
-        const imgs = Object.values<any>(manifest.services ?? {})
+        const imgs = Object.values(manifest.services)
           .map((s) => s.image)
           .join(", ");
         console.log(`- ${dir}  [${manifest.category ?? "?"}]  ${imgs}`);
@@ -131,7 +122,7 @@ async function main() {
     case "remove": {
       const commit = boolFlag("--commit");
       if (!rest[0]) throw new Error("usage: remove <name> [--commit]");
-      if (!commit && !config.allowCommit) {
+      if (!commit) {
         console.log(`dry-run: удалить apps/${rest[0]} — добавьте --commit`);
         break;
       }
@@ -141,7 +132,7 @@ async function main() {
     }
     default:
       console.log(
-        "Команды: check <image> | add <image> [--name --descr --category --arch any|arm64|amd64|chr|both --env K=V --port h:c] [--commit] | import <compose> [--name --arch] [--commit] | list | remove <name> [--commit]",
+        "Команды: check <image> | add <image> [--name --descr --category --arch any|arm64|amd64|chr|both --port h:c] [--commit] | import <compose> [--name --arch] [--commit] | list | remove <name> [--commit]",
       );
   }
 }

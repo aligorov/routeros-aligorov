@@ -1,0 +1,21 @@
+name: A-openchat-node-server
+descr: "OpenChat Sovereign Mesh Node v1.2.1 — STUN Rendezvous, Blind Mailbox, No-Exit Relay, MediaRelay (UDP :4433), ShadowTLS v3 (TCP :8443) & XTLS REALITY (TCP :8444)"
+page: https://github.com/aligorov/routeros-aligorov/tree/main/apps/openchat-node-server
+category: messaging
+icon: icon.png
+auto-update: false
+
+services:
+  openchat-node-server:
+    image: ghcr.io/aligorov/routeros-aligorov/openchat-node-server:1.2.1
+    hostname: openchat-node-server
+    ports:
+      - 4433:4433/udp
+      - 8443:8443/tcp
+      - 8444:8444/tcp
+    volumes:
+      - openchat-data:/var/lib/openchat
+    restart: unless-stopped
+
+volumes:
+  openchat-data: {}

@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const AppVersion = "1.7.6"
+const AppVersion = "1.7.8"
 
 const (
 	ROSModeGateway     = "gateway"
@@ -110,16 +110,16 @@ type AppSettings struct {
 }
 
 type SubscriptionConfig struct {
-	Token         string    `json:"token"`                     // Токен клиента awg_tok_...
-	APIPort       int       `json:"api_port"`                  // Порт API сервера (стандартный 8443)
-	APIHost       string    `json:"api_host,omitempty"`        // Кастомный IP/хост сервера (если пустой, берётся из Endpoint)
-	URL           string    `json:"url,omitempty"`             // Полный URL или vpn://
-	AutoUpdate    bool      `json:"auto_update"`               // Автоматическое обновление по графику
-	IntervalMin   int       `json:"interval_min,omitempty"`    // График проверки в минутах (по умолчанию 30)
-	SyncOnFailure bool      `json:"sync_on_failure"`           // Опрос при сбое handshake / UNHEALTHY
-	LastSync      time.Time `json:"last_sync,omitempty"`       // Время последней синхронизации
-	LastStatus    string    `json:"last_status,omitempty"`     // "ok", "not_modified", "error: ..."
-	LastETag      string    `json:"last_etag,omitempty"`       // ETag ответа сервера
+	Token         string    `json:"token"`                  // Токен клиента awg_tok_...
+	APIPort       int       `json:"api_port"`               // Порт API сервера (стандартный 8443)
+	APIHost       string    `json:"api_host,omitempty"`     // Кастомный IP/хост сервера (если пустой, берётся из Endpoint)
+	URL           string    `json:"url,omitempty"`          // Полный URL или vpn://
+	AutoUpdate    bool      `json:"auto_update"`            // Автоматическое обновление по графику
+	IntervalMin   int       `json:"interval_min,omitempty"` // График проверки в минутах (по умолчанию 30)
+	SyncOnFailure bool      `json:"sync_on_failure"`        // Опрос при сбое handshake / UNHEALTHY
+	LastSync      time.Time `json:"last_sync,omitempty"`    // Время последней синхронизации
+	LastStatus    string    `json:"last_status,omitempty"`  // "ok", "not_modified", "error: ..."
+	LastETag      string    `json:"last_etag,omitempty"`    // ETag ответа сервера
 }
 
 type SettingsView struct {
@@ -139,38 +139,38 @@ type SettingsUpdate struct {
 }
 
 type SettingsStore struct {
-	path string
-	mu   sync.RWMutex
-	val  AppSettings
+	dir string
+	mu  sync.RWMutex
+	val AppSettings
 }
 
-func defaultSettingsFromEnv() AppSettings {
-	defPol := strings.ToLower(envOr("AWG_DEFAULT_POLICY", "proxy"))
+func defaultSettings() AppSettings {
+	defPol := strings.ToLower(configValue("AWG_DEFAULT_POLICY", "proxy"))
 	if defPol != "direct" {
 		defPol = "proxy"
 	}
-	foMode := strings.ToLower(envOr("AWG_FAILOVER_MODE", "off"))
+	foMode := strings.ToLower(configValue("AWG_FAILOVER_MODE", "off"))
 	if foMode != "switch" && foMode != "standby" {
 		foMode = "off"
 	}
-	multi := envOr("AWG_MULTI_TUNNEL", "off") == "on" || foMode == "standby"
-	foTrig := strings.ToLower(envOr("AWG_FAILOVER_TRIGGER", "hybrid"))
+	multi := configValue("AWG_MULTI_TUNNEL", "off") == "on" || foMode == "standby"
+	foTrig := strings.ToLower(configValue("AWG_FAILOVER_TRIGGER", "hybrid"))
 	if foTrig != "handshake" && foTrig != "probe" {
 		foTrig = "hybrid"
 	}
-	foProbeRaw := envOr("AWG_FAILOVER_PROBE", "1.1.1.1:443")
-	foProbeMethod := normalizeProbeMethod(envOr("AWG_FAILOVER_PROBE_METHOD", ProbeMethodTCP), foProbeRaw)
-	tgThread, _ := strconv.Atoi(envOr("TG_THREAD_ID", "0"))
-	tgAlertThread, _ := strconv.Atoi(envOr("TG_ALERT_THREAD_ID", "0"))
-	tgToken := strings.TrimSpace(os.Getenv("TG_BOT_TOKEN"))
-	tgChat := strings.TrimSpace(os.Getenv("TG_CHAT_ID"))
-	tgEnabled := envOr("TG_ENABLE", "") == "on" || (tgToken != "" && tgChat != "" && envOr("TG_ENABLE", "") != "off")
+	foProbeRaw := configValue("AWG_FAILOVER_PROBE", "1.1.1.1:443")
+	foProbeMethod := normalizeProbeMethod(configValue("AWG_FAILOVER_PROBE_METHOD", ProbeMethodTCP), foProbeRaw)
+	tgThread, _ := strconv.Atoi(configValue("TG_THREAD_ID", "0"))
+	tgAlertThread, _ := strconv.Atoi(configValue("TG_ALERT_THREAD_ID", "0"))
+	tgToken := strings.TrimSpace(configValue("TG_BOT_TOKEN", ""))
+	tgChat := strings.TrimSpace(configValue("TG_CHAT_ID", ""))
+	tgEnabled := configValue("TG_ENABLE", "") == "on" || (tgToken != "" && tgChat != "" && configValue("TG_ENABLE", "") != "off")
 	nodeName, _ := os.Hostname()
-	if n := strings.TrimSpace(os.Getenv("TG_NODE_NAME")); n != "" {
+	if n := strings.TrimSpace(configValue("TG_NODE_NAME", "")); n != "" {
 		nodeName = n
 	}
 
-	rosAPITLS := envOr("ROS_API_TLS", "off") == "on"
+	rosAPITLS := configValue("ROS_API_TLS", "off") == "on"
 	defAPIPort := 8728
 	if rosAPITLS {
 		defAPIPort = 8729
@@ -178,14 +178,14 @@ func defaultSettingsFromEnv() AppSettings {
 
 	return AppSettings{
 		DefaultPolicy:      defPol,
-		AutoRoute:          envOr("AWG_AUTO_ROUTE", "on") == "on",
-		KillSwitch:         envOr("AWG_KILLSWITCH", "on") == "on",
+		AutoRoute:          configValue("AWG_AUTO_ROUTE", "on") == "on",
+		KillSwitch:         configValue("AWG_KILLSWITCH", "on") == "on",
 		MultiTunnel:        multi,
-		DirectDNS:          envOr("DNS_DIRECT_UPSTREAM", "77.88.8.8:53,1.1.1.1:53"),
-		ProxyDNS:           envOr("DNS_UPSTREAM", "1.1.1.1:53,8.8.8.8:53"),
-		DNSBindTunnel:      envOr("DNS_BIND_TUNNEL", "on") == "on",
-		GeoSiteURL:         envOr("GEOSITE_URL", DefaultGeoSiteURL),
-		GeoIPURL:           envOr("GEOIP_URL", DefaultGeoIPURL),
+		DirectDNS:          configValue("DNS_DIRECT_UPSTREAM", "77.88.8.8:53,1.1.1.1:53"),
+		ProxyDNS:           configValue("DNS_UPSTREAM", "1.1.1.1:53,8.8.8.8:53"),
+		DNSBindTunnel:      configValue("DNS_BIND_TUNNEL", "on") == "on",
+		GeoSiteURL:         configValue("GEOSITE_URL", DefaultGeoSiteURL),
+		GeoIPURL:           configValue("GEOIP_URL", DefaultGeoIPURL),
 		GeoAutoUpdateHours: 0,
 
 		FailoverMode:            foMode,
@@ -197,7 +197,7 @@ func defaultSettingsFromEnv() AppSettings {
 		FailoverCooldownSec:     180,
 		FailoverProbeMethod:     foProbeMethod,
 		FailoverProbeTarget:     foProbeRaw,
-		FailoverFailback:        envOr("AWG_FAILOVER_FAILBACK", "off") == "on",
+		FailoverFailback:        configValue("AWG_FAILOVER_FAILBACK", "off") == "on",
 
 		TGEnabled:         tgEnabled,
 		TGBotToken:        tgToken,
@@ -205,8 +205,8 @@ func defaultSettingsFromEnv() AppSettings {
 		TGThreadID:        tgThread,
 		TGAlertThreadID:   tgAlertThread,
 		TGNodeName:        nodeName,
-		TGAPIURL:          envOr("TG_API_URL", DefaultTelegramAPI),
-		TGVia:             envOr("TG_VIA", "auto"),
+		TGAPIURL:          configValue("TG_API_URL", DefaultTelegramAPI),
+		TGVia:             configValue("TG_VIA", "auto"),
 		TGOnStart:         true,
 		TGOnFailover:      true,
 		TGOnDown:          true,
@@ -221,37 +221,37 @@ func defaultSettingsFromEnv() AppSettings {
 		TGDigestTZOffset:  0,
 		TGDeliveryMode:    "full_vpn",
 
-		ROSURL:               normalizeROSBaseURL(os.Getenv("ROS_URL")),
-		ROSUser:              strings.TrimSpace(os.Getenv("ROS_USER")),
-		ROSPass:              os.Getenv("ROS_PASS"),
-		ROSTLSSkipVerify:     envOr("ROS_TLS_INSECURE", "true") == "true",
-		ROSContainerIP:       normalizeROSContainerIP(os.Getenv("ROS_CONTAINER_IP")),
-		ROSRouteTable:        strings.TrimSpace(os.Getenv("ROS_ROUTE_TABLE")),
-		ROSForwardDNS:        envOr("ROS_FORWARD_DNS", "AmneziaWGRoS"),
-		ROSAddressList:       envOr("ROS_ADDRESS_LIST", "AmneziaWGRoS"),
-		ROSSyncRoutes:        envOr("ROS_SYNC_ROUTES", "on") == "on",
-		ROSSyncDomains:       envOr("ROS_SYNC_DOMAINS", "on") == "on",
-		ROSMode:              normalizeROSMode(envOr("ROS_MODE", ROSModeGateway)),
-		ROSUseBinaryAPI:      envOr("ROS_BINARY_API", "on") != "off",
-		ROSAPIPort:           clampInt(atoiDef(os.Getenv("ROS_API_PORT"), defAPIPort), 1, 65535, defAPIPort),
+		ROSURL:               normalizeROSBaseURL(configValue("ROS_URL", "")),
+		ROSUser:              strings.TrimSpace(configValue("ROS_USER", "")),
+		ROSPass:              configValue("ROS_PASS", ""),
+		ROSTLSSkipVerify:     configValue("ROS_TLS_INSECURE", "true") == "true",
+		ROSContainerIP:       normalizeROSContainerIP(configValue("ROS_CONTAINER_IP", "")),
+		ROSRouteTable:        strings.TrimSpace(configValue("ROS_ROUTE_TABLE", "")),
+		ROSForwardDNS:        configValue("ROS_FORWARD_DNS", "AmneziaWGRoS"),
+		ROSAddressList:       configValue("ROS_ADDRESS_LIST", "AmneziaWGRoS"),
+		ROSSyncRoutes:        configValue("ROS_SYNC_ROUTES", "on") == "on",
+		ROSSyncDomains:       configValue("ROS_SYNC_DOMAINS", "on") == "on",
+		ROSMode:              normalizeROSMode(configValue("ROS_MODE", ROSModeGateway)),
+		ROSUseBinaryAPI:      configValue("ROS_BINARY_API", "on") != "off",
+		ROSAPIPort:           clampInt(atoiDef(configValue("ROS_API_PORT", ""), defAPIPort), 1, 65535, defAPIPort),
 		ROSAPITLS:            rosAPITLS,
-		ROSDynamicTimeout:    normalizeROSDynamicTimeout(envOr("ROS_DYNAMIC_TIMEOUT", "12:00:00")),
-		ROSSyncPolicyCIDRs:   envOr("ROS_SYNC_POLICY_CIDRS", "on") != "off",
-		ROSStaticPrefixLimit: clampInt(atoiDef(os.Getenv("ROS_STATIC_PREFIX_LIMIT"), 2500), 10, 100000, 2500),
-		ROSBGPLocalAS:        uint32(clampInt(atoiDef(os.Getenv("ROS_BGP_LOCAL_AS"), 65511), 1, 2147483647, 65511)),
-		ROSBGPRemoteAS:       uint32(clampInt(atoiDef(os.Getenv("ROS_BGP_REMOTE_AS"), 65510), 1, 2147483647, 65510)),
-		ROSBGPPeerIP:         normalizeROSContainerIP(os.Getenv("ROS_BGP_PEER_IP")),
-		ROSBGPRouteTable:     envOr("ROS_BGP_ROUTE_TABLE", "main"),
+		ROSDynamicTimeout:    normalizeROSDynamicTimeout(configValue("ROS_DYNAMIC_TIMEOUT", "12:00:00")),
+		ROSSyncPolicyCIDRs:   configValue("ROS_SYNC_POLICY_CIDRS", "on") != "off",
+		ROSStaticPrefixLimit: clampInt(atoiDef(configValue("ROS_STATIC_PREFIX_LIMIT", ""), 2500), 10, 100000, 2500),
+		ROSBGPLocalAS:        uint32(clampInt(atoiDef(configValue("ROS_BGP_LOCAL_AS", ""), 65511), 1, 2147483647, 65511)),
+		ROSBGPRemoteAS:       uint32(clampInt(atoiDef(configValue("ROS_BGP_REMOTE_AS", ""), 65510), 1, 2147483647, 65510)),
+		ROSBGPPeerIP:         normalizeROSContainerIP(configValue("ROS_BGP_PEER_IP", "")),
+		ROSBGPRouteTable:     configValue("ROS_BGP_ROUTE_TABLE", "main"),
 
-		AllowConfigHooks: envOr("AWG_ALLOW_HOOKS", "off") == "on",
-		TermEnabled:      termEnvFlag() == "on",
-		UIUser:           envOr("UI_USER", "admin"),
+		AllowConfigHooks: configValue("AWG_ALLOW_HOOKS", "off") == "on",
+		TermEnabled:      terminalPolicy() == "on",
+		UIUser:           configValue("UI_USER", "admin"),
 		Subscriptions:    make(map[string]SubscriptionConfig),
 	}
 }
 
-func termEnvFlag() string {
-	return strings.ToLower(strings.TrimSpace(os.Getenv("TERM_ENABLE")))
+func terminalPolicy() string {
+	return strings.ToLower(strings.TrimSpace(configValue("TERM_ENABLE", "")))
 }
 
 // validateHTTPURL verifies that raw uses http:// or https:// with a non-empty host and no embedded credentials.
@@ -281,38 +281,58 @@ func atoiDef(raw string, def int) int {
 }
 
 func NewSettingsStore(cfgDir string) (*SettingsStore, error) {
-	path := filepath.Join(cfgDir, "settings.json")
-	st := &SettingsStore{
-		path: path,
-		val:  defaultSettingsFromEnv(),
-	}
-	b, err := os.ReadFile(path)
-	if err == nil {
-		loaded := st.val
-		if jerr := json.Unmarshal(b, &loaded); jerr == nil {
-			var rawKeys map[string]any
-			if json.Unmarshal(b, &rawKeys) == nil {
-				// Preserve legacy behavior when upgrading settings.json created before ros_mode existed.
-				if _, ok := rawKeys["ros_mode"]; !ok && strings.TrimSpace(loaded.ROSURL) != "" {
-					loaded.ROSMode = ROSModeManual
-				}
-				if _, ok := rawKeys["ros_use_binary_api"]; !ok {
-					loaded.ROSUseBinaryAPI = st.val.ROSUseBinaryAPI
-				}
-				if _, ok := rawKeys["ros_sync_policy_cidrs"]; !ok {
-					loaded.ROSSyncPolicyCIDRs = st.val.ROSSyncPolicyCIDRs
-				}
-				if _, ok := rawKeys["tg_on_recovery"]; !ok {
-					loaded.TGOnRecovery = true
-				}
-				if _, ok := rawKeys["tg_on_integrations"]; !ok {
-					loaded.TGOnIntegrations = true
-				}
-			}
-			st.val = normalizeSettings(loaded, st.val)
-		}
-	} else if !os.IsNotExist(err) {
+	st := &SettingsStore{dir: cfgDir, val: defaultSettings()}
+	b, exists, err := readConfigRecord(cfgDir, "settings")
+	if err != nil {
 		return st, err
+	}
+	if !exists {
+		b, err = os.ReadFile(filepath.Join(cfgDir, "settings.json"))
+		if err != nil && !os.IsNotExist(err) {
+			return st, err
+		}
+	}
+	if b != nil {
+		loaded := st.val
+		if err := json.Unmarshal(b, &loaded); err != nil || strings.TrimSpace(string(b)) == "null" {
+			return st, fmt.Errorf("invalid existing settings profile")
+		}
+		var rawKeys map[string]any
+		if json.Unmarshal(b, &rawKeys) == nil {
+			// Preserve legacy behavior when upgrading settings.json created before ros_mode existed.
+			if _, ok := rawKeys["ros_mode"]; !ok && strings.TrimSpace(loaded.ROSURL) != "" {
+				loaded.ROSMode = ROSModeManual
+			}
+			if _, ok := rawKeys["ros_use_binary_api"]; !ok {
+				loaded.ROSUseBinaryAPI = st.val.ROSUseBinaryAPI
+			}
+			if _, ok := rawKeys["ros_sync_policy_cidrs"]; !ok {
+				loaded.ROSSyncPolicyCIDRs = st.val.ROSSyncPolicyCIDRs
+			}
+			if _, ok := rawKeys["tg_on_recovery"]; !ok {
+				loaded.TGOnRecovery = true
+			}
+			if _, ok := rawKeys["tg_on_integrations"]; !ok {
+				loaded.TGOnIntegrations = true
+			}
+		}
+		st.val = normalizeSettings(loaded, st.val)
+	}
+	if !exists {
+		if hash := configValue("UI_PASSWORD_HASH", ""); hash != "" {
+			st.val.UIPassHash = hash
+		}
+		raw, err := json.Marshal(st.val)
+		if err != nil {
+			return st, err
+		}
+		raw, err = initSettingsRecord(cfgDir, raw)
+		if err != nil {
+			return st, err
+		}
+		if err = json.Unmarshal(raw, &st.val); err != nil {
+			return st, err
+		}
 	}
 	return st, nil
 }
@@ -475,9 +495,9 @@ func normalizeSettings(s, fallback AppSettings) AppSettings {
 	if s.ROSBGPRouteTable == "" {
 		s.ROSBGPRouteTable = "main"
 	}
-	if termEnvFlag() == "off" {
+	if terminalPolicy() == "off" {
 		s.TermEnabled = false
-	} else if termEnvFlag() == "on" {
+	} else if terminalPolicy() == "on" {
 		s.TermEnabled = true
 	}
 	s.UIUser = strings.TrimSpace(s.UIUser)
@@ -737,11 +757,8 @@ func (s *SettingsStore) Get() AppSettings {
 func (s *SettingsStore) View() SettingsView {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	envPass := strings.TrimSpace(os.Getenv("UI_PASSWORD"))
 	authSource := ""
-	if envPass != "" {
-		authSource = "env"
-	} else if s.val.UIPassHash != "" {
+	if s.val.UIPassHash != "" {
 		authSource = "setup"
 	}
 	v := SettingsView{
@@ -751,7 +768,7 @@ func (s *SettingsStore) View() SettingsView {
 		UIAuthConfigured: authSource != "",
 		UIAuthSource:     authSource,
 		UINeedsSetup:     authSource == "",
-		TermEnvDisabled:  termEnvFlag() == "off",
+		TermEnvDisabled:  terminalPolicy() == "off",
 	}
 	v.ROSPass = ""
 	v.TGBotToken = ""
@@ -766,31 +783,23 @@ func (s *SettingsStore) SetWebAuth(user, password string) (AppSettings, error) {
 	}
 	user = strings.TrimSpace(user)
 	if user == "" {
-		user = envOr("UI_USER", "admin")
+		user = configValue("UI_USER", "admin")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := s.val
 	next.UIUser = user
 	next.UIPassHash = hash
-	next = normalizeSettings(next, defaultSettingsFromEnv())
+	next = normalizeSettings(next, defaultSettings())
 	return s.saveLocked(next)
 }
 
 func (s *SettingsStore) saveLocked(next AppSettings) (AppSettings, error) {
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
-		return s.val, err
-	}
-	raw, err := json.MarshalIndent(next, "", "  ")
+	raw, err := json.Marshal(next)
 	if err != nil {
 		return s.val, err
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return s.val, err
-	}
-	if err := os.Rename(tmp, s.path); err != nil {
-		_ = os.Remove(tmp)
+	if err := writeConfigRecord(s.dir, "settings", raw); err != nil {
 		return s.val, err
 	}
 	s.val = next
@@ -815,7 +824,7 @@ func (s *SettingsStore) Update(upd SettingsUpdate) (AppSettings, error) {
 		upd.Subscriptions = subs
 	}
 
-	next := normalizeSettings(upd.AppSettings, defaultSettingsFromEnv())
+	next := normalizeSettings(upd.AppSettings, defaultSettings())
 	// Auto-switch default RouterOS Binary API port 8728 <-> 8729 when TLS toggle changes.
 	if !s.val.ROSAPITLS && next.ROSAPITLS && next.ROSAPIPort == 8728 {
 		next.ROSAPIPort = 8729
@@ -851,7 +860,7 @@ func (s *SettingsStore) UpdateTunnelPlan(order, disabled []string) (AppSettings,
 	if disabled != nil {
 		next.DisabledConfigs = dedupStrings(disabled)
 	}
-	next = normalizeSettings(next, defaultSettingsFromEnv())
+	next = normalizeSettings(next, defaultSettings())
 	return s.saveLocked(next)
 }
 
@@ -875,4 +884,3 @@ func (s *SettingsStore) DeleteSubscription(cfgName string) (AppSettings, error) 
 	}
 	return s.saveLocked(next)
 }
-

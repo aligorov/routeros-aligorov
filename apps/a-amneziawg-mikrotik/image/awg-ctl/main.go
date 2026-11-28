@@ -5,27 +5,44 @@ import (
 	"html"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 )
 
-func envOr(key, def string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
-	}
-	return def
-}
-
 func main() {
 	logger := NewRingLogger(300)
-	srcDir := envOr("AWG_CONF_DIR", "/etc/amnezia/amneziawg")
-	runDir := envOr("AWG_RUN_DIR", "/run/awg")
-	lanIface := strings.TrimSpace(os.Getenv("AWG_LAN_IFACE"))
-
+	srcDir := configDir
+	runDir := "/run/awg"
+	if len(os.Args) > 1 && os.Args[1] == "config" {
+		if err := configCommand(srcDir, os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if state, err := migrationState(srcDir); err != nil || state == "pending" {
+		if err == nil {
+			fmt.Fprintln(os.Stderr, "legacy settings require config import before startup")
+		} else {
+			fmt.Fprintln(os.Stderr, err)
+		}
+		os.Exit(1)
+	}
+	if err := loadStartup(srcDir); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	lanIface := configValue("AWG_LAN_IFACE", "")
+	if len(os.Args) == 3 && os.Args[1] == "--lan-interface" {
+		lanIface = os.Args[2]
+	} else if len(os.Args) != 1 {
+		fmt.Fprintln(os.Stderr, "usage: awg-ctl [--lan-interface NAME] | config COMMAND")
+		os.Exit(2)
+	}
 	settingsStore, err := NewSettingsStore(srcDir)
 	if err != nil {
-		logger.Logf("WARN loading settings.json: %v", err)
+		fmt.Fprintf(os.Stderr, "cannot load operator settings: %v\n", err)
+		os.Exit(1)
 	}
 	st := settingsStore.Get()
 
@@ -33,20 +50,21 @@ func main() {
 	mgr.SetRuntimeOptions(st.AutoRoute, st.KillSwitch, st.MultiTunnel)
 	mgr.SetAllowHooks(st.AllowConfigHooks)
 	mgr.SetTunnelPlan(st.TunnelOrder, st.DisabledConfigs)
-	if err := mgr.SeedFromEnv(); err != nil {
-		logger.Logf("ERROR seeding env config: %v", err)
+	if err := mgr.MigrateProfiles(); err != nil {
+		fmt.Fprintf(os.Stderr, "cannot migrate profiles: %v\n", err)
 		os.Exit(1)
 	}
 
 	geoStore := NewGeoStore(srcDir, logger)
 	policy := NewPolicyEngine(srcDir, settingsStore, geoStore, mgr, logger)
 	if err := policy.LoadAndInit(); err != nil {
-		logger.Logf("WARN loading rules: %v", err)
+		fmt.Fprintf(os.Stderr, "cannot load rules: %v\n", err)
+		os.Exit(1)
 	}
 
 	var dnsFwd *DNSForwarder
-	if envOr("DNS_ENABLE", "on") == "on" {
-		dnsFwd = NewDNSForwarder(envOr("DNS_LISTEN", ":53"), st.ProxyDNS, logger)
+	if configValue("DNS_ENABLE", "on") == "on" {
+		dnsFwd = NewDNSForwarder(configValue("DNS_LISTEN", ":53"), st.ProxyDNS, logger)
 		dnsFwd.SetPolicy(policy, settingsStore)
 		dnsFwd.ConfigureFromSettings(st)
 		if err := dnsFwd.Start(); err != nil {
@@ -71,6 +89,10 @@ func main() {
 	subMgr := NewSubscriptionManager(settingsStore, mgr, tg, logger)
 	failover.SetSubscriptionManager(subMgr)
 	vpsFleet := NewVPSFleetManager(srcDir, settingsStore, mgr, subMgr, tg, logger)
+	if vpsFleet.loadErr != nil {
+		fmt.Fprintf(os.Stderr, "cannot load fleet configuration: %v\n", vpsFleet.loadErr)
+		os.Exit(1)
+	}
 	subMgr.SetOnUpdated(vpsFleet.OnLocalSubscriptionUpdated)
 	tg.SetDigestExtrasProvider(func() []string {
 		var out []string
@@ -125,7 +147,7 @@ func main() {
 		}
 	}
 
-	web := NewWebServer(envOr("UI_LISTEN", ":8080"), mgr, dnsFwd, rosClient, settingsStore, geoStore, policy, logger)
+	web := NewWebServer(configValue("UI_LISTEN", ":8080"), mgr, dnsFwd, rosClient, settingsStore, geoStore, policy, logger)
 	web.SetIntegrations(failover, tg)
 	web.SetSubscriptionManager(subMgr)
 	web.SetVPSFleet(vpsFleet)
@@ -140,7 +162,7 @@ func main() {
 		logger.Logf("ERROR starting tunnels: %v", err)
 		_ = policy.ApplyRouting()
 		tg.Notify(TGKindDown, "boot:err", "Ошибка запуска туннеля", "<code>"+html.EscapeString(truncateUTF8(err.Error(), 600))+"</code>")
-		if envOr("AWG_EXIT_ON_ERROR", "off") == "on" {
+		if configValue("AWG_EXIT_ON_ERROR", "off") == "on" {
 			os.Exit(1)
 		}
 	} else {

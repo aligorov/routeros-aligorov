@@ -1,0 +1,26 @@
+name: A-ligament-relay
+descr: "Ligament Relay — периферийный edge-узел филиала Ligament 2FA (RADIUS 1812, HTTP/WS 8082, LDAP/LDAPS, offline TOTP)"
+page: https://github.com/aligorov/ligament-relay
+category: security
+icon: icon.png
+auto-update: false
+
+services:
+  ligament-relay:
+    image: ghcr.io/aligorov/routeros-aligorov/ligament-relay:1.1.0
+    hostname: ligament-relay
+    ports:
+      - 1812:1812/udp
+      - 8082:8082/tcp
+    volumes:
+      - relay-config:/app/config
+      - relay-data:/app/data
+      - relay-keys:/app/keys
+      - relay-certs:/app/certs
+    restart: unless-stopped
+
+volumes:
+  relay-config: {}
+  relay-data: {}
+  relay-keys: {}
+  relay-certs: {}

@@ -354,7 +354,7 @@ func TestWebVPSFleetEndpointsAuthAndContacts(t *testing.T) {
 
 	ws := NewWebServer(":0", mgr, nil, nil, store, nil, nil, logger)
 	ws.uiUser = "admin"
-	ws.uiPass = "secret12345"
+	setTestWebPassword(t, ws, "secret12345")
 	ws.SetVPSFleet(fleet)
 	handler := ws.Handler()
 

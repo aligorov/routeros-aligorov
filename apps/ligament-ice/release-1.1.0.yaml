@@ -1,0 +1,37 @@
+name: A-ligament-ice
+descr: "Ligament ICE (coturn + certbot) — WebRTC STUN/TURN/TURNS TLS (443, 3478, 5349) для Ligament 2FA"
+page: https://github.com/aligorov/ligament-ice
+category: networking
+icon: icon.png
+auto-update: false
+
+services:
+  certbot:
+    image: ghcr.io/aligorov/routeros-aligorov/ligament-ice-certbot:1.1.0
+    hostname: ligament-ice-certbot
+    ports:
+      - 80:80/tcp
+    volumes:
+      - certs:/etc/letsencrypt
+    restart: unless-stopped
+
+  ice:
+    image: ghcr.io/aligorov/routeros-aligorov/ligament-ice:1.1.0
+    hostname: ligament-ice
+    depends_on:
+      - certbot
+    ports:
+      - 443:443/tcp
+      - 443:443/udp
+      - 3478:3478/tcp
+      - 3478:3478/udp
+      - 5349:5349/tcp
+      - 5349:5349/udp
+    volumes:
+      - certs:/etc/coturn/certs
+      - ice-config:/etc/coturn
+    restart: unless-stopped
+
+volumes:
+  certs: {}
+  ice-config: {}

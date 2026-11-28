@@ -1,8 +1,35 @@
-// Клиент Docker Registry HTTP API v2 (анонимные pull-токены): docker.io и ghcr.io.
-// Проверено вживую 2026-09-03: последовательность токен -> манифест(index) -> config-блоб.
+import { createHash } from "node:crypto";
+import { z } from "zod";
+
+const digestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
+const descriptor = z.object({ digest: digestSchema, size: z.number().int().nonnegative().optional() });
+const imageManifest = z.object({ config: descriptor, layers: z.array(descriptor) });
+const imageIndex = z.object({ manifests: z.array(descriptor.extend({
+  platform: z.object({ os: z.string(), architecture: z.string() }).optional(),
+})) });
+const configFields = z.object({
+  Env: z.array(z.string()).nullish(), ExposedPorts: z.record(z.unknown()).nullish(),
+  Cmd: z.array(z.string()).nullish(), Entrypoint: z.array(z.string()).nullish(),
+  Labels: z.record(z.string()).nullish(),
+});
+const imageConfig = z.object({
+  os: z.string(), architecture: z.string(), config: configFields.nullish(),
+});
+
+async function verifiedJson(response: Response, expected?: string) {
+  const bytes = Buffer.from(await response.arrayBuffer());
+  const digest = "sha256:" + createHash("sha256").update(bytes).digest("hex");
+  const header = response.headers.get("docker-content-digest");
+  if ((expected && digest !== expected) || (header && digest !== header)) {
+    throw new Error("Содержимое registry не совпало с digest");
+  }
+  const data: unknown = JSON.parse(bytes.toString("utf8"));
+  return { digest, data };
+}
 
 export interface ImageInfo {
   input: string;
+  imageRef: string;
   registry: "docker.io" | "ghcr.io" | string;
   name: string; // library/nginx, owner/app
   tag: string;
@@ -26,8 +53,12 @@ export function parseImage(input: string): {
   name: string;
   tag: string;
   displayName: string;
+  requestedDigest?: string;
 } {
-  let s = input.trim();
+  const [s, requestedDigest, ...extra] = input.trim().split("@");
+  if (extra.length || (requestedDigest !== undefined && !digestSchema.safeParse(requestedDigest).success)) {
+    throw new Error("Некорректный digest образа, ожидается sha256");
+  }
   let host = "docker.io";
   let rest = s;
   const parts = s.split("/");
@@ -45,7 +76,7 @@ export function parseImage(input: string): {
     tag = rest.slice(i + 1);
     rest = rest.slice(0, i);
   }
-  if (!rest) throw new Error(`Не удалось разобрать ссылку образа: ${input}`);
+  if (!/^[a-z0-9]+(?:[._-]+[a-z0-9]+)*(?:\/[a-z0-9]+(?:[._-]+[a-z0-9]+)*)*$/.test(rest) || !/^[\w][\w.-]{0,127}$/.test(tag)) throw new Error(`Не удалось разобрать ссылку образа: ${input}`);
 
   const isDocker = host === "docker.io" || host === "registry-1.docker.io";
   const name = isDocker && !rest.includes("/") ? `library/${rest}` : rest;
@@ -54,7 +85,8 @@ export function parseImage(input: string): {
     authHost: isDocker ? "auth.docker.io" : host,
     name,
     tag,
-    displayName: host === "docker.io" ? `${name}:${tag}` : `${host}/${name}:${tag}`,
+    requestedDigest,
+    displayName: `${isDocker ? "docker.io" : host}/${name}${requestedDigest ? "@" + requestedDigest : ":" + tag}`,
   };
 }
 
@@ -67,9 +99,7 @@ async function getToken(authHost: string, name: string): Promise<string> {
   }
   const r = await fetch(url);
   if (!r.ok) throw new Error(`Токен registry не получен (HTTP ${r.status}): ${url}`);
-  const j: any = await r.json();
-  if (!j.token) throw new Error(`Registry не выдал токен: ${url}`);
-  return j.token as string;
+  return z.object({ token: z.string().min(1) }).parse(await r.json()).token;
 }
 
 const ACCEPT_INDEX =
@@ -101,12 +131,12 @@ export async function checkImage(input: string): Promise<ImageInfo> {
   const mr = await regFetch(
     ref.registryHost,
     token,
-    `/v2/${ref.name}/manifests/${ref.tag}`,
+    `/v2/${ref.name}/manifests/${ref.requestedDigest ?? ref.tag}`,
     ACCEPT_ANY,
   );
-  const manifest: any = await mr.json();
-
-  let targetManifest: any = null;
+  const manifest = await verifiedJson(mr, ref.requestedDigest);
+  const index = imageIndex.safeParse(manifest.data);
+  let target: z.infer<typeof imageManifest> | undefined;
   let arm64 = false;
   let amd64 = false;
   let platforms: string[] = [];
@@ -114,88 +144,45 @@ export async function checkImage(input: string): Promise<ImageInfo> {
   let amd64Digest: string | undefined;
   const warnings: string[] = [];
 
-  if (Array.isArray(manifest.manifests)) {
-    const valid = manifest.manifests.filter(
-      (m: any) =>
-        m.platform?.os &&
-        m.platform?.architecture &&
-        m.platform.os !== "unknown" &&
-        m.platform.architecture !== "unknown",
-    );
-    platforms = [...new Set<string>(valid.map((m: any) => `${m.platform.os}/${m.platform.architecture}`))];
-    const armEntry = valid.find(
-      (m: any) => m.platform.os === "linux" && m.platform.architecture === "arm64",
-    );
-    const amdEntry = valid.find(
-      (m: any) => m.platform.os === "linux" && m.platform.architecture === "amd64",
-    );
-    arm64 = Boolean(armEntry);
-    amd64 = Boolean(amdEntry);
-    amd64Digest = amdEntry?.digest;
-    digest = armEntry?.digest ?? amdEntry?.digest;
-
-    const inspectEntry = armEntry ?? amdEntry;
-    if (inspectEntry) {
-      targetManifest = await regFetch(
-        ref.registryHost,
-        token,
-        `/v2/${ref.name}/manifests/${inspectEntry.digest}`,
-        ACCEPT_MANIFEST,
-      ).then((r) => r.json());
-    }
-    if (!arm64 && !amd64) {
-      warnings.push(
-        `linux/arm64 и linux/amd64 (CHR) НЕ найдены; доступные: ${platforms.join(", ") || "нет"}`,
-      );
-    } else if (!arm64) {
-      warnings.push("нет linux/arm64 — образ только для MikroTik CHR (x86_64)");
-    } else if (!amd64) {
-      warnings.push("нет linux/amd64 — на MikroTik CHR (x86_64) не запустится");
+  if (index.success) {
+    const entries = index.data.manifests.filter(({ platform }) =>
+      platform && platform.os !== "unknown" && platform.architecture !== "unknown");
+    platforms = [...new Set(entries.map(({ platform }) => `${platform!.os}/${platform!.architecture}`))];
+    const linux = entries.filter(({ platform }) => platform?.os === "linux");
+    const arm = linux.find(({ platform }) => platform?.architecture === "arm64");
+    const amd = linux.find(({ platform }) => platform?.architecture === "amd64");
+    arm64 = Boolean(arm);
+    amd64 = Boolean(amd);
+    digest = arm?.digest ?? amd?.digest;
+    amd64Digest = amd?.digest;
+    if (digest) {
+      const child = await regFetch(ref.registryHost, token, `/v2/${ref.name}/manifests/${digest}`, ACCEPT_MANIFEST);
+      target = imageManifest.parse((await verifiedJson(child, digest)).data);
     }
   } else {
-    // одно-архитектурный манифест
-    targetManifest = manifest;
-    digest = manifest.config?.digest;
+    target = imageManifest.parse(manifest.data);
+    digest = manifest.digest;
   }
 
   let sizeCompressed = 0;
-  let config: any = null;
-  if (targetManifest) {
-    sizeCompressed = (targetManifest.layers ?? []).reduce(
-      (s: number, l: any) => s + (l.size ?? 0),
-      0,
-    );
-    const cfgDigest = targetManifest.config?.digest;
-    if (cfgDigest) {
-      const cr = await regFetch(
-        ref.registryHost,
-        token,
-        `/v2/${ref.name}/blobs/${cfgDigest}`,
-        "application/vnd.docker.container.image.v1+json",
-      );
-      const blob: any = await cr.json();
-      config = blob.config ?? {};
-      if (!Array.isArray(manifest.manifests)) {
-        const os = blob.os ?? config.os;
-        const arch = blob.architecture ?? config.architecture;
-        if (os && arch) platforms = [`${os}/${arch}`];
-        arm64 = arch === "arm64" && os === "linux";
-        amd64 = arch === "amd64" && os === "linux";
-        if (amd64) amd64Digest = digest;
-        if (!arm64 && !amd64) {
-          warnings.push(
-            `образ одно-архитектурный: ${os}/${arch}, нужен linux/arm64 или linux/amd64 (CHR)`,
-          );
-        } else if (!arm64) {
-          warnings.push("образ одно-архитектурный: только linux/amd64 (MikroTik CHR)");
-        } else if (!amd64) {
-          warnings.push("образ одно-архитектурный: только linux/arm64 (без CHR x86_64)");
-        }
-      }
+  let config: z.infer<typeof configFields> | null | undefined;
+  if (target) {
+    sizeCompressed = target.layers.reduce((total, layer) => total + (layer.size ?? 0), 0);
+    const refDigest = target.config.digest;
+    const response = await regFetch(ref.registryHost, token, `/v2/${ref.name}/blobs/${refDigest}`,
+      "application/vnd.docker.container.image.v1+json");
+    const blob = imageConfig.parse((await verifiedJson(response, refDigest)).data);
+    config = blob.config;
+    if (!index.success) {
+      platforms = [`${blob.os}/${blob.architecture}`];
+      arm64 = blob.os === "linux" && blob.architecture === "arm64";
+      amd64 = blob.os === "linux" && blob.architecture === "amd64";
+      if (amd64) amd64Digest = digest;
     }
   }
-
-  if (ref.tag === "latest") {
+  if (!arm64) warnings.push("нет linux/arm64");
+  if (!amd64) warnings.push("нет linux/amd64 (MikroTik CHR)");
+  if (ref.tag === "latest" && !ref.requestedDigest) {
     warnings.push("тег latest нестабилен — укажите конкретную версию");
   }
   if (sizeCompressed > 400 * 1024 * 1024) {
@@ -206,6 +193,7 @@ export async function checkImage(input: string): Promise<ImageInfo> {
 
   return {
     input,
+    imageRef: ref.displayName,
     registry: ref.registryHost === "registry-1.docker.io" ? "docker.io" : ref.registryHost,
     name: ref.name,
     tag: ref.tag,
@@ -217,8 +205,8 @@ export async function checkImage(input: string): Promise<ImageInfo> {
     sizeCompressed,
     env: config?.Env ?? [],
     exposedPorts: Object.keys(config?.ExposedPorts ?? {}),
-    cmd: config?.Cmd,
-    entrypoint: config?.Entrypoint,
+    cmd: config?.Cmd ?? undefined,
+    entrypoint: config?.Entrypoint ?? undefined,
     labels: config?.Labels ?? {},
     warnings,
   };
@@ -265,7 +253,7 @@ export function formatArchList(info: Pick<ImageInfo, "arm64" | "amd64" | "digest
 export function formatInfo(info: ImageInfo): string {
   const mb = (info.sizeCompressed / 1024 / 1024).toFixed(1);
   const lines = [
-    `Образ: ${info.registry}/${info.name}:${info.tag}`,
+    `Образ: ${info.imageRef}`,
     `arm64 (ARM): ${info.arm64 ? "✅ да" : "❌ нет"} | amd64 (CHR): ${info.amd64 ? "✅ да" : "❌ нет"}`,
     `Размер (сжато): ${mb} МБ`,
   ];
