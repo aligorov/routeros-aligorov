@@ -18,7 +18,7 @@
 
 ## Установка и настройка
 
-1. В **Winbox → App → App** нажмите **Update** (обновить каталог) и включите **`A-openchat-push-gateway`**.
+1. В **Winbox → App → App** выберите и включите **`A-openchat-push-gateway`**.
 2. Для Apple VoIP/Push подготовьте защищённый JSON с полями `APNsKey` (содержимое PEM-ключа `.p8`), `KeyID`, `TeamID`, `BundleID` и при необходимости `Sandbox`. В оболочке контейнера выполните `/app/push-gateway import < /защищённый/путь/profile.json` и перезапустите сервис. Импорт обновляет указанные поля существующего профиля, сохраняя ключ PushCapability. Ограничьте доступ к входному файлу и удалите его после проверки.
 3. При настройке OpenChat Node 1.2.1 добавьте `-push-gateway https://push.example.org:443` в полную команду `configure` из README узла. Укажите фактический доступный клиентам адрес шлюза.
 

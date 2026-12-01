@@ -2,6 +2,15 @@ name: validate
 on:
   push:
   workflow_dispatch:
+    inputs:
+      verify_images:
+        description: Проверить опубликованные образы для linux/arm64
+        type: boolean
+        default: false
+      verify_pages:
+        description: Сверить GitHub Pages после публикации
+        type: boolean
+        default: false
 
 jobs:
   validate:
@@ -21,6 +30,24 @@ jobs:
           ./scripts/build.sh
           git diff --exit-code -- store.yaml default.yaml index.html \
             || { echo "store.yaml устарел: запустите ./scripts/build.sh и закоммитьте"; exit 1; }
+      - name: Тесты проверки публикации каталога
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_check_catalog_publication.py'
+          python3 scripts/check-catalog-publication.py
+      - name: Проверка опубликованных образов для RouterOS arm64
+        if: github.event_name == 'workflow_dispatch' && inputs.verify_images
+        run: python3 scripts/check-catalog-publication.py --images --platform linux/arm64
+      - name: Проверка опубликованного каталога
+        if: github.event_name == 'workflow_dispatch' && inputs.verify_pages
+        run: python3 scripts/check-catalog-publication.py --published
+      - name: Проверка версий приложений
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_check_app_versions.py'
+          python3 scripts/check_app_versions.py
+      - name: Проверка миграции Ligament ICE и Relay
+        run: |
+          python3 -m unittest discover -s apps/ligament-ice/image -p 'test_settings.py'
+          python3 -m unittest discover -s apps/ligament-relay/image -p 'test_profile.py'
       - uses: actions/setup-node@v4
         with:
           node-version: "20"

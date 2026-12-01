@@ -13,6 +13,7 @@ const settings = z.object({
   GITHUB_TOKEN: z.string(), PUBLISHER: z.enum(["auto", "local", "github-api"]),
   TELEGRAM_BOT_TOKEN: z.string(), TELEGRAM_ALLOWED_IDS: z.string(),
   MCP_TOKEN: z.string(), ALLOW_UNAUTH_MCP: z.enum(["0", "1"]), PORT: z.coerce.number().int().min(1).max(65535),
+  ROUTEROS_MCP_URL: z.string(), ROUTEROS_MCP_TOKEN: z.string(), ROUTEROS_MCP_ROUTER_ID: z.string(),
   APP_NAME_PREFIX: z.string(),
 }).parse(snapshot);
 
@@ -28,6 +29,9 @@ export const config = {
   allowUnauthMcp: settings.ALLOW_UNAUTH_MCP === "1",
   httpPort: settings.PORT,
   appNamePrefix: settings.APP_NAME_PREFIX,
+  routerosMcpUrl: settings.ROUTEROS_MCP_URL,
+  routerosMcpToken: settings.ROUTEROS_MCP_TOKEN,
+  routerosMcpRouterId: settings.ROUTEROS_MCP_ROUTER_ID,
 };
 
 const repoSchema = path.join(config.repoDir, "schemas", "routeros-app-yaml.schema.json");

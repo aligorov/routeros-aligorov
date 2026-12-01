@@ -19,6 +19,15 @@ GROUPS = {
 }
 
 
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate setting")
+        result[key] = value
+    return result
+
+
 def validate(key, value):
     if key not in DEFAULTS or not isinstance(value, str) or not value or any(ord(c) < 32 for c in value):
         raise ValueError("invalid setting")
@@ -53,11 +62,22 @@ def main(dbpath, cmd, args):
             for key, value in values.items():
                 validate(key, value)
                 db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (key, value))
+        elif cmd == "import":
+            # Require a complete legacy profile and refuse to overwrite any existing settings.
+            # The transaction makes validation and insertion atomic for both containers.
+            values = json.load(sys.stdin, object_pairs_hook=unique_object)
+            if not isinstance(values, dict) or set(values) != set(DEFAULTS):
+                raise ValueError("expected a complete settings profile")
+            if db.execute("SELECT 1 FROM settings LIMIT 1").fetchone():
+                raise ValueError("settings already exist")
+            for key, value in values.items():
+                validate(key, value)
+                db.execute("INSERT INTO settings VALUES (?,?)", (key, value))
         elif cmd == "get":
             value, = db.execute("SELECT value FROM settings WHERE name=?", (args[0],)).fetchone()
             print(value)
         else:
-            raise ValueError("use init, get or set")
+            raise ValueError("use init, get, set or import")
         if cmd != "get":
             ports = dict(db.execute("SELECT name,value FROM settings WHERE name IN ('TURN_MIN_PORT','TURN_MAX_PORT')"))
             if int(ports.get("TURN_MIN_PORT", 1)) > int(ports.get("TURN_MAX_PORT", 65535)):

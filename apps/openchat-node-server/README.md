@@ -1,10 +1,10 @@
 # A-openchat-node-server
 
-Узел OpenChat для RouterOS обслуживает Rendezvous, Blind Mailbox и Relay на UDP. Версия **1.2.1** хранит настройки в SQLite. Образ `ghcr.io/aligorov/routeros-aligorov/openchat-node-server:1.2.1` опубликован для Linux ARM64 и AMD64.
+Узел OpenChat для RouterOS обслуживает Rendezvous, Blind Mailbox и Relay на UDP. Версия **1.2.1** (`1.2.1-ros.1`) хранит настройки в SQLite и при первом запуске без `node_config.db` автоматически импортирует прежний `node_info.json` или определяет публичный IPv4 через HTTPS для инициализации портов `4433/udp`, `8443/tcp`, `8444/tcp`. Образ `ghcr.io/aligorov/routeros-aligorov/openchat-node-server:1.2.1-ros.1` опубликован для Linux ARM64 и AMD64.
 
 ## Установка и порты
 
-В Winbox откройте **App → App → Update**, выберите **A-openchat-node-server** и нажмите **Enable**. Том `openchat-data` монтируется в `/var/lib/openchat`.
+В Winbox откройте **App → App**, выберите **A-openchat-node-server** и нажмите **Enable**. Том `openchat-data` монтируется в `/var/lib/openchat`.
 
 | Служба | Проброс на RouterOS | Что должно попасть в карточку |
 |---|---|---|
@@ -64,7 +64,7 @@ su-exec openchat /app/openchat-node configure -dir /var/lib/openchat \
 
 ```sh
 ./build-image.sh /path/to/openchat
-./test-image.sh openchat-node-server:1.2.1-local
+./test-image.sh openchat-node-server:1.2.1-ros.1-local
 ```
 
 При выпуске новой версии задайте обе архитектуры, отдельный тег и `--push`. Проверьте анонимную доступность образа в реестре, обновите манифест, пересоберите каталог через `scripts/build.sh` из корня и выполните `scripts/validate.sh`.

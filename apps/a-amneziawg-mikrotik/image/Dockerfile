@@ -73,5 +73,5 @@ EXPOSE 53/udp 53/tcp 8080/tcp 8081/tcp 51820/udp
 HEALTHCHECK --interval=60s --timeout=10s --start-period=15s --retries=3 \
     CMD ["/usr/local/bin/healthcheck.sh"]
 
-# The packaged userspace tools also interpret inherited process settings. Supply only the system binary search path.
-ENTRYPOINT ["/usr/bin/env", "-i", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "/entrypoint.sh"]
+# Userspace runtime tools execute via `env -i` after entrypoint runs automatic one-time SQLite migration.
+ENTRYPOINT ["/entrypoint.sh"]

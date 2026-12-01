@@ -2,6 +2,7 @@
 //   check <image>
 //   add <image> [--name n] [--descr "d"] [--category c] [--arch any|arm64|amd64|chr|both] [--port 8080:80]... [--commit]
 //   list
+//   inspect-router
 //   remove <name> [--commit]
 import { checkImage, formatInfo, type TargetArch } from "./core/registry.js";
 import { buildAppFiles } from "./core/converter.js";
@@ -119,6 +120,21 @@ async function main() {
       console.log(`(режим публикации: ${publisherMode()})`);
       break;
     }
+    case "inspect-router": {
+      if (rest.length) throw new Error("usage: inspect-router");
+      const { config } = await import("./config.js");
+      const { inspectRouter } = await import("./core/routeros-inspect.js");
+      const report = await inspectRouter({
+        url: config.routerosMcpUrl, token: config.routerosMcpToken, routerId: config.routerosMcpRouterId,
+        storeUrl: `${config.storeBaseUrl}/store.yaml`, githubRepo: config.githubRepo, githubToken: config.githubToken,
+      });
+      const reasons: Record<string, number> = {};
+      for (const item of report.entries) for (const reason of item.reasons) reasons[reason] = (reasons[reason] ?? 0) + 1;
+      if (report.reason) reasons[report.reason] = 1;
+      console.log(JSON.stringify({ status: report.status, applications: report.entries.length, reasons }, null, 2));
+      if (report.status === "blocked") process.exitCode = 2;
+      break;
+    }
     case "remove": {
       const commit = boolFlag("--commit");
       if (!rest[0]) throw new Error("usage: remove <name> [--commit]");
@@ -132,7 +148,7 @@ async function main() {
     }
     default:
       console.log(
-        "Команды: check <image> | add <image> [--name --descr --category --arch any|arm64|amd64|chr|both --port h:c] [--commit] | import <compose> [--name --arch] [--commit] | list | remove <name> [--commit]",
+        "Команды: check <image> | add <image> [--name --descr --category --arch any|arm64|amd64|chr|both --port h:c] [--commit] | import <compose> [--name --arch] [--commit] | list | inspect-router | remove <name> [--commit]",
       );
   }
 }

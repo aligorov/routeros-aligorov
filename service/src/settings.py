@@ -17,8 +17,9 @@ DEFAULTS = {
     "GITHUB_REPO": "aligorov/routeros-aligorov", "GITHUB_TOKEN": "", "PUBLISHER": "auto",
     "TELEGRAM_BOT_TOKEN": "", "TELEGRAM_ALLOWED_IDS": "", "MCP_TOKEN": "",
     "PORT": "8765", "APP_NAME_PREFIX": "A-", "ALLOW_UNAUTH_MCP": "0",
+    "ROUTEROS_MCP_URL": "", "ROUTEROS_MCP_TOKEN": "", "ROUTEROS_MCP_ROUTER_ID": "local-router",
 }
-SECRETS = {"GITHUB_TOKEN", "MCP_TOKEN", "TELEGRAM_BOT_TOKEN"}
+SECRETS = {"GITHUB_TOKEN", "MCP_TOKEN", "TELEGRAM_BOT_TOKEN", "ROUTEROS_MCP_TOKEN"}
 
 
 def checked(key, value):
@@ -42,6 +43,13 @@ def checked(key, value):
         if url.scheme not in ("http", "https") or not url.hostname or url.username or url.password or url.query or url.fragment:
             raise ValueError("STORE_BASE_URL должен быть HTTP(S) URL каталога")
         return value.rstrip("/")
+    if key == "ROUTEROS_MCP_URL" and value:
+        url = urlsplit(value)
+        if (url.scheme != "https" or not url.hostname or url.username or url.password
+                or url.query or url.fragment):
+            raise ValueError("ROUTEROS_MCP_URL должен быть HTTPS URL без учётных данных и параметров")
+    if key == "ROUTEROS_MCP_ROUTER_ID" and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", value):
+        raise ValueError("ROUTEROS_MCP_ROUTER_ID: недопустимый идентификатор")
     if key == "GITHUB_REPO" and not re.fullmatch(r"[\w.-]+/[\w.-]+", value):
         raise ValueError("GITHUB_REPO должен иметь формат owner/repo")
     return value

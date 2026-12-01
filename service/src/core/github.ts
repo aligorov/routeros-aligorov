@@ -26,7 +26,7 @@ export class GitHub implements StoreRepository {
   private async request(path: string, method = "GET", body?: unknown): Promise<Response> {
     return fetch(`https://api.github.com/repos/${this.repo}${path}`, {
       method, headers: {
-        Authorization: `Bearer ${this.token}`, Accept: "application/vnd.github+json",
+        ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}), Accept: "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "store-combine",
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
       },

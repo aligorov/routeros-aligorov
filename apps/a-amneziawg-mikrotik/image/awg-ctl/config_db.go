@@ -239,6 +239,8 @@ func configCommand(dir string, args []string) error {
 		switch args[0] {
 		case "import", "update-startup":
 			return importOptions(dir, os.Stdin, args[0] == "import")
+		case "auto-import":
+			return autoImportEnv(dir)
 		case "migration-state":
 			state, err := migrationState(dir)
 			if err == nil {
@@ -298,6 +300,31 @@ func loadLegacyRecord(path, key string, validate func([]byte) error) ([]byte, er
 		}
 	}
 	return initConfigRecord(dir, key, value)
+}
+
+// autoImportEnv seeds SQLite startup options once from supported environment variables when neither
+// startup nor settings exists yet, preventing blocking upgrade waits on legacy or fresh volumes.
+func autoImportEnv(dir string) error {
+	for _, key := range []string{"startup", "settings"} {
+		if _, ok, err := readConfigRecord(dir, key); err != nil {
+			return err
+		} else if ok {
+			return nil
+		}
+	}
+	values := make(map[string]string)
+	for _, entry := range os.Environ() {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok || v == "" || !initialKeys[k] {
+			continue
+		}
+		values[k] = v
+	}
+	raw, err := json.Marshal(values)
+	if err != nil {
+		return err
+	}
+	return importOptions(dir, strings.NewReader(string(raw)), true)
 }
 
 func migrationState(dir string) (string, error) {

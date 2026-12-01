@@ -7,7 +7,7 @@ auto-update: false
 
 services:
   openchat-node-server:
-    image: ghcr.io/aligorov/routeros-aligorov/openchat-node-server:1.2.1
+    image: ghcr.io/aligorov/routeros-aligorov/openchat-node-server:1.2.1-ros.1
     hostname: openchat-node-server
     ports:
       - 4433:4433/udp

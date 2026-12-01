@@ -61,18 +61,14 @@ detect_lan_iface() {
 if [ "$#" -gt 0 ]; then
     exec /usr/bin/awg-ctl "$@"
 fi
-# A legacy volume can depend on settings previously supplied outside it (including the UI password).
-migration_state=$(/usr/bin/awg-ctl config migration-state)
-if [ "$migration_state" = pending ]; then
-    echo '[entrypoint] Waiting for legacy settings import. Run awg-ctl config import with the saved operator options via stdin.' >&2
-    trap 'exit 0' INT TERM
-    while [ "$migration_state" = pending ]; do
-        sleep 2
-        migration_state=$(/usr/bin/awg-ctl config migration-state)
-    done
+# Automatically initialize SQLite startup options once (migrating any supported container env vars without blocking).
+if ! /usr/bin/awg-ctl config auto-import; then
+    echo '[entrypoint] Failed to initialize SQLite startup options.' >&2
+    exit 1
 fi
-lan_iface=$(/usr/bin/awg-ctl config lan-interface)
-ipv6=$(/usr/bin/awg-ctl config ipv6)
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+lan_iface=$(/usr/bin/env -i PATH="$PATH" /usr/bin/awg-ctl config lan-interface)
+ipv6=$(/usr/bin/env -i PATH="$PATH" /usr/bin/awg-ctl config ipv6)
 ensure_tun
 fix_resolvconf
 if [ -z "$lan_iface" ]; then
@@ -124,4 +120,4 @@ if [ "$ipv6" = "on" ] && [ -n "${lan_iface:-}" ] && [ "${lan_iface}" != "none" ]
     fi
 fi
 
-exec /usr/bin/awg-ctl --lan-interface "$lan_iface"
+exec /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/awg-ctl --lan-interface "$lan_iface"

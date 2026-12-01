@@ -5,7 +5,7 @@ LABEL org.opencontainers.image.version="1.2.1" \
       org.opencontainers.image.source="https://github.com/aligorov/openchat" \
       org.opencontainers.image.revision="9eed9f000d31a3e723699d7d9e4abbbf9dcf9cd6"
 
-RUN apk add --no-cache ca-certificates tzdata libcap su-exec && \
+RUN apk add --no-cache ca-certificates curl tzdata libcap su-exec && \
     addgroup -S openchat && adduser -S openchat -G openchat && \
     mkdir -p /var/lib/openchat /app && \
     chown openchat:openchat /var/lib/openchat && chmod 700 /var/lib/openchat
