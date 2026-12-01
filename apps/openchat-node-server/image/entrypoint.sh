@@ -6,10 +6,16 @@ data=/var/lib/openchat
 node=/app/openchat-node
 
 if [ "$(id -u)" = 0 ]; then
-    # RouterOS may mount a fresh data volume owned by root.
+    # RouterOS may mount a fresh data volume or restored files owned by root.
     mkdir -p "$data"
     chown openchat:openchat "$data"
     chmod 700 "$data"
+    for f in "$data/node_identity.mnemonic" "$data/reality_key.hex" "$data/openchat.db" "$data/openchat.db-wal" "$data/openchat.db-shm" "$data/node_mesh.db" "$data/node_mesh.db-wal" "$data/node_mesh.db-shm" "$data/node_config.db" "$data/node_config.db-wal" "$data/node_config.db-shm" "$data/node_info.json"; do
+        if [ -f "$f" ] && [ ! -L "$f" ]; then
+            chown openchat:openchat "$f"
+            chmod 600 "$f"
+        fi
+    done
     exec su-exec openchat "$0" "$@"
 fi
 

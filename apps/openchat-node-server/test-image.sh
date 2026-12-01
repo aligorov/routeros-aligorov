@@ -101,4 +101,20 @@ if docker exec "$guard_c" test -s /var/lib/openchat/node_config.db; then
 fi
 docker rm -f -v "$guard_c" >/dev/null
 docker volume rm "$tg_vol" >/dev/null
-echo 'Passed automatic SQLite bootstrap, private-IP rejection, and TG PIN guard.'
+
+# Verify a root-owned 0644 restored node_identity.mnemonic is normalized and usable by openchat.
+restore_vol="openchat-restore-$$"
+docker volume create "$restore_vol" >/dev/null
+docker run --rm --pull never -v "$restore_vol:/var/lib/openchat" --entrypoint /bin/sh "$image" -c 'printf "%s\n" "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about" > /var/lib/openchat/node_identity.mnemonic && chmod 0644 /var/lib/openchat/node_identity.mnemonic'
+restored_c=$(docker run --pull never --network none --detach -v "$restore_vol:/var/lib/openchat" -e OPENCHAT_PUBLIC_HOST=1.1.1.1 "$image")
+trap 'docker rm -f -v "$restored_c" >/dev/null 2>&1 || true; docker volume rm "$restore_vol" >/dev/null 2>&1 || true; docker rm -f -v "$container" >/dev/null 2>&1 || true' EXIT
+for _ in $(seq 1 15); do
+    if docker exec "$restored_c" test -s /var/lib/openchat/node_info.json; then
+        break
+    fi
+    sleep 1
+done
+docker exec "$restored_c" test -s /var/lib/openchat/node_info.json
+docker rm -f -v "$restored_c" >/dev/null
+docker volume rm "$restore_vol" >/dev/null
+echo 'Passed automatic SQLite bootstrap, private-IP rejection, TG PIN guard, and root-restored mnemonic.'
