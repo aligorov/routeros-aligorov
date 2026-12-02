@@ -1,5 +1,5 @@
 name: A-mikrotik-mcp
-descr: "MCP-шлюз нового поколения (v2.1.1) для RouterOS 7.24+ (REST API + Binary API over Streamable HTTP) — 55 инструментов, аудит безопасности (0-100), автодискавери, машина времени снапшотов, диагностика маршрутов (/routing/route) и STP/LACP, анализ changelog прошивок, SQLite SSOT (gateway.db) и веб-дашборд (/dashboard)"
+descr: "MCP-шлюз нового поколения (v2.2.0) для RouterOS 7.24+ (REST API + Binary API over Streamable HTTP) — 56 инструментов, аудит безопасности (0-100), автодискавери, машина времени снапшотов, диагностика маршрутов (/routing/route) и STP/LACP, анализ changelog прошивок, SQLite SSOT (gateway.db + incidents.db), ingest алертов Suricata/CrowdSec и Safe Mode IDS-ремедиация"
 page: https://github.com/aligorov/routeros-aligorov/tree/main/apps/mikrotik-mcp
 category: ai
 icon: icon.png
@@ -8,7 +8,7 @@ auto-update: false
 
 services:
   mikrotik-mcp:
-    image: ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:2.1.1
+    image: ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:2.2.0
     hostname: mikrotik-mcp
     ports:
       - 3000:3000/tcp:web
