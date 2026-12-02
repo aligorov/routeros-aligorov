@@ -83,7 +83,7 @@
     relay-keys: {}
     relay-certs: {}
 - name: A-mikrotik-mcp
-  descr: MCP-шлюз нового поколения (v2.3.0) для RouterOS 7.24+ (REST API + Binary
+  descr: MCP-шлюз нового поколения (v2.3.1) для RouterOS 7.24+ (REST API + Binary
     API over Streamable HTTP) — 56 инструментов, аудит безопасности (0-100), автодискавери,
     машина времени снапшотов, диагностика маршрутов (/routing/route) и STP/LACP, анализ
     changelog прошивок, SQLite SSOT (gateway.db + incidents.db), ingest алертов Suricata/CrowdSec
@@ -95,7 +95,7 @@
   auto-update: false
   services:
     mikrotik-mcp:
-      image: ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:2.3.0
+      image: ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:2.3.1
       hostname: mikrotik-mcp
       ports:
       - 3000:3000/tcp:web
