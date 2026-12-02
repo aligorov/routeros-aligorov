@@ -1,8 +1,8 @@
 # A-mikrotik-mcp
 
-Полнофункциональный мульти-роутерный **MCP-шлюз (`mikrotik-mcp-server` 2.2.0)** для **MikroTik RouterOS 7.24+** по протоколам **REST API** (`/rest`) и **Binary API** (`8728`/`8729`), без использования SSH.
+Полнофункциональный мульти-роутерный **MCP-шлюз (`mikrotik-mcp-server` 2.3.0)** для **MikroTik RouterOS 7.24+** по протоколам **REST API** (`/rest`) и **Binary API** (`8728`/`8729`), без использования SSH.
 
-- Образ: `ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:2.2.0` (`linux/arm64`, `linux/amd64`)
+- Образ: `ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:2.3.0` (`linux/arm64`, `linux/amd64`)
 - Алиас последней версии v2: `ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:latest`
 - Web-интерфейс и bootstrap-настройка: `http://<router>:3000/dashboard`
 - MCP Endpoint (Streamable HTTP): `http://<router>:3000/mcp`
@@ -18,13 +18,13 @@
 Для локальной сборки из исходников используйте:
 
 ```bash
-./apps/mikrotik-mcp/build-image.sh ../mcp_mikrotik --load -t local/mikrotik-mcp:2.2.0
+./apps/mikrotik-mcp/build-image.sh ../mcp_mikrotik --load -t local/mikrotik-mcp:2.3.0
 ```
 
-## Основные возможности v2.2.0
+## Основные возможности v2.3.0
 
 - **56 MCP-инструментов**: полное управление RouterOS 7.24+ через REST API и Binary API, аудит безопасности (0-100), автодискавери, снапшоты и откат, диагностика `/routing/route`, BGP/OSPF и STP/LACP, анализ changelog прошивок, управление `/app` и контейнерами, а также IDS-ремедиация (`mikrotik_ids_remediate`).
-- **Интеграция с Suricata / CrowdSec / EveBox**: выделенная SQLite-база `/app/data/incidents.db`, эндпоинт `POST /api/ingest/alerts` с отдельной ролью токена `ingest` (`403` на `/mcp` и `/api/dashboard/*`) и фильтрацией по IP/CIDR (`ingestAllowedIps`), дедупликация всплесков алертов и автопровижининг цепочек `mcp-ids-raw` / `Suricata_Quarantine` в Safe Mode.
+- **Guarded Auto-Ban и интеграция с Suricata / CrowdSec / EveBox**: выделенная SQLite-база `/app/data/incidents.db`, эндпоинт `POST /api/ingest/alerts` (токен с ролью `ingest` и `ingestAllowedIps`), дедупликация всплесков, автопровижининг цепочек `mcp-ids-raw` / `Suricata_Quarantine` (IPv4 + IPv6) и опциональный автономный auto-ban (`idsAutoBanEnabled`) с fail-closed проверками (`My_IP`, `BF_Allowlist`, анти-спуфинг UDP, удаление активных FastTrack-соединений строго после добавления RAM-TTL правила `Suricata_Drop`).
 - **SQLite SSOT (`gateway.db`)**: хранение профилей роутеров (включая раздельную учётную запись чтения), политик доступа (`admin` / `readonly` / `ingest`), audit log и состояния шлюза.
 - **Контроль прав и аудит**: проверка Bearer-политики перед мутациями, выделенная очередь REST-запросов, опциональные маркеры `[MCP]` в логах RouterOS и отдельный `mcpdisk` лог.
 - **Graceful shutdown**: корректная обработка `SIGTERM` как PID 1, закрытие SQLite WAL без повреждения базы при обновлении контейнера в RouterOS.
