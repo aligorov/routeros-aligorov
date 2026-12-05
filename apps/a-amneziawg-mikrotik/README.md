@@ -2,7 +2,7 @@
 
 Клиент и сервер **AmneziaWG 3.1** (`amneziawg-go v3.1.20260828` + `awg-quick v3.1.20260812`) для **MikroTik RouterOS (`/app`)** с современным **WebUI (`:8092`)**, одновременной работой нескольких туннелей (**Multi-Tunnel**), автоматическим переключением (**Auto-Failover**), маршрутизацией по **GeoSite / GeoIP**, встроенным **DoH DNS-форвардером (`:53`)**, **Telegram-уведомлениями** и 4-режимной синхронизацией с **RouterOS (Binary API `:8728/:8729`, REST API, Address-List + Mangle, BGP)**.
 
-- **Образ:** `ghcr.io/aligorov/routeros-aligorov/amneziawg-mikrotik:stable` (выпуск 1.7.14; `linux/arm64`, `linux/amd64` для CHR). Образ выпуска также доступен под тегом `:1.7.14` для отката.
+- **Образ:** `ghcr.io/aligorov/routeros-aligorov/amneziawg-mikrotik:stable` (выпуск 1.7.15; `linux/arm64`, `linux/amd64` для CHR). Образ выпуска доступен под тегом `:1.7.15`. Предыдущий тег `:1.7.14` сохранён для отката.
 - **WebUI:** `http://<ip-роутера>:8092` (кнопка **Open WebUI** в Winbox)
 - **Сеть:** `/app` автоматически создаёт выделенный `veth` (без ручной подготовки интерфейсов)
 - **Том:** `awg-config` → `/etc/amnezia/amneziawg` (настройки и профили в `awg-config.db`, служебные данные в `geo/` и `ros-dynamic.json`)
@@ -40,9 +40,9 @@
 
 ---
 
-- **Настройки в SQLite для 1.7.14** — см. также полный экспорт/импорт всей конфигурации (`.json` / Telegram / экран первой настройки и CLI `awg-ctl config export|restore`).
+- **Настройки в SQLite для 1.7.15** — см. также полный экспорт/импорт всей конфигурации (`.json` / Telegram / экран первой настройки и CLI `awg-ctl config export|restore`).
 
-## Настройки в SQLite для 1.7.14
+## Настройки в SQLite для 1.7.15
 
 Контроллер хранит настройки WebUI, учётные данные, подключения RouterOS и VPS, правила, список доменов, туннельные профили и выбранный профиль в `/etc/amnezia/amneziawg/awg-config.db` с правами `0600`. Рабочие конфиги для `awg-quick` создаются в `/run/awg`. Geo-базы, кэш выученных IP и состояние уведомлений остаются служебными файлами.
 
@@ -70,7 +70,7 @@ printf '%s\n' '{"UI_LISTEN":":8080","AWG_ENABLE_IPV6":"on"}' | /usr/bin/awg-ctl 
 
 Поддерживаются `UI_LISTEN`, `HEALTH_LISTEN`, `AWG_HEALTH_MAX_HANDSHAKE_SEC`, `TERM_ENABLE`, `DNS_ENABLE`, `DNS_LISTEN`, `AWG_LAN_IFACE`, `AWG_ENABLE_IPV6` и `AWG_EXIT_ON_ERROR`. Чтобы обновить адрес сервиса, согласуйте с ним проброс портов RouterOS. Для секретов используйте защищённый входной файл со стороны оператора и приватный том. Обычный процесс читает конфигурацию из БД.
 
-## Установка и обновление 1.7.14
+## Установка и обновление 1.7.15
 
 1. При переходе с прежней версии сначала выполните шаги раздела «Переход со старого тома». Для новой установки выберите **`A-amneziawg-mikrotik`** в **Winbox → App → App** и нажмите **Enable**.
 2. Проверьте установленный YAML: в `image` должен быть тег `:stable`. Тогда **Update** повторно загрузит образ текущего выпуска и перезапустит приложение. Автообновление в каталоге включено: RouterOS проверяет образ при старте после перезагрузки. Если установлен старый числовой тег, обновление каталога не гарантирует изменение установленного YAML. Перед переходом сохраните проверенную полную резервную копию: изменение YAML в некоторых версиях RouterOS может вызвать очистку данных. [Документация RouterOS](https://manual.mikrotik.com/docs/containers/apps/#update-restart-and-stop-apps).
@@ -154,13 +154,17 @@ printf '%s\n' '{"UI_LISTEN":":8080","AWG_ENABLE_IPV6":"on"}' | /usr/bin/awg-ctl 
 
 ---
 
-## Сборка образа
+## Сборка и публикация в MikroTik App Store
 
-Из корня репозитория соберите образ локально для проверки.
+Из корня репозитория выпускайте образ и публикуйте каталог:
 
 ```sh
-docker buildx build --platform linux/arm64 --load \
-  -t amneziawg-mikrotik:1.7.14-local apps/a-amneziawg-mikrotik/image
+./scripts/release-amneziawg.sh 1.7.15
+./scripts/build.sh
+./scripts/validate.sh
+git add -- apps/a-amneziawg-mikrotik store.yaml default.yaml index.html
+git commit -m "release(a-amneziawg-mikrotik): 1.7.15"
+git push
 ```
 
-Для следующего выпуска обновите версию в исходниках и манифестах и запустите `./scripts/release-amneziawg.sh <версия>`. Скрипт публикует новый числовой тег, проверяет платформы и переводит `:stable` на тот же digest. Затем опубликуйте собранный каталог.
+Release-скрипт публикует неизменяемый тег версии для `linux/arm64` и `linux/amd64`, затем переводит `:stable` на тот же проверенный digest. После push GitHub Pages обновляет каталог RouterOS App Store.
