@@ -2039,6 +2039,12 @@ func (w *WebServer) handleSaveSettings(rw http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
+	switch upd.ROSAddressListSync {
+	case "", rosAddrListSyncRSC, rosAddrListSyncPaused, rosAddrListSyncAPI:
+	default:
+		writeJSON(rw, http.StatusBadRequest, map[string]any{"error": "ros_address_list_sync must be rsc, paused or api"})
+		return
+	}
 	prev := w.settings.Get()
 	next, err := w.settings.Update(upd)
 	if err != nil {

@@ -188,7 +188,7 @@ func TestDomainDiscovererFullPipelineWithROSStaticDNSAndCache(t *testing.T) {
 		switch {
 		case r.URL.Path == "/rest/ip/firewall/address-list" && r.Method == http.MethodGet:
 			rosMu.Lock()
-				cp := append([]map[string]any{}, addrRows...)
+			cp := append([]map[string]any{}, addrRows...)
 			rosMu.Unlock()
 			_ = json.NewEncoder(w).Encode(cp)
 		case r.URL.Path == "/rest/ip/firewall/address-list" && r.Method == http.MethodPut:
@@ -237,7 +237,7 @@ func TestDomainDiscovererFullPipelineWithROSStaticDNSAndCache(t *testing.T) {
 			})
 		case r.URL.Path == "/rest/ip/dns/static" && r.Method == http.MethodGet:
 			rosMu.Lock()
-				cp := append([]map[string]any{}, staticDNSRows...)
+			cp := append([]map[string]any{}, staticDNSRows...)
 			rosMu.Unlock()
 			_ = json.NewEncoder(w).Encode(cp)
 		case r.URL.Path == "/rest/ip/dns/static" && r.Method == http.MethodPut:
@@ -291,6 +291,7 @@ func TestDomainDiscovererFullPipelineWithROSStaticDNSAndCache(t *testing.T) {
 		ROSMode:            ROSModeAddressList,
 		ROSContainerIP:     "172.19.0.98",
 		ROSAddressList:     "zapresenka",
+		ROSAddressListSync: rosAddrListSyncAPI,
 		ROSDynamicTimeout:  "12:00:00",
 		ROSSyncPolicyCIDRs: true,
 		ROSSyncDomains:     true,

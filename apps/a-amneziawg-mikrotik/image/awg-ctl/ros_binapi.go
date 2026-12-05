@@ -309,7 +309,10 @@ func (c *ROSBinClient) runSentenceLocked(words []string) ([]map[string]string, e
 	if err := writeAPISentence(c.conn, words); err != nil {
 		return nil, err
 	}
-	rows, _, err := readAPIReply(c.r)
+	rows, done, err := readAPIReply(c.r)
+	if err == nil && words[0] == "/execute" && done["ret"] != "" {
+		rows = append(rows, done)
+	}
 	return rows, err
 }
 

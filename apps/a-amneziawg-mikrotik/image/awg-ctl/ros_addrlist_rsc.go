@@ -1,0 +1,437 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/netip"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+)
+
+const (
+	rosAddrListSyncRSC    = "rsc"
+	rosAddrListSyncPaused = "paused"
+	rosAddrListSyncAPI    = "api"
+
+	rosAddrListRSCInterval = 5 * time.Minute
+	rosAddrListRSCLimit    = 32
+	rosAddrListRSCMaxBytes = 48 << 10
+	rosAddrListRSCMarker   = "AWG address-list import complete"
+)
+
+var (
+	rscFileName = regexp.MustCompile(`^awg-address-list-[0-9a-f]{24}\.rsc$`)
+	rscFileID   = regexp.MustCompile(`^\*{1,2}[0-9A-Za-z]+$`)
+	rscRowID    = regexp.MustCompile(`^\*[0-9A-Fa-f]+$`)
+)
+
+// The journal is committed before upload. A stopped process leaves enough
+// information to wait out an uncertain operation and clean up its exact file.
+type addressListRSCJournal struct {
+	Next time.Time `json:"next"`
+	File string    `json:"file,omitempty"`
+}
+
+func (c *ROSClient) rscJournalKey(baseURL string) string {
+	return fmt.Sprintf("ros_address_list_rsc_%x", sha256.Sum256([]byte(baseURL)))
+}
+
+func (c *ROSClient) readRSCJournal(baseURL string) (addressListRSCJournal, error) {
+	var state addressListRSCJournal
+	if c.domainsFile == "" {
+		return state, errors.New("RSC journal requires the AWG configuration database")
+	}
+	raw, exists, err := readConfigRecord(filepath.Dir(c.domainsFile), c.rscJournalKey(baseURL))
+	if err == nil && exists {
+		err = json.Unmarshal(raw, &state)
+		if err == nil && state.File != "" && (state.Next.IsZero() || !rscFileName.MatchString(state.File)) {
+			err = errors.New("invalid RSC journal")
+		}
+	}
+	return state, err
+}
+
+func (c *ROSClient) saveRSCJournal(baseURL string, state addressListRSCJournal) error {
+	raw, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	return writeConfigRecord(filepath.Dir(c.domainsFile), c.rscJournalKey(baseURL), raw)
+}
+
+// Caller holds both syncMu and mu.
+func (c *ROSClient) restoreRSCWindow(baseURL string) {
+	c.rscNext, c.rscBlockedUntil, c.rscJournalError = time.Time{}, time.Time{}, nil
+	c.status.AddressListNext = ""
+	if baseURL == "" || c.domainsFile == "" {
+		return
+	}
+	state, err := c.readRSCJournal(baseURL)
+	c.rscJournalError = err
+	c.rscNext = state.Next
+	if state.File != "" {
+		c.rscBlockedUntil = state.Next
+	}
+	if state.Next.After(time.Now()) {
+		c.status.AddressListNext = state.Next.UTC().Format(time.RFC3339)
+	}
+}
+
+type addressListRSCChange struct {
+	row  addrListRow
+	want addrListDesired
+}
+
+func planAddressListRSC(list string, plan addrListPlan, existing []addrListRow, now time.Time, store *DynIPStore) (addrListSyncResult, []addressListRSCChange, error) {
+	result := addrListSyncResult{
+		staticExcluded: plan.excludedCount, staticDeduped: plan.dedupedCount,
+		droppedByLimit: plan.droppedByLimit, skippedRules: plan.skippedRules,
+	}
+	for _, row := range existing {
+		if row.List != list || row.Address == "" || !rscRowID.MatchString(row.ID) {
+			return result, nil, errors.New("incomplete or unfiltered RouterOS address-list snapshot")
+		}
+	}
+
+	// Leave native DNS rows and manually configured addresses in place, including
+	// disabled conflicts. Prefer the enabled application row when there are duplicates.
+	sort.Slice(existing, func(i, j int) bool {
+		a, b := existing[i], existing[j]
+		if a.Disabled != b.Disabled {
+			return !a.Disabled
+		}
+		return a.ID < b.ID
+	})
+	manual, managed := make(map[string]addrListRow), make(map[string]addrListRow)
+	var obsolete, duplicates, static, dynamic []addressListRSCChange
+	for _, row := range existing {
+		if !isManagedROSComment(row.Comment) {
+			key := normalizeAddrListKey(row.Address)
+			if _, found := manual[key]; !found {
+				manual[key] = row
+			}
+		}
+	}
+	for _, row := range existing {
+		if !isManagedROSComment(row.Comment) {
+			continue
+		}
+		key := normalizeAddrListKey(row.Address)
+		if _, requested := plan.desired[key]; !requested {
+			obsolete = append(obsolete, addressListRSCChange{row: row})
+		} else if m, found := manual[key]; found && !m.Disabled && !m.Dynamic {
+			// Manual coverage can disappear between the read and the import.
+			// Leave this duplicate to its existing lease.
+			continue
+		} else if _, found := managed[key]; found {
+			duplicates = append(duplicates, addressListRSCChange{row: row})
+		} else {
+			managed[key] = row
+		}
+	}
+	keys := make([]string, 0, len(plan.desired))
+	for key := range plan.desired {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		want := plan.desired[key]
+		row, have := managed[key]
+		if want.IsDyn {
+			want.TTL = want.ExpiresAt.Sub(now)
+			if want.TTL <= 0 {
+				continue
+			}
+		}
+		if m, found := manual[key]; found && (!m.Disabled || !have) {
+			switch {
+			case m.Disabled:
+				result.disabledConflicts++
+			case !want.IsDyn:
+				result.staticManualCovered++
+			default:
+				expiry := want.ExpiresAt
+				if m.Dynamic {
+					ttl, _ := parseROSDuration(m.Timeout)
+					expiry = earlierDNSExpiry(expiry, now.Add(ttl))
+				}
+				acknowledgeRSCLease(store, want, expiry)
+			}
+			continue
+		}
+		if have && !row.Disabled && row.Comment == want.Comment && !shouldRefreshTimeout(row.Timeout, want.TTL, row.Dynamic) {
+			if want.IsDyn {
+				result.dynSynced++
+				ttl, _ := parseROSDuration(row.Timeout)
+				acknowledgeRSCLease(store, want, earlierDNSExpiry(want.ExpiresAt, now.Add(ttl)))
+			} else {
+				result.staticSynced++
+			}
+			continue
+		}
+		change := addressListRSCChange{row: row, want: want}
+		if want.IsDyn {
+			dynamic = append(dynamic, change)
+		} else {
+			static = append(static, change)
+		}
+	}
+	changes := append(obsolete, static...)
+	changes = append(changes, dynamic...)
+	return result, append(changes, duplicates...), nil
+}
+
+func acknowledgeRSCLease(store *DynIPStore, want addrListDesired, expiry time.Time) {
+	if store != nil {
+		if addr, err := netip.ParseAddr(want.Key); err == nil && expiry.After(time.Now()) {
+			store.acknowledge(addr, expiry)
+		}
+	}
+}
+
+// Quote the byte string for RouterOS, including interpolation characters and
+// control bytes. Go and RouterOS use different string escape syntax.
+func quoteRSC(value string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, ch := range []byte(value) {
+		if ch < 0x20 || ch >= 0x7f || ch == '"' || ch == '$' || ch == '\\' {
+			fmt.Fprintf(&b, "\\%02X", ch)
+		} else {
+			b.WriteByte(ch)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func buildAddressListRSC(list string, changes []addressListRSCChange, now time.Time) (string, int) {
+	var script strings.Builder
+	script.WriteString("{\n:local stopAt ([:timestamp] + 7s)\n")
+	batch := changes[:min(len(changes), rosAddrListRSCLimit)]
+	// Relative DNS timeouts are calculated at execution time. Abort stale files
+	// and avoid extending DNS leases if the router clock is behind AWG's clock.
+	hasDNS, hasAdds := false, false
+	for _, change := range batch {
+		hasDNS = hasDNS || change.want.IsDyn
+		hasAdds = hasAdds || (change.row.ID == "" && change.want.Key != "")
+	}
+	if hasDNS {
+		fmt.Fprintf(&script, ":if (([:timestamp] < [:totime \"%ds\"]) || ([:timestamp] > [:totime \"%ds\"])) do={ :error \"AWG RSC outside validity window\" }\n", now.Unix()-2, now.Unix()+25)
+	}
+	listFilter := "list=" + quoteRSC(list)
+	if hasAdds {
+		script.WriteString(":local known [:toarray \"\"]\n")
+		fmt.Fprintf(&script, ":foreach entry in=[/ip/firewall/address-list/print as-value where %s] do={ :local key [:tostr ($entry->\"address\")]; :set ($known->$key) true }\n", listFilter)
+	}
+	for i, change := range batch {
+		var line strings.Builder
+		line.WriteString(":if ([:timestamp] > $stopAt) do={ :error \"AWG RSC execution budget exceeded\" }\n")
+		want := change.want
+		var cmd string
+		if change.row.ID == "" {
+			fmt.Fprintf(&line, ":if (($known->%s) != true) do={ ", quoteRSC(want.Key))
+			cmd = "/ip/firewall/address-list/add " + listFilter + " address=" + quoteRSC(want.Key)
+		} else {
+			// Resolve the exact ID directly and recheck ownership and the address
+			// before changing it. Do not rescan the whole RouterOS table per row.
+			fmt.Fprintf(&line, "{ :local row [:toid %s]; :local item; :onerror err in={ :set item [/ip/firewall/address-list/get $row] } do={}; :if ((($item->\"list\") = %s) && ([:tostr ($item->\"address\")] = %s) && (($item->\"comment\") = %s)) do={ ",
+				quoteRSC(change.row.ID), quoteRSC(list), quoteRSC(change.row.Address), quoteRSC(change.row.Comment))
+			cmd = "/ip/firewall/address-list/set $row"
+		}
+		if want.Key == "" {
+			line.WriteString("/ip/firewall/address-list/remove $row")
+		} else {
+			timeout := quoteRSC(want.Timeout)
+			if want.IsDyn {
+				// The two second allowance matches the minimum clock in the guard.
+				fmt.Fprintf(&line, ":local ttl ([:totime \"%ds\"] - [:timestamp]); :if ($ttl >= 1s) do={ ", want.ExpiresAt.Unix()-2)
+				timeout = "$ttl"
+			}
+			line.WriteString(cmd + " comment=" + quoteRSC(want.Comment) + " timeout=" + timeout + " disabled=no")
+			if want.IsDyn {
+				line.WriteString(" }")
+			}
+		}
+		line.WriteString(" }")
+		if change.row.ID != "" {
+			line.WriteString(" }")
+		}
+		line.WriteString("\n:delay 50ms\n")
+		if script.Len()+line.Len()+2 > rosAddrListRSCMaxBytes {
+			return script.String() + "}\n", i
+		}
+		script.WriteString(line.String())
+	}
+	return script.String() + "}\n", len(batch)
+}
+
+func (c *ROSClient) syncAddressListRSC(ctx context.Context, conn rosConnConfig, mgr *TunnelManager) (addrListSyncResult, error) {
+	var result addrListSyncResult
+	state, err := c.readRSCJournal(conn.baseURL)
+	c.rscJournalError = err
+	if err != nil {
+		return result, fmt.Errorf("read address-list RSC journal: %w", err)
+	}
+	// Admit at most one snapshot per window, including across process restarts.
+	state.Next = c.rscNext
+	if err := c.saveRSCJournal(conn.baseURL, state); err != nil {
+		return result, fmt.Errorf("save address-list RSC schedule: %w", err)
+	}
+	list := strings.TrimSpace(conn.addrList)
+	if list == "" {
+		list = "AmneziaWGRoS"
+	}
+	existing, transport, err := c.listAddressList(ctx, conn, c.binSync, list)
+	result.transport = transport
+	if err != nil {
+		return result, fmt.Errorf("read address-list via %s: %w", transport, err)
+	}
+	now := time.Now()
+	result, changes, err := planAddressListRSC(list, c.buildDesiredAddressList(conn, mgr), existing, now, c.dynStore)
+	result.transport = transport
+	if err != nil {
+		return result, err
+	}
+	if state.File != "" {
+		if err := c.removeRSCFile(ctx, conn, transport, state.File); err != nil {
+			return result, fmt.Errorf("clean up previous address-list RSC: %w", err)
+		}
+		state.File = ""
+		if err := c.saveRSCJournal(conn.baseURL, state); err != nil {
+			return result, fmt.Errorf("save address-list RSC cleanup: %w", err)
+		}
+	}
+	c.rscBlockedUntil = time.Time{}
+	c.mu.Lock()
+	c.status.AddressListPending = len(changes)
+	c.mu.Unlock()
+	if len(changes) == 0 {
+		return result, nil
+	}
+	script, count := buildAddressListRSC(list, changes, now)
+	if count == 0 {
+		return result, errors.New("address-list RSC entry exceeds the batch size limit")
+	}
+	var id [12]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return result, err
+	}
+	file := "awg-address-list-" + hex.EncodeToString(id[:]) + ".rsc"
+	state.File = file
+	if err := c.saveRSCJournal(conn.baseURL, state); err != nil {
+		return result, fmt.Errorf("save address-list RSC journal: %w", err)
+	}
+	c.rscNext, c.rscBlockedUntil = state.Next, state.Next
+	c.mu.Lock()
+	c.status.AddressListNext = state.Next.UTC().Format(time.RFC3339)
+	c.mu.Unlock()
+	if c.logger != nil {
+		c.logger.Logf("ROS address-list RSC %s: starting %d operations (%d pending)", file, count, len(changes))
+	}
+	if err := c.uploadRSCFile(ctx, conn, transport, file, script); err != nil {
+		return result, fmt.Errorf("upload address-list RSC: %w", err)
+	}
+	if err := c.runRSCFile(ctx, conn, transport, file); err != nil {
+		return result, fmt.Errorf("address-list RSC import unconfirmed: %w", err)
+	}
+	c.rscBlockedUntil = time.Time{}
+	if c.logger != nil {
+		c.logger.Logf("ROS address-list RSC %s: import completed, rows will be checked at next sync", file)
+	}
+	if err := c.removeRSCFile(ctx, conn, transport, file); err != nil {
+		return result, fmt.Errorf("clean up address-list RSC: %w", err)
+	}
+	state.File = ""
+	if err := c.saveRSCJournal(conn.baseURL, state); err != nil {
+		return result, fmt.Errorf("save address-list RSC result: %w", err)
+	}
+	return result, nil
+}
+
+func (c *ROSClient) uploadRSCFile(ctx context.Context, conn rosConnConfig, transport, file, script string) error {
+	if transport == "binapi" {
+		_, err := c.binSync.Exec(ctx, conn.binCfg, "/file/add", "=name="+file, "=type=file", "=contents="+script)
+		return err
+	}
+	_, _, err := c.doWithConnContext(ctx, conn, http.MethodPost, "/file/add", map[string]string{
+		"name": file, "type": "file", "contents": script,
+	})
+	return err
+}
+
+func (c *ROSClient) runRSCFile(ctx context.Context, conn rosConnConfig, transport, file string) (runErr error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	defer func() { recordROSRequest(ctx, transport+" RSC import", true, runErr == nil) }()
+	// The API can acknowledge /execute even when the script reports an error.
+	requestCtx := context.WithValue(ctx, rosSyncTraceKey{}, struct{}{})
+	// An explicit marker separates a completed import from a command accepted by
+	// the transport or a script that stopped after applying only some lines.
+	script := ":onerror err in={ /import file-name=" + quoteRSC(file) + " } do={ :error $err }; :put " + quoteRSC(rosAddrListRSCMarker)
+	var output string
+	if transport == "binapi" {
+		rows, err := c.binSync.Exec(requestCtx, conn.binCfg, "/execute", "=script="+script, "=as-string=")
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			output += row["ret"]
+		}
+	} else {
+		raw, _, err := c.doWithConnContext(requestCtx, conn, http.MethodPost, "/execute", map[string]string{"script": script, "as-string": ""})
+		if err != nil {
+			return err
+		}
+		var reply struct {
+			Ret string `json:"ret"`
+		}
+		if err := json.Unmarshal(raw, &reply); err != nil {
+			return fmt.Errorf("decode RouterOS script result: %w", err)
+		}
+		output = reply.Ret
+	}
+	for _, line := range strings.Split(output, "\n") {
+		if strings.TrimSpace(line) == rosAddrListRSCMarker {
+			return nil
+		}
+	}
+	return fmt.Errorf("RouterOS did not acknowledge the end of import (%q)", truncateUTF8(strings.TrimSpace(output), 200))
+}
+
+func (c *ROSClient) removeRSCFile(ctx context.Context, conn rosConnConfig, transport, file string) error {
+	if !rscFileName.MatchString(file) {
+		return errors.New("invalid address-list RSC file name")
+	}
+	if transport == "binapi" {
+		rows, err := c.binSync.Exec(ctx, conn.binCfg, "/file/print", "?name="+file, "=.proplist=.id,name")
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if row["name"] == file {
+				if !rscFileID.MatchString(row[".id"]) {
+					return errors.New("invalid RouterOS file ID")
+				}
+				_, err = c.binSync.Exec(ctx, conn.binCfg, "/file/remove", "=.id="+row[".id"])
+				return err
+			}
+		}
+		return nil
+	}
+	_, status, err := c.doWithConnContext(ctx, conn, http.MethodDelete, "/file/"+file, nil)
+	if status == http.StatusNotFound {
+		return nil
+	}
+	return err
+}

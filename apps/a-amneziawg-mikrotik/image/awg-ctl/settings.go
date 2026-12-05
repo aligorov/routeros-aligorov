@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-const AppVersion = "1.7.15"
+const AppVersion = "1.7.16"
 
 const (
 	ROSModeGateway     = "gateway"
@@ -88,6 +88,7 @@ type AppSettings struct {
 	ROSRouteTable        string `json:"ros_route_table"`
 	ROSForwardDNS        string `json:"ros_forward_dns"`
 	ROSAddressList       string `json:"ros_address_list"`
+	ROSAddressListSync   string `json:"ros_address_list_sync"` // rsc, paused, api
 	ROSSyncRoutes        bool   `json:"ros_sync_routes"`
 	ROSSyncDomains       bool   `json:"ros_sync_domains"`
 	ROSMode              string `json:"ros_mode"`                // "gateway" | "address_list" | "bgp" | "manual"
@@ -265,6 +266,7 @@ func defaultSettings() AppSettings {
 		ROSSyncRoutes:        configValue("ROS_SYNC_ROUTES", "on") == "on",
 		ROSSyncDomains:       configValue("ROS_SYNC_DOMAINS", "on") == "on",
 		ROSMode:              normalizeROSMode(configValue("ROS_MODE", ROSModeGateway)),
+		ROSAddressListSync:   rosAddrListSyncRSC,
 		ROSUseBinaryAPI:      configValue("ROS_BINARY_API", "on") != "off",
 		ROSAPIPort:           clampInt(atoiDef(configValue("ROS_API_PORT", ""), defAPIPort), 1, 65535, defAPIPort),
 		ROSAPITLS:            rosAPITLS,
@@ -502,6 +504,13 @@ func normalizeSettings(s, fallback AppSettings) AppSettings {
 	}
 	if strings.TrimSpace(s.ROSAddressList) == "" {
 		s.ROSAddressList = fallback.ROSAddressList
+	}
+	switch s.ROSAddressListSync {
+	case rosAddrListSyncRSC, rosAddrListSyncPaused, rosAddrListSyncAPI:
+	case "":
+		s.ROSAddressListSync = rosAddrListSyncRSC
+	default:
+		s.ROSAddressListSync = rosAddrListSyncPaused
 	}
 	s.ROSMode = normalizeROSMode(s.ROSMode)
 	defAPIPort := 8728
@@ -888,6 +897,9 @@ func (s *SettingsStore) Update(upd SettingsUpdate) (AppSettings, error) {
 		}
 	}
 
+	if upd.ROSAddressListSync == "" {
+		upd.ROSAddressListSync = s.val.ROSAddressListSync
+	}
 	next := normalizeSettings(upd.AppSettings, defaultSettings())
 	// Auto-switch default RouterOS Binary API port 8728 <-> 8729 when TLS toggle changes.
 	if !s.val.ROSAPITLS && next.ROSAPITLS && next.ROSAPIPort == 8728 {

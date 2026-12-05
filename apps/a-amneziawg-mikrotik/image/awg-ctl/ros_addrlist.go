@@ -1160,6 +1160,12 @@ func (c *ROSClient) ensureDNSObservations(ctx context.Context, domain, matchedRu
 	if conn.mode != mode || (strings.TrimSpace(conn.addrList) != "" && conn.addrList != listName) {
 		return errors.New("RouterOS settings changed during DNS update")
 	}
+	if conn.addrListSync == rosAddrListSyncPaused {
+		return errors.New("RouterOS address-list updates paused in settings")
+	}
+	if c.rscJournalError != nil || time.Now().Before(c.rscBlockedUntil) {
+		return errors.New("RouterOS address-list waiting for reconciliation after an unconfirmed import")
+	}
 
 	var transport string
 	for addr, entry := range toPush {

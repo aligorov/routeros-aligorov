@@ -616,6 +616,11 @@
         <div><label class="mut">ROS_ROUTE_TABLE (mangle / route)</label><input id="setRosTable" placeholder="AmneziaWGRoS"></div>
         <div><label class="mut">Таймаут DNS-IP в RAM ROS (без износа flash)</label><input id="setRosDynTimeout" placeholder="12:00:00"></div>
         <div><label class="mut">Лимит статических PROXY CIDR</label><input id="setRosPrefixLimit" type="number" min="10" max="100000" placeholder="2500"></div>
+        <div><label class="mut" for="setRosAddressListSync">Синхронизация address-list</label><select id="setRosAddressListSync">
+          <option value="rsc">Импорт RSC (раз в 5 минут)</option>
+          <option value="paused">Приостановить записи AWG</option>
+          <option value="api">Построчная запись через API</option>
+        </select></div>
       </div>
 
       <div id="rosSetBGPBox" class="grid hide" style="margin-bottom:12px">
@@ -1601,6 +1606,8 @@ async function refresh(manual = false, btn = null) {
       if (ros.enabled) {
         rosText = `${rHead} · лист ${ros.address_list || 'AmneziaWGRoS'} · статика CIDR: ${ros.static_cidrs_synced || 0}${extraStr} · DNS /32: ${ros.dynamic_ips_synced || 0}` +
           (ros.transport ? ` · ${ros.transport}` : '') +
+          (ros.address_list_sync === 'paused' ? ' · записи AWG приостановлены' : '') +
+          (ros.address_list_sync === 'rsc' && ros.address_list_next_sync ? ` · RSC: ${new Date(ros.address_list_next_sync).toLocaleTimeString()} · изменений при сверке: ${ros.address_list_pending || 0}` : '') +
           ` · шлюз: ${ros.gateway_ip || '—'}` +
           (ros.last_error ? ` · ОШИБКА: ${ros.last_error}` : '');
       } else {
@@ -2725,6 +2732,7 @@ async function loadSettings() {
     document.getElementById('setRosDynTimeout').value = s.ros_dynamic_timeout || '12:00:00';
     document.getElementById('setRosPrefixLimit').value = s.ros_static_prefix_limit || 2500;
     document.getElementById('setRosSyncPolicyCIDRs').checked = s.ros_sync_policy_cidrs !== false;
+    document.getElementById('setRosAddressListSync').value = s.ros_address_list_sync || 'rsc';
     document.getElementById('setRosBGPLocalAS').value = s.ros_bgp_local_as || 65511;
     document.getElementById('setRosBGPRemoteAS').value = s.ros_bgp_remote_as || 65510;
     document.getElementById('setRosBGPPeerIP').value = s.ros_bgp_peer_ip || '';
@@ -2986,6 +2994,7 @@ async function saveSettings(btn) {
         ros_api_tls: document.getElementById('setRosAPITLS').checked,
         ros_dynamic_timeout: document.getElementById('setRosDynTimeout').value.trim() || '12:00:00',
         ros_sync_policy_cidrs: document.getElementById('setRosSyncPolicyCIDRs').checked,
+        ros_address_list_sync: document.getElementById('setRosAddressListSync').value,
         ros_static_prefix_limit: parseInt(document.getElementById('setRosPrefixLimit').value || '2500', 10) || 2500,
         ros_bgp_local_as: parseInt(document.getElementById('setRosBGPLocalAS').value || '65511', 10) || 65511,
         ros_bgp_remote_as: parseInt(document.getElementById('setRosBGPRemoteAS').value || '65510', 10) || 65510,
@@ -3278,15 +3287,23 @@ async function syncROS(btn, msgId = 'domMsg') {
       if (ros.dropped_by_limit) extras.push(`лимит: -${ros.dropped_by_limit}`);
       if ((ros.skipped_rules || []).length) extras.push(`пропущено: ${ros.skipped_rules.join(', ')}`);
       const exStr = extras.length ? `, ${extras.join(', ')}` : '';
+      const rscPending = ros.mode === 'address_list' &&
+        (ros.address_list_sync === 'paused' || ros.address_list_pending || ros.last_error);
       if (ros.mode === 'address_list') {
         txt = `Синхронизировано (лист ${ros.address_list || 'AmneziaWGRoS'}: статика=${ros.static_cidrs_synced || 0}${exStr}, DNS=${ros.dynamic_ips_synced || 0}, ${ros.transport || 'api'})`;
+        if (ros.address_list_sync === 'paused') {
+          txt = 'Записи AWG в address-list приостановлены';
+        } else if (ros.address_list_sync === 'rsc' && rscPending && ros.address_list_next_sync) {
+          txt = `Следующая сверка RSC в ${new Date(ros.address_list_next_sync).toLocaleTimeString()}`;
+          if (ros.last_error) txt += ` · ${ros.last_error}`;
+        }
       } else if (ros.mode === 'bgp') {
         txt = `BGP ${ros.bgp_state || '—'} · отправлено ${ros.bgp_routes || 0} из ${ros.bgp_desired_routes || 0}${exStr}`;
         if (ros.bgp_path_error) txt += ` · маршруты отозваны: ${ros.bgp_path_error}`;
       } else if (r.ros) {
         txt = `Синхронизировано (маршрутов: ${ros.routes_synced}, доменов: ${ros.domains_synced})`;
       }
-      const pending = ros.bgp_pending || ros.bgp_path_error || ros.container_ip_sync_error || ros.routing_mode_pending;
+      const pending = rscPending || ros.bgp_pending || ros.bgp_path_error || ros.container_ip_sync_error || ros.routing_mode_pending;
       if (ros.container_ip_sync_error) txt += ` · ${ros.container_ip_sync_error}`;
       if (msg) { msg.style.color = pending ? 'var(--warn)' : 'var(--ok)'; msg.textContent = txt; }
       toast(pending ? txt : 'RouterOS синхронизирован', pending ? 'warn' : 'ok');

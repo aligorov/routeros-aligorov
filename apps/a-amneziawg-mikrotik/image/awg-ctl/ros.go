@@ -50,6 +50,9 @@ type ROSSyncStatus struct {
 	AutoGatewayIP       string                               `json:"auto_gateway_ip,omitempty"`
 	RouteTable          string                               `json:"route_table,omitempty"`
 	AddressList         string                               `json:"address_list,omitempty"`
+	AddressListSync     string                               `json:"address_list_sync,omitempty"`
+	AddressListNext     string                               `json:"address_list_next_sync,omitempty"`
+	AddressListPending  int                                  `json:"address_list_pending,omitempty"`
 	RouterName          string                               `json:"router_name,omitempty"`
 	RouterOSVer         string                               `json:"routeros_version,omitempty"`
 	LastSync            string                               `json:"last_sync,omitempty"`
@@ -111,6 +114,7 @@ type rosConnConfig struct {
 	routeTable        string
 	forwardDNS        string
 	addrList          string
+	addrListSync      string
 	client            *http.Client
 	syncDomains       bool
 	mode              string
@@ -224,6 +228,7 @@ type ROSClient struct {
 	routeTable        string
 	forwardDNS        string
 	addrList          string
+	addrListSync      string
 	syncRoutes        bool
 	syncDomains       bool
 	rosMode           string
@@ -261,6 +266,9 @@ type ROSClient struct {
 	liveBreakerUntil time.Time
 
 	syncMu                rosOperationMutex
+	rscNext               time.Time // guarded by syncMu
+	rscBlockedUntil       time.Time // guarded by syncMu
+	rscJournalError       error     // guarded by syncMu
 	mu                    sync.Mutex
 	status                ROSSyncStatus
 	lastFingerprint       string
@@ -424,6 +432,9 @@ func (c *ROSClient) OnPolicyChangedSyncContext(ctx context.Context, mgr *TunnelM
 	c.mu.Lock()
 	c.lastFingerprint = ""
 	c.lastStaticDNSSyncAt = time.Time{}
+	if c.rosMode == ROSModeAddressList && c.addrListSync == rosAddrListSyncRSC {
+		c.lastWildcardRefreshAt = time.Time{}
+	}
 	if mgr == nil {
 		mgr = c.mgr
 	}
@@ -434,12 +445,15 @@ func (c *ROSClient) OnPolicyChangedSyncContext(ctx context.Context, mgr *TunnelM
 	defer c.syncMu.Unlock()
 	c.mu.Lock()
 	mode := c.rosMode
+	addrListSync := c.addrListSync
 	c.mu.Unlock()
 
 	if mode == ROSModeBGP || mode == ROSModeAddressList {
-		seedCtx, cancel := context.WithTimeout(ctx, 14*time.Second)
-		c.syncBackfillAndSeedDomains(seedCtx, mgr, true)
-		cancel()
+		if mode != ROSModeAddressList || (addrListSync != rosAddrListSyncRSC && addrListSync != rosAddrListSyncPaused) {
+			seedCtx, cancel := context.WithTimeout(ctx, 14*time.Second)
+			c.syncBackfillAndSeedDomains(seedCtx, mgr, true)
+			cancel()
+		}
 		return c.syncLocked(ctx, mgr, false)
 	}
 	return nil
@@ -502,6 +516,7 @@ func (c *ROSClient) Configure(s AppSettings) {
 	if c.verifyManagedMode && (c.rosMode != mode || c.routeTable != routeTable || c.addrList != strings.TrimSpace(s.ROSAddressList) || c.bgpRouteTable != bgpTable || c.baseURL != baseURL) {
 		c.status.ModePending = true
 	}
+	rscTargetChanged := c.baseURL != baseURL || c.addrListSync != s.ROSAddressListSync || c.rosMode != mode
 	connChanged := c.baseURL != baseURL ||
 		c.user != user ||
 		c.pass != s.ROSPass ||
@@ -517,6 +532,7 @@ func (c *ROSClient) Configure(s AppSettings) {
 		c.apiTLS != s.ROSAPITLS ||
 		c.dynamicTimeout != dynTimeout ||
 		c.syncPolicyCIDRs != s.ROSSyncPolicyCIDRs ||
+		c.addrListSync != s.ROSAddressListSync ||
 		c.staticPrefixLimit != prefixLimit
 
 	if c.baseURL != baseURL {
@@ -547,6 +563,12 @@ func (c *ROSClient) Configure(s AppSettings) {
 	c.apiTLS = s.ROSAPITLS
 	c.dynamicTimeout = dynTimeout
 	c.syncPolicyCIDRs = s.ROSSyncPolicyCIDRs
+	c.addrListSync = s.ROSAddressListSync
+	c.status.AddressListSync = s.ROSAddressListSync
+	if rscTargetChanged {
+		c.restoreRSCWindow(baseURL)
+		c.status.AddressListPending = 0
+	}
 	c.staticPrefixLimit = prefixLimit
 	c.bgpLocalAS = localAS
 	c.bgpRemoteAS = remoteAS
@@ -857,6 +879,7 @@ func (c *ROSClient) connSnapshot() rosConnConfig {
 		routeTable:        c.routeTable,
 		forwardDNS:        c.forwardDNS,
 		addrList:          c.addrList,
+		addrListSync:      c.addrListSync,
 		client:            c.httpClient,
 		syncDomains:       c.syncDomains,
 		mode:              c.rosMode,
@@ -1230,15 +1253,30 @@ func (c *ROSClient) syncLocked(parent context.Context, mgr *TunnelManager, isPer
 	now := time.Now()
 
 	if mode == ROSModeAddressList {
-		// Reconcile at least every ~60s on periodic ticks to ensure reboot recovery and RAM timeouts.
-		if isPeriodic && lastErr == "" && lastFP == "address_list" && !lastFull.IsZero() && now.Sub(lastFull) < 55*time.Second {
+		if conn.addrListSync == rosAddrListSyncPaused {
 			return nil
+		}
+		if conn.addrListSync == rosAddrListSyncRSC {
+			if now.Before(c.rscNext) {
+				return nil
+			}
+			c.rscNext = now.Add(rosAddrListRSCInterval)
+			c.mu.Lock()
+			c.status.AddressListNext = c.rscNext.UTC().Format(time.RFC3339)
+			c.mu.Unlock()
+		} else {
+			if now.Before(c.rscBlockedUntil) {
+				return errors.New("RouterOS address-list waiting for reconciliation after an unconfirmed import")
+			}
+			if isPeriodic && lastErr == "" && lastFP == "address_list" && !lastFull.IsZero() && now.Sub(lastFull) < 55*time.Second {
+				return nil
+			}
 		}
 		c.mu.Lock()
 		pol := c.policy
 		disc := c.discoverer
 		dynStore := c.dynStore
-		needWCRefresh := isPeriodic && now.Sub(c.lastWildcardRefreshAt) >= 15*time.Minute
+		needWCRefresh := (isPeriodic || conn.addrListSync == rosAddrListSyncRSC) && now.Sub(c.lastWildcardRefreshAt) >= 15*time.Minute
 		if needWCRefresh {
 			c.lastWildcardRefreshAt = now
 		}
@@ -1252,7 +1290,13 @@ func (c *ROSClient) syncLocked(parent context.Context, mgr *TunnelManager, isPer
 			c.harvestROSDNSCache(hCtx, conn, mgr)
 			hCancel()
 		}
-		alRes, err := c.syncPolicyAddressListWithConn(ctx, conn, mgr)
+		var alRes addrListSyncResult
+		var err error
+		if conn.addrListSync == rosAddrListSyncRSC {
+			alRes, err = c.syncAddressListRSC(ctx, conn, mgr)
+		} else {
+			alRes, err = c.syncPolicyAddressListWithConn(ctx, conn, mgr)
+		}
 		if err != nil {
 			if h := extractROSHint(err); h != "" && !strings.Contains(err.Error(), h) {
 				err = fmt.Errorf("%w — %s", err, h)

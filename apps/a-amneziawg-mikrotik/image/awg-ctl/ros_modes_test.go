@@ -467,6 +467,7 @@ func TestAddressListModeSyncLiveDNSRebootRecoveryAndManualPreserve(t *testing.T)
 	s.ROSUser = "admin"
 	s.ROSPass = "pass"
 	s.ROSMode = ROSModeAddressList
+	s.ROSAddressListSync = rosAddrListSyncAPI
 	s.ROSUseBinaryAPI = true
 	s.ROSAPIPort = binSrv.Port()
 	s.ROSAddressList = "AmneziaWGRoS"
@@ -1024,6 +1025,7 @@ func TestROSBackfillRecentDNSSeedResolveAndIPDNSWarning(t *testing.T) {
 		ROSContainerIP:     "172.18.0.99",
 		ROSRouteTable:      "awg-bypass",
 		ROSAddressList:     "zapresenka",
+		ROSAddressListSync: rosAddrListSyncAPI,
 		ROSDynamicTimeout:  "12:00:00",
 		ROSSyncPolicyCIDRs: true,
 	}})
@@ -1421,6 +1423,7 @@ func TestGeoIPCarvingCanonicalSeedingAndManualSync(t *testing.T) {
 		ROSUseBinaryAPI:      true,
 		ROSAPIPort:           binSrv.Port(),
 		ROSAddressList:       "zapresenka",
+		ROSAddressListSync:   rosAddrListSyncAPI,
 		ROSDynamicTimeout:    "12:00:00",
 		ROSSyncPolicyCIDRs:   true,
 		ROSStaticPrefixLimit: 25000,
