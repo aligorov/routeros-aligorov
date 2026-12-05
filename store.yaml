@@ -10,10 +10,10 @@
   page: https://github.com/aligorov/routeros-aligorov/tree/main/apps/a-amneziawg-mikrotik
   category: networking
   icon: https://aligorov.github.io/routeros-aligorov/apps/a-amneziawg-mikrotik/icon.png
-  auto-update: false
+  auto-update: true
   services:
     a-amneziawg-mikrotik:
-      image: ghcr.io/aligorov/routeros-aligorov/amneziawg-mikrotik:1.7.13
+      image: ghcr.io/aligorov/routeros-aligorov/amneziawg-mikrotik:stable
       hostname: amneziawg
       ports:
       - 8092:8080/tcp:web

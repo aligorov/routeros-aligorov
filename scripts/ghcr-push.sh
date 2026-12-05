@@ -14,6 +14,11 @@ SRC="$1"; NAME="$2"; TAG="$3"; DF="${4:-Dockerfile}"
 GHCR=ghcr.io/aligorov/routeros-aligorov
 PLATFORMS="${PLATFORMS:-linux/arm64,linux/amd64}"
 
+if [[ "$NAME" == "amneziawg-mikrotik" ]]; then
+    echo "Для AmneziaWG используйте ./scripts/release-amneziawg.sh $TAG" >&2
+    exit 1
+fi
+
 [ -f "$SRC/$DF" ] || { echo "ERROR: нет $SRC/$DF"; exit 1; }
 
 BUILDER_ARGS=()
