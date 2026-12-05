@@ -3,35 +3,22 @@ package main
 import (
 	"context"
 	"fmt"
-	"net"
 	"net/netip"
 	"strings"
 )
 
-// reconcileManagedContainerIPv6 updates only existing, unambiguous AWG objects.
-// RouterOS can assign native IPv6 instead of our derived ULA, so never infer a
-// usable container address without checking the actual interface.
+// reconcileManagedContainerIPv6 updates existing, unambiguous AWG objects
+// using an IPv6 address that is present on the running container.
 func (c *ROSClient) reconcileManagedContainerIPv6(ctx context.Context, conn rosConnConfig, liveIPv4, ifaceName string) error {
-	containerULA, _, _ := deriveDualStackULA(liveIPv4)
-	want, err := netip.ParseAddr(containerULA)
-	if err != nil || strings.TrimSpace(ifaceName) == "" {
+	if strings.TrimSpace(ifaceName) == "" {
 		return nil
 	}
-	iface, err := net.InterfaceByName(ifaceName)
-	if err != nil {
-		return fmt.Errorf("IPv6 interface %q: %w", ifaceName, err)
+	conn.gatewayIP = liveIPv4
+	path, err := c.resolveROSIPv6Path(ctx, conn)
+	if err != nil || path == nil {
+		return err
 	}
-	addrs, err := iface.Addrs()
-	if err != nil {
-		return fmt.Errorf("IPv6 addresses on %q: %w", ifaceName, err)
-	}
-	for _, addr := range addrs {
-		prefix, err := netip.ParsePrefix(addr.String())
-		if err == nil && prefix.Addr() == want {
-			return c.reconcileManagedContainerIPv6ULA(ctx, conn, liveIPv4)
-		}
-	}
-	return nil
+	return c.reconcileManagedContainerIPv6Path(ctx, conn, liveIPv4, *path)
 }
 
 type managedIPv6Change struct {
@@ -44,10 +31,20 @@ type managedIPv6Change struct {
 
 // Called only after the container's exact derived ULA is confirmed.
 func (c *ROSClient) reconcileManagedContainerIPv6ULA(ctx context.Context, conn rosConnConfig, liveIPv4 string) error {
-	containerULA, routerULA, subnet := deriveDualStackULA(liveIPv4)
-	if containerULA == "" {
+	containerULA, routerULA, _ := deriveDualStackULA(liveIPv4)
+	container, err := netip.ParsePrefix(containerULA + "/64")
+	if err != nil {
 		return fmt.Errorf("invalid container IPv4 %q", liveIPv4)
 	}
+	return c.reconcileManagedContainerIPv6Path(ctx, conn, liveIPv4, rosIPv6Path{
+		container: container, routerULA: netip.MustParseAddr(routerULA),
+	})
+}
+
+func (c *ROSClient) reconcileManagedContainerIPv6Path(ctx context.Context, conn rosConnConfig, liveIPv4 string, path rosIPv6Path) error {
+	containerULA := path.container.Addr().String()
+	subnet := path.container.Masked().String()
+
 	table := strings.TrimSpace(conn.routeTable)
 	if table == "" || table == "main" {
 		table = "AmneziaWGRoS"
@@ -59,10 +56,13 @@ func (c *ROSClient) reconcileManagedContainerIPv6ULA(ctx context.Context, conn r
 		valid                      func(map[string]any) bool
 	}
 	specs := []spec{
-		{"/ipv6/address", "awg-ctl: Container IPv6 GW", "address", routerULA + "/64", []string{".id", "address", "interface", "disabled", "comment"}, func(r map[string]any) bool {
+		{"/ipv6/address", "awg-ctl: Container IPv6 GW", "address", netip.PrefixFrom(path.routerULA, path.container.Bits()).String(), []string{".id", "address", "interface", "disabled", "comment"}, func(r map[string]any) bool {
 			p, err := netip.ParsePrefix(strField(r, "address"))
 			if err != nil || !isManagedULA(p.Addr()) || p.Bits() != 64 || strField(r, "interface") == "" {
 				return false
+			}
+			if path.routerInterface != "" {
+				return strField(r, "interface") == path.routerInterface
 			}
 			b := p.Addr().As16()
 			return b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0 && b[12] == 0 && b[13] == 0 && b[14] == 0 && b[15] == 1
@@ -73,14 +73,17 @@ func (c *ROSClient) reconcileManagedContainerIPv6ULA(ctx context.Context, conn r
 		}},
 		{"/ipv6/firewall/mangle", "AWG_Accept_Container", "src-address", containerULA, []string{".id", "chain", "action", "src-address", "dst-address-list", "new-connection-mark", "new-routing-mark", "disabled", "comment"}, func(r map[string]any) bool {
 			a, ok := managedULAHost(strField(r, "src-address"))
-			return ok && isManagedULA(a) && strField(r, "chain") == "prerouting" && strField(r, "action") == "accept"
+			return ok && a.Is6() && (isManagedULA(a) || path.routerInterface != "" && a.IsGlobalUnicast()) && strField(r, "chain") == "prerouting" && strField(r, "action") == "accept"
 		}},
 		{"/ipv6/route", "AmneziaWGRoS_default", "gateway", containerULA, []string{".id", "dst-address", "gateway", "routing-table", "blackhole", "disabled", "comment"}, func(r map[string]any) bool {
 			a, err := netip.ParseAddr(stripIfaceScope(strField(r, "gateway")))
-			return err == nil && isManagedULA(a) && strField(r, "dst-address") == "::/0" && strField(r, "routing-table") == table && !isTruthyROS(r["blackhole"])
+			return err == nil && a.Is6() && (isManagedULA(a) || path.routerInterface != "" && a.IsGlobalUnicast()) && strField(r, "dst-address") == "::/0" && strField(r, "routing-table") == table && !isTruthyROS(r["blackhole"])
 		}},
 	}
 
+	if !path.routerULA.IsValid() {
+		specs = specs[2:]
+	}
 	var changes []managedIPv6Change
 	guardIndex, markIndex := -1, -1
 	guardEnabled := false
@@ -93,6 +96,9 @@ func (c *ROSClient) reconcileManagedContainerIPv6ULA(ctx context.Context, conn r
 		for index, row := range rows {
 			if s.path == "/ipv6/firewall/mangle" && markIndex == -1 && !isTruthyROS(row["disabled"]) && strField(row, "chain") == "prerouting" && isMarkOrRouteRuleForTable(row, conn.mode, firstNonEmpty(conn.addrList, "AmneziaWGRoS"), table) {
 				markIndex = index
+			}
+			if s.path == "/ipv6/route" && strField(row, "routing-table") != table {
+				continue
 			}
 			if strField(row, "comment") != s.comment {
 				continue
@@ -116,7 +122,7 @@ func (c *ROSClient) reconcileManagedContainerIPv6ULA(ctx context.Context, conn r
 		if ipv6FieldEqual(strField(found, s.field), s.want) {
 			continue
 		}
-		if s.path == "/ipv6/address" {
+		if s.path == "/ipv6/address" && path.routerInterface == "" {
 			ok, err := c.ipv6RouterInterfaceMatches(ctx, conn, liveIPv4, strField(found, "interface"))
 			if err != nil {
 				return err

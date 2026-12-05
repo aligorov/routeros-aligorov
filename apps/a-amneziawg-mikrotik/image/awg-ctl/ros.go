@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +30,7 @@ const (
 	rosPeriodicDriftEvery = 10 * time.Minute
 	rosErrorLogRepeat     = 15 * time.Minute
 	rosMaxErrorBodyRunes  = 180
+	rosMaxResponseBytes   = 32 << 20
 )
 
 var (
@@ -41,6 +43,7 @@ var (
 type ROSSyncStatus struct {
 	Enabled             bool                                 `json:"enabled"`
 	Mode                string                               `json:"mode,omitempty"`
+	ModePending         bool                                 `json:"routing_mode_pending,omitempty"`
 	Transport           string                               `json:"transport,omitempty"`
 	URL                 string                               `json:"url,omitempty"`
 	GatewayIP           string                               `json:"gateway_ip,omitempty"`
@@ -50,22 +53,31 @@ type ROSSyncStatus struct {
 	RouterName          string                               `json:"router_name,omitempty"`
 	RouterOSVer         string                               `json:"routeros_version,omitempty"`
 	LastSync            string                               `json:"last_sync,omitempty"`
+	LastSyncRequests    int                                  `json:"last_sync_requests,omitempty"`
+	LastSyncWrites      int                                  `json:"last_sync_writes,omitempty"`
+	LastRouterWrite     string                               `json:"last_router_write,omitempty"`
 	LastError           string                               `json:"last_error,omitempty"`
 	IPSyncError         string                               `json:"container_ip_sync_error,omitempty"`
 	Routes              int                                  `json:"routes_synced"`
 	Domains             int                                  `json:"domains_synced"`
 	StaticSynced        int                                  `json:"static_cidrs_synced"`
 	StaticDNSSynced     int                                  `json:"static_dns_synced,omitempty"`
+	StaticDNSLastSync   string                               `json:"static_dns_last_sync,omitempty"`
+	StaticDNSError      string                               `json:"static_dns_error,omitempty"`
 	StaticManualCovered int                                  `json:"static_manual_covered,omitempty"`
 	StaticExcluded      int                                  `json:"static_excluded,omitempty"`
 	StaticDeduped       int                                  `json:"static_deduped,omitempty"`
 	DisabledConflicts   int                                  `json:"disabled_conflicts,omitempty"`
 	SkippedRules        []string                             `json:"skipped_rules,omitempty"`
 	DynSynced           int                                  `json:"dynamic_ips_synced"`
+	DynDesired          int                                  `json:"dynamic_ips_desired"`
 	DroppedByLimit      int                                  `json:"dropped_by_limit,omitempty"`
 	WildcardStats       map[string]WildcardRuleDiscoveryStat `json:"wildcard_stats,omitempty"`
 	BGPState            string                               `json:"bgp_state,omitempty"`
 	BGPRoutes           int                                  `json:"bgp_routes"`
+	BGPDesiredRoutes    int                                  `json:"bgp_desired_routes"`
+	BGPPending          bool                                 `json:"bgp_pending,omitempty"`
+	BGPPathError        string                               `json:"bgp_path_error,omitempty"`
 	BGPPeer             string                               `json:"bgp_peer,omitempty"`
 	BGPLastError        string                               `json:"bgp_last_error,omitempty"`
 	BGPNextHop          string                               `json:"bgp_next_hop,omitempty"`
@@ -138,6 +150,69 @@ func newROSHTTPClient(insecure bool) *http.Client {
 	}
 }
 
+// rosOperationMutex permits a queued API operation to leave when its request ends.
+type rosOperationMutex struct {
+	once sync.Once
+	slot chan struct{}
+}
+
+func (m *rosOperationMutex) queue() chan struct{} {
+	m.once.Do(func() { m.slot = make(chan struct{}, 1) })
+	return m.slot
+}
+
+func (m *rosOperationMutex) Lock() {
+	m.queue() <- struct{}{}
+}
+
+func (m *rosOperationMutex) LockContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case m.queue() <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *rosOperationMutex) TryLock() bool {
+	select {
+	case m.queue() <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *rosOperationMutex) Unlock() {
+	<-m.slot
+}
+
+type rosSyncTraceKey struct{}
+
+type rosSyncTrace struct {
+	mu        sync.Mutex
+	requests  int
+	writes    int
+	lastWrite string
+}
+
+func recordROSRequest(ctx context.Context, command string, write, acknowledged bool) {
+	trace, ok := ctx.Value(rosSyncTraceKey{}).(*rosSyncTrace)
+	if !ok {
+		return
+	}
+	trace.mu.Lock()
+	defer trace.mu.Unlock()
+	trace.requests++
+	if write && acknowledged {
+		trace.writes++
+		trace.lastWrite = command
+	}
+}
+
 // ROSClient manages RouterOS integration (Binary API, REST API, Address-List, BGP, routes/DNS).
 type ROSClient struct {
 	baseURL           string
@@ -167,10 +242,12 @@ type ROSClient struct {
 	logger            *RingLogger
 	autoGatewayFn     func() string
 	noAddrListURL     string
+	bgpHealthChecked  bool
 
 	binSync    *ROSBinClient
 	binLive    *ROSBinClient
 	bgpSpeaker *ROSBGPSpeaker
+	bgpPlanMu  sync.Mutex
 	dynStore   *DynIPStore
 	policy     *PolicyEngine
 	mgr        *TunnelManager
@@ -183,11 +260,14 @@ type ROSClient struct {
 	liveBreakerMu    sync.Mutex
 	liveBreakerUntil time.Time
 
-	syncMu                sync.Mutex
+	syncMu                rosOperationMutex
 	mu                    sync.Mutex
 	status                ROSSyncStatus
 	lastFingerprint       string
 	lastFullSyncAt        time.Time
+	lastStaticDNSSyncAt   time.Time
+	lastAttemptedLiveIP   string
+	verifyManagedMode     bool
 	lastWildcardRefreshAt time.Time
 	consecutiveFailures   int
 	bgpDownStreak         int
@@ -261,6 +341,7 @@ func NewROSClient(cfgDir string, logger *RingLogger) *ROSClient {
 		dynStore:          NewDynIPStore(dynStorePath, logger),
 	}
 	c.refreshStatusLocked()
+	c.dynStore.setExpiryHandler(c.refreshBGPDesiredPrefixes)
 	return c
 }
 
@@ -333,35 +414,49 @@ func (c *ROSClient) OnPolicyChanged() {
 // OnPolicyChangedSync backfills recently observed DNS answers, proactively resolves representative
 // domains for active PROXY rules, and immediately synchronizes RouterOS state.
 func (c *ROSClient) OnPolicyChangedSync(mgr *TunnelManager) error {
+	return c.OnPolicyChangedSyncContext(context.Background(), mgr)
+}
+
+func (c *ROSClient) OnPolicyChangedSyncContext(ctx context.Context, mgr *TunnelManager) error {
 	if c == nil {
 		return nil
 	}
 	c.mu.Lock()
 	c.lastFingerprint = ""
-	mode := c.rosMode
+	c.lastStaticDNSSyncAt = time.Time{}
 	if mgr == nil {
 		mgr = c.mgr
 	}
 	c.mu.Unlock()
+	if err := c.syncMu.LockContext(ctx); err != nil {
+		return err
+	}
+	defer c.syncMu.Unlock()
+	c.mu.Lock()
+	mode := c.rosMode
+	c.mu.Unlock()
 
 	if mode == ROSModeBGP || mode == ROSModeAddressList {
-		ctx, cancel := context.WithTimeout(context.Background(), 14*time.Second)
-		c.syncBackfillAndSeedDomains(ctx, mgr, true)
+		seedCtx, cancel := context.WithTimeout(ctx, 14*time.Second)
+		c.syncBackfillAndSeedDomains(seedCtx, mgr, true)
 		cancel()
-	}
-
-	if mode == ROSModeBGP {
-		c.refreshBGPDesiredPrefixes()
-		return nil
-	}
-	if mode == ROSModeAddressList {
-		return c.SyncAll(mgr)
+		return c.syncLocked(ctx, mgr, false)
 	}
 	return nil
 }
 
+// EnableManagedModeReconciliation verifies the saved routing mode after startup.
+func (c *ROSClient) EnableManagedModeReconciliation() {
+	c.mu.Lock()
+	c.verifyManagedMode = true
+	c.status.ModePending = true
+	c.mu.Unlock()
+}
+
 // Configure applies runtime AppSettings and resets backoff on credential/URL changes.
 func (c *ROSClient) Configure(s AppSettings) {
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
 	baseURL := normalizeROSBaseURL(s.ROSURL)
 	user := strings.TrimSpace(s.ROSUser)
 	urlErr := validateROSBaseURL(baseURL)
@@ -404,6 +499,9 @@ func (c *ROSClient) Configure(s AppSettings) {
 	var oldClient *http.Client
 
 	c.mu.Lock()
+	if c.verifyManagedMode && (c.rosMode != mode || c.routeTable != routeTable || c.addrList != strings.TrimSpace(s.ROSAddressList) || c.bgpRouteTable != bgpTable || c.baseURL != baseURL) {
+		c.status.ModePending = true
+	}
 	connChanged := c.baseURL != baseURL ||
 		c.user != user ||
 		c.pass != s.ROSPass ||
@@ -425,6 +523,9 @@ func (c *ROSClient) Configure(s AppSettings) {
 		c.noAddrListURL = ""
 		c.status.RouterName = ""
 		c.status.RouterOSVer = ""
+		c.status.LastSyncRequests = 0
+		c.status.LastSyncWrites = 0
+		c.status.LastRouterWrite = ""
 	}
 	c.baseURL = baseURL
 	c.urlErr = urlErr
@@ -459,10 +560,19 @@ func (c *ROSClient) Configure(s AppSettings) {
 	}
 
 	if connChanged {
+		if c.dynStore != nil {
+			c.dynStore.resetAcknowledgements()
+		}
 		c.consecutiveFailures = 0
 		c.nextRetryAt = time.Time{}
 		c.lastLoggedErr = ""
 		c.lastFingerprint = ""
+		c.lastStaticDNSSyncAt = time.Time{}
+		c.lastAttemptedLiveIP = ""
+		c.status.StaticDNSLastSync = ""
+		c.status.StaticDNSError = ""
+		c.status.BGPPathError = ""
+		c.bgpHealthChecked = false
 		if c.binSync != nil {
 			c.binSync.Close()
 		}
@@ -481,8 +591,31 @@ func (c *ROSClient) Configure(s AppSettings) {
 		oldClient.CloseIdleConnections()
 	}
 
+	c.refreshBGPPathHealth()
 	c.refreshBGPDesiredPrefixes()
 	c.configureBGPFromState()
+}
+
+// Check tunnel health outside the synchronous DNS request path.
+func (c *ROSClient) refreshBGPPathHealth() {
+	c.mu.Lock()
+	mode, pending, mgr, speaker := c.rosMode, c.status.ModePending, c.mgr, c.bgpSpeaker
+	c.mu.Unlock()
+	if mgr == nil || speaker == nil || (mode != ROSModeBGP && (!pending || !speaker.IsRunning())) {
+		return
+	}
+	_, err := mgr.PrimaryPathHealthy(0)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.rosMode != mode || c.mgr != mgr {
+		return
+	}
+	c.bgpHealthChecked = true
+	c.status.BGPPathError = ""
+	if err != nil {
+		c.status.BGPPathError = err.Error()
+		speaker.SetDesiredPrefixes(nil)
+	}
 }
 
 func (c *ROSClient) configureBGPFromState() {
@@ -491,11 +624,23 @@ func (c *ROSClient) configureBGPFromState() {
 	}
 	conn := c.connSnapshot()
 	if conn.mode != ROSModeBGP {
+		c.mu.Lock()
+		pending := c.status.ModePending
+		c.mu.Unlock()
+		if pending && c.bgpSpeaker.IsRunning() {
+			return
+		}
 		c.bgpSpeaker.Configure(ROSBGPConfig{Enabled: false})
 		return
 	}
 	peerIP := firstNonEmpty(conn.bgpPeerIP, rosURLHost(conn.baseURL))
 	nh, _ := netip.ParseAddr(conn.gatewayIP)
+	c.mu.Lock()
+	requireLiveIP := c.autoGatewayFn != nil
+	c.mu.Unlock()
+	if requireLiveIP {
+		nh, _ = netip.ParseAddr(c.liveContainerIPv4())
+	}
 	c.bgpSpeaker.Configure(ROSBGPConfig{
 		Enabled:  peerIP != "" && nh.IsValid() && nh.Is4(),
 		PeerIP:   peerIP,
@@ -506,10 +651,37 @@ func (c *ROSClient) configureBGPFromState() {
 	})
 }
 
+func (c *ROSClient) reconcilePendingRoutingMode(ctx context.Context, conn rosConnConfig) error {
+	c.mu.Lock()
+	pending := c.status.ModePending
+	c.mu.Unlock()
+	if !pending {
+		return nil
+	}
+	table := firstNonEmpty(conn.routeTable, "AmneziaWGRoS")
+	if table == "main" && (conn.mode == ROSModeGateway || conn.mode == ROSModeAddressList) {
+		table = "AmneziaWGRoS"
+	}
+	if conn.mode == ROSModeBGP {
+		table = firstNonEmpty(conn.bgpRouteTable, "main")
+	}
+	list := firstNonEmpty(conn.addrList, "AmneziaWGRoS")
+	if err := c.reconcileManagedRoutingMode(ctx, conn, conn.mode, table, list); err != nil {
+		return fmt.Errorf("verify routing mode %s: %w", conn.mode, err)
+	}
+	c.mu.Lock()
+	c.status.ModePending = false
+	c.mu.Unlock()
+	c.configureBGPFromState()
+	return nil
+}
+
 func (c *ROSClient) refreshBGPDesiredPrefixes() {
 	if c == nil || c.bgpSpeaker == nil {
 		return
 	}
+	c.bgpPlanMu.Lock()
+	defer c.bgpPlanMu.Unlock()
 	conn := c.connSnapshot()
 	if conn.mode != ROSModeBGP {
 		return
@@ -573,7 +745,14 @@ func (c *ROSClient) refreshBGPDesiredPrefixes() {
 		c.status.DynSynced = dynStore.Count()
 		c.mu.Unlock()
 	}
-	c.bgpSpeaker.SetDesiredPrefixes(all)
+	c.mu.Lock()
+	if c.rosMode == ROSModeBGP {
+		if mgr != nil && (!c.bgpHealthChecked || c.status.BGPPathError != "") {
+			all = nil
+		}
+		c.bgpSpeaker.SetDesiredPrefixes(all)
+	}
+	c.mu.Unlock()
 }
 
 func (c *ROSClient) refreshStatusLocked() {
@@ -602,6 +781,7 @@ func (c *ROSClient) Status() ROSSyncStatus {
 	dyn := c.dynStore
 	disc := c.discoverer
 	mode := c.rosMode
+	userConfigured := c.user != ""
 	c.mu.Unlock()
 
 	if disc != nil {
@@ -617,18 +797,20 @@ func (c *ROSClient) Status() ROSSyncStatus {
 	} else {
 		st.GatewayIP = defaultROSContainerIP
 	}
-	if dyn != nil && (mode == ROSModeAddressList || mode == ROSModeBGP) && st.DynSynced == 0 {
-		st.DynSynced = dyn.Count()
+	if dyn != nil && (mode == ROSModeAddressList || mode == ROSModeBGP) {
+		st.DynDesired = dyn.Count()
 	}
 	if bgp != nil {
 		bst := bgp.Status()
 		st.BGPState = bst.State
 		st.BGPRoutes = bst.AnnouncedRoutes
+		st.BGPDesiredRoutes = bst.DesiredRoutes
 		st.BGPPeer = bst.Peer
 		st.BGPLastError = bst.LastError
 		st.BGPNextHop = bst.NextHop
 		if mode == ROSModeBGP {
-			st.Enabled = bst.Enabled || (st.URL != "" && c.user != "")
+			st.Enabled = bst.Enabled || (st.URL != "" && userConfigured)
+			st.BGPPending = bst.AnnouncementsPending
 		}
 	}
 	return st
@@ -753,6 +935,9 @@ func (c *ROSClient) doWithConn(conn rosConnConfig, method, path string, body any
 }
 
 func (c *ROSClient) doWithConnContext(ctx context.Context, conn rosConnConfig, method, path string, body any) ([]byte, int, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 	if conn.urlErr != "" {
 		return nil, 0, errors.New(conn.urlErr)
 	}
@@ -779,11 +964,20 @@ func (c *ROSClient) doWithConnContext(ctx context.Context, conn rosConnConfig, m
 		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := conn.client.Do(req)
+	readOnly := method == http.MethodGet || (method == http.MethodPost && strings.HasSuffix(path, "/print"))
+	tracePath, _, _ := strings.Cut(path, "?")
+	recordROSRequest(ctx, "REST "+method+" "+tracePath, !readOnly, err == nil && resp.StatusCode < 300)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, rosMaxResponseBytes+1))
+	if readErr != nil {
+		return nil, resp.StatusCode, fmt.Errorf("REST %s %s read response: %w", method, path, readErr)
+	}
+	if len(data) > rosMaxResponseBytes {
+		return nil, resp.StatusCode, fmt.Errorf("REST %s %s read response: limit %d bytes exceeded", method, path, rosMaxResponseBytes)
+	}
 	if resp.StatusCode >= 300 {
 		return data, resp.StatusCode, formatROSError(conn.baseURL, method, path, resp.StatusCode, data)
 	}
@@ -804,16 +998,35 @@ func (c *ROSClient) listResourcesWithContext(ctx context.Context, conn rosConnCo
 	}
 	raw, status, err := c.doWithConnContext(ctx, conn, http.MethodPost, path+"/print", reqBody)
 	if err != nil {
-		if status == http.StatusBadRequest || status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented {
-			raw, _, err = c.doWithConnContext(ctx, conn, http.MethodGet, path, nil)
+		var apiErr *rosHTTPError
+		if errors.As(err, &apiErr) && (status == http.StatusBadRequest || status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented) {
+			params := make(url.Values)
+			if len(proplist) > 0 {
+				params.Set(".proplist", strings.Join(proplist, ","))
+			}
+			for _, filter := range query {
+				key, value, ok := strings.Cut(filter, "=")
+				if !ok || key == "" {
+					return nil, fmt.Errorf("REST %s GET cannot apply filter %q: %w", path, filter, err)
+				}
+				params.Add(key, value)
+			}
+			getPath := path
+			if encoded := params.Encode(); encoded != "" {
+				getPath += "?" + encoded
+			}
+			raw, _, err = c.doWithConnContext(ctx, conn, http.MethodGet, getPath, nil)
 		}
 		if err != nil {
 			return nil, err
 		}
 	}
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil, nil
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("REST %s read response: empty list body", path)
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil, fmt.Errorf("REST %s read response: null list body", path)
 	}
 	var out []map[string]any
 	if err := json.Unmarshal(trimmed, &out); err != nil {
@@ -824,9 +1037,15 @@ func (c *ROSClient) listResourcesWithContext(ctx context.Context, conn rosConnCo
 
 // SyncAll synchronizes routes and DNS domains immediately, serializing concurrent callers.
 func (c *ROSClient) SyncAll(mgr *TunnelManager) error {
-	c.syncMu.Lock()
+	return c.SyncAllContext(context.Background(), mgr)
+}
+
+func (c *ROSClient) SyncAllContext(ctx context.Context, mgr *TunnelManager) error {
+	if err := c.syncMu.LockContext(ctx); err != nil {
+		return err
+	}
 	defer c.syncMu.Unlock()
-	return c.syncLocked(mgr, false)
+	return c.syncLocked(ctx, mgr, false)
 }
 
 // SyncPeriodic runs on background ticks: honors exponential backoff on errors and avoids redundant polls.
@@ -835,10 +1054,35 @@ func (c *ROSClient) SyncPeriodic(mgr *TunnelManager) error {
 		return nil
 	}
 	defer c.syncMu.Unlock()
-	return c.syncLocked(mgr, true)
+	return c.syncLocked(context.Background(), mgr, true)
 }
 
-func (c *ROSClient) syncLocked(mgr *TunnelManager, isPeriodic bool) error {
+func (c *ROSClient) syncLocked(parent context.Context, mgr *TunnelManager, isPeriodic bool) (syncErr error) {
+	if err := parent.Err(); err != nil {
+		return err
+	}
+	trace := &rosSyncTrace{}
+	ctx, cancel := context.WithTimeout(context.WithValue(parent, rosSyncTraceKey{}, trace), 5*time.Minute)
+	defer cancel()
+	defer func() {
+		trace.mu.Lock()
+		requests, writes, lastWrite := trace.requests, trace.writes, trace.lastWrite
+		trace.mu.Unlock()
+		if requests == 0 {
+			return
+		}
+		c.mu.Lock()
+		c.status.LastSyncRequests = requests
+		c.status.LastSyncWrites = writes
+		if lastWrite != "" {
+			c.status.LastRouterWrite = lastWrite
+		}
+		c.mu.Unlock()
+		if c.logger != nil && (syncErr != nil || writes > 0) {
+			c.logger.Logf("ROS sync request summary (requests=%d, confirmed_writes=%d, last_confirmed=%q)", requests, writes, lastWrite)
+		}
+	}()
+	recordSyncError := func(err error) { c.recordFailure(err.Error(), parent.Err() == nil, isPeriodic) }
 	c.mu.Lock()
 	if mgr == nil {
 		mgr = c.mgr
@@ -852,46 +1096,67 @@ func (c *ROSClient) syncLocked(mgr *TunnelManager, isPeriodic bool) error {
 	lastErr := c.status.LastError
 	lastFP := c.lastFingerprint
 	lastFull := c.lastFullSyncAt
+	lastStaticDNS := c.lastStaticDNSSyncAt
+	lastAttemptedIP := c.lastAttemptedLiveIP
 	hasAutoIP := c.autoGatewayFn != nil
 	c.mu.Unlock()
 
 	conn := c.connSnapshot()
+	c.refreshBGPPathHealth()
+	if mode == ROSModeBGP {
+		c.configureBGPFromState()
+		c.refreshBGPDesiredPrefixes()
+	}
+	retryWaiting := isPeriodic && !nextRetry.IsZero() && time.Now().Before(nextRetry)
 	if enabled && hasAutoIP {
 		liveIP := c.liveContainerIPv4()
+		if retryWaiting && (liveIP == "" || liveIP == lastAttemptedIP) {
+			return nil
+		}
 		if liveIP == "" {
 			err := errors.New("RouterOS: не удалось определить текущий IPv4 контейнера; синхронизация отложена")
-			c.recordFailure(err.Error(), true, isPeriodic)
+			recordSyncError(err)
 			return err
 		}
+		c.mu.Lock()
+		c.lastAttemptedLiveIP = liveIP
+		c.mu.Unlock()
 		conn.gatewayIP = liveIP
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		coreErr := c.reconcileCoreManagedContainerIP(ctx, conn, liveIP)
-		auxErr := c.reconcileManagedAuxiliaryIP(ctx, conn, netip.MustParseAddr(liveIP))
-		auxErr = errors.Join(auxErr, c.reconcileManagedDNSIP(ctx, conn, liveIP))
-		if mgr != nil && (mode == ROSModeGateway || mode == ROSModeAddressList) {
-			auxErr = errors.Join(auxErr, c.reconcileManagedContainerIPv6(ctx, conn, liveIP, mgr.LanIface()))
+		ipCtx, ipCancel := context.WithTimeout(ctx, 15*time.Second)
+		coreErr := c.reconcileCoreManagedContainerIP(ipCtx, conn, liveIP)
+		auxErr := c.reconcileManagedAuxiliaryIP(ipCtx, conn, netip.MustParseAddr(liveIP))
+		auxErr = errors.Join(auxErr, c.reconcileManagedDNSIP(ipCtx, conn, liveIP))
+		var unmanagedGateway *rosUnmanagedGatewayError
+		if errors.As(coreErr, &unmanagedGateway) {
+			auxErr = errors.Join(auxErr, coreErr)
+			coreErr = nil
 		}
-		cancel()
+		if mgr != nil && (mode == ROSModeGateway || mode == ROSModeAddressList) {
+			auxErr = errors.Join(auxErr, c.reconcileManagedContainerIPv6(ipCtx, conn, liveIP, mgr.LanIface()))
+		}
+		ipCancel()
 		c.setContainerIPSyncError(auxErr)
 		if coreErr != nil {
-			c.recordFailure(coreErr.Error(), true, isPeriodic)
+			recordSyncError(coreErr)
 			return coreErr
 		}
 	}
+	if retryWaiting && mode != ROSModeGateway {
+		return nil
+	}
 
 	if mode == ROSModeGateway {
-		c.configureBGPFromState()
 		if enabled {
+			if err := c.reconcilePendingRoutingMode(ctx, conn); err != nil {
+				recordSyncError(err)
+				return err
+			}
 			c.recordModeSuccess(conn, "", 0, 0, 0, 0, 0, "", isPeriodic)
 		}
 		return nil
 	}
 
 	if mode == ROSModeBGP {
-		if isPeriodic && !nextRetry.IsZero() && time.Now().Before(nextRetry) {
-			return nil
-		}
-		c.configureBGPFromState()
 		c.mu.Lock()
 		pol := c.policy
 		disc := c.discoverer
@@ -903,29 +1168,32 @@ func (c *ROSClient) syncLocked(mgr *TunnelManager, isPeriodic bool) error {
 		}
 		c.mu.Unlock()
 		if needWC && pol != nil {
-			go func(m *TunnelManager) {
-				bCtx, bCancel := context.WithTimeout(context.Background(), 15*time.Second)
-				c.syncBackfillAndSeedDomains(bCtx, m, false)
-				bCancel()
-				c.refreshBGPDesiredPrefixes()
-			}(mgr)
+			bCtx, bCancel := context.WithTimeout(ctx, 15*time.Second)
+			c.syncBackfillAndSeedDomains(bCtx, mgr, false)
+			bCancel()
 		}
+		var dnsErr error
 		if enabled && pol != nil {
-			hCtx, hCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			hCtx, hCancel := context.WithTimeout(ctx, 5*time.Second)
 			c.harvestROSDNSCache(hCtx, conn, mgr)
 			hCancel()
-			if conn.syncDomains && !isPeriodic {
-				_ = c.syncPolicyStaticDNSWithConn(conn, pol)
-			} else if conn.syncDomains && isPeriodic && time.Since(lastFull) >= rosPeriodicDriftEvery {
-				_ = c.syncPolicyStaticDNSWithConn(conn, pol)
+			if conn.syncDomains && (!isPeriodic || time.Since(lastStaticDNS) >= rosPeriodicDriftEvery) {
+				dnsErr = c.syncPolicyStaticDNSWithConn(ctx, conn, pol)
 			}
 		}
 		c.refreshBGPDesiredPrefixes()
+		if enabled && dnsErr == nil {
+			dnsErr = c.reconcilePendingRoutingMode(ctx, conn)
+		}
 		if disc != nil && pol != nil {
 			disc.UpdateStats(pol, dynStore, nil, nil)
 		}
 		st := c.bgpSpeaker.Status()
-		c.recordModeSuccess(conn, "bgp", 0, 0, c.status.StaticSynced, st.DesiredRoutes-c.status.StaticSynced, c.status.DroppedByLimit, "bgp", isPeriodic)
+		if dnsErr != nil {
+			recordSyncError(dnsErr)
+		} else {
+			c.recordModeSuccess(conn, "bgp", 0, 0, 0, 0, 0, "bgp", isPeriodic)
+		}
 		c.mu.Lock()
 		tg := c.tg
 		if st.State == "established" {
@@ -948,7 +1216,7 @@ func (c *ROSClient) syncLocked(mgr *TunnelManager, isPeriodic bool) error {
 			c.bgpDownStreak = 0
 			c.mu.Unlock()
 		}
-		return nil
+		return dnsErr
 	}
 
 	if !enabled {
@@ -960,9 +1228,6 @@ func (c *ROSClient) syncLocked(mgr *TunnelManager, isPeriodic bool) error {
 	}
 
 	now := time.Now()
-	if isPeriodic && !nextRetry.IsZero() && now.Before(nextRetry) {
-		return nil
-	}
 
 	if mode == ROSModeAddressList {
 		// Reconcile at least every ~60s on periodic ticks to ensure reboot recovery and RAM timeouts.
@@ -979,46 +1244,65 @@ func (c *ROSClient) syncLocked(mgr *TunnelManager, isPeriodic bool) error {
 		}
 		c.mu.Unlock()
 		if needWCRefresh && pol != nil {
-			bCtx, bCancel := context.WithTimeout(context.Background(), 14*time.Second)
+			bCtx, bCancel := context.WithTimeout(ctx, 14*time.Second)
 			c.syncBackfillAndSeedDomains(bCtx, mgr, false)
 			bCancel()
 		} else if pol != nil {
-			hCtx, hCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			hCtx, hCancel := context.WithTimeout(ctx, 3*time.Second)
 			c.harvestROSDNSCache(hCtx, conn, mgr)
 			hCancel()
 		}
-		alRes, err := c.syncPolicyAddressListWithConn(conn, mgr)
+		alRes, err := c.syncPolicyAddressListWithConn(ctx, conn, mgr)
 		if err != nil {
-			errText := err.Error()
-			if h := extractROSHint(err); h != "" && !strings.Contains(errText, h) {
-				errText += " — " + h
+			if h := extractROSHint(err); h != "" && !strings.Contains(err.Error(), h) {
+				err = fmt.Errorf("%w — %s", err, h)
 			}
-			c.recordFailure(errText, true, isPeriodic)
-			return errors.New(errText)
+			recordSyncError(err)
+			return err
 		}
-		staticDNSCnt := 0
+		var dnsErr error
 		if conn.syncDomains && pol != nil {
-			staticDNSCnt = c.syncPolicyStaticDNSWithConn(conn, pol)
+			dnsErr = c.syncPolicyStaticDNSWithConn(ctx, conn, pol)
 		}
 		if disc != nil && pol != nil {
 			disc.UpdateStats(pol, dynStore, nil, nil)
 		}
 		c.mu.Lock()
-		c.status.StaticDNSSynced = staticDNSCnt
+		if dnsErr != nil {
+			c.status.StaticSynced = alRes.staticSynced
+			c.status.DynSynced = alRes.dynSynced
+			c.status.DroppedByLimit = alRes.droppedByLimit
+		}
 		c.status.StaticManualCovered = alRes.staticManualCovered
 		c.status.StaticExcluded = alRes.staticExcluded
 		c.status.StaticDeduped = alRes.staticDeduped
 		c.status.DisabledConflicts = alRes.disabledConflicts
 		c.status.SkippedRules = append([]string(nil), alRes.skippedRules...)
 		c.mu.Unlock()
+		if dnsErr == nil {
+			dnsErr = c.reconcilePendingRoutingMode(ctx, conn)
+		}
+		if dnsErr != nil {
+			recordSyncError(dnsErr)
+			return dnsErr
+		}
 		c.recordModeSuccess(conn, "address_list", 0, 0, alRes.staticSynced, alRes.dynSynced, alRes.droppedByLimit, alRes.transport, isPeriodic)
 		return nil
 	}
 
 	// Legacy ROSModeManual (domains.txt + AllowedIPs)
+	if err := c.reconcilePendingRoutingMode(ctx, conn); err != nil {
+		recordSyncError(err)
+		return err
+	}
 	var byIface map[string][]string
-	if syncRoutes && mgr != nil {
-		byIface = mgr.AllNonDefaultAllowedIPs()
+	var readRoutesErr error
+	if syncRoutes {
+		if mgr == nil {
+			readRoutesErr = errors.New("tunnel manager unavailable")
+		} else {
+			byIface, readRoutesErr = mgr.AllNonDefaultAllowedIPs()
+		}
 	}
 	var domains []string
 	var readDomErr error
@@ -1027,7 +1311,7 @@ func (c *ROSClient) syncLocked(mgr *TunnelManager, isPeriodic bool) error {
 	}
 
 	fp := buildROSFingerprint(conn, syncRoutes, syncDomains, byIface, domains)
-	if isPeriodic && lastErr == "" && readDomErr == nil && fp == lastFP && !lastFull.IsZero() && now.Sub(lastFull) < rosPeriodicDriftEvery {
+	if isPeriodic && lastErr == "" && readRoutesErr == nil && readDomErr == nil && fp == lastFP && !lastFull.IsZero() && now.Sub(lastFull) < rosPeriodicDriftEvery {
 		return nil
 	}
 
@@ -1036,8 +1320,10 @@ func (c *ROSClient) syncLocked(mgr *TunnelManager, isPeriodic bool) error {
 	var hint string
 	fatal := false
 
-	if syncRoutes {
-		n, err := c.syncAllowedRoutesWithConn(conn, byIface)
+	if readRoutesErr != nil {
+		errs = append(errs, "read source AllowedIPs: "+readRoutesErr.Error())
+	} else if syncRoutes {
+		n, err := c.syncAllowedRoutesWithConn(ctx, conn, byIface)
 		routesCount = n
 		if err != nil {
 			errs = append(errs, err.Error())
@@ -1054,7 +1340,7 @@ func (c *ROSClient) syncLocked(mgr *TunnelManager, isPeriodic bool) error {
 		if readDomErr != nil {
 			errs = append(errs, readDomErr.Error())
 		} else {
-			n, err := c.syncDNSDomainsWithConn(conn, domains)
+			n, err := c.syncDNSDomainsWithConn(ctx, conn, domains)
 			domainsCount = n
 			if err != nil {
 				errs = append(errs, err.Error())
@@ -1070,8 +1356,9 @@ func (c *ROSClient) syncLocked(mgr *TunnelManager, isPeriodic bool) error {
 		if hint != "" && !strings.Contains(errText, hint) {
 			errText += " — " + hint
 		}
-		c.recordFailure(errText, true, isPeriodic)
-		return errors.New(errText)
+		err := errors.New(errText)
+		recordSyncError(err)
+		return err
 	}
 
 	c.recordModeSuccess(conn, fp, routesCount, domainsCount, 0, 0, 0, "rest", isPeriodic)
@@ -1117,8 +1404,8 @@ func (c *ROSClient) recordFailure(errText string, applyBackoff, isPeriodic bool)
 	}
 	c.mu.Unlock()
 
-	if failCount >= 3 && tg != nil {
-		tg.OpenIncident("ros:sync", TGKindWarn, "Потеряна связь с MikroTik RouterOS",
+	if applyBackoff && failCount >= 3 && tg != nil {
+		tg.OpenIncident("ros:sync", TGKindWarn, "Синхронизация MikroTik RouterOS не завершена",
 			fmt.Sprintf("Режим: <code>%s</code> · Ошибок подряд: %d\n<code>%s</code>",
 				html.EscapeString(modeStr), failCount, html.EscapeString(truncateUTF8(errText, 240))))
 	}
@@ -1165,6 +1452,9 @@ func (c *ROSClient) recordModeSuccess(conn rosConnConfig, fp string, routesCount
 	c.lastFullSyncAt = now
 	c.hadSuccess = true
 	c.refreshStatusLocked()
+	manualCovered := c.status.StaticManualCovered
+	skipped := len(c.status.SkippedRules)
+	bgpStatic, bgpDynamic := c.status.StaticSynced, c.status.DynSynced
 	c.mu.Unlock()
 
 	if tg != nil {
@@ -1181,12 +1471,12 @@ func (c *ROSClient) recordModeSuccess(conn rosConnConfig, fp string, routesCount
 	case ROSModeAddressList:
 		if !isPeriodic || hadErr || staticSynced != prevStatic || dynSynced != prevDyn {
 			c.logger.Logf("ROS address-list sync OK (list=%s, static=%d, dyn=%d, manual=%d, skipped=%d, via=%s, gw=%s)",
-				conn.addrList, staticSynced, dynSynced, c.status.StaticManualCovered, len(c.status.SkippedRules), transport, conn.gatewayIP)
+				conn.addrList, staticSynced, dynSynced, manualCovered, skipped, transport, conn.gatewayIP)
 		}
 	case ROSModeBGP:
 		if !isPeriodic || hadErr {
 			c.logger.Logf("ROS BGP routes updated (desired_static=%d, dyn=%d, next_hop=%s)",
-				c.status.StaticSynced, c.status.DynSynced, conn.gatewayIP)
+				bgpStatic, bgpDynamic, conn.gatewayIP)
 		}
 	case ROSModeGateway:
 		if !isPeriodic {
@@ -1315,7 +1605,15 @@ func (c *ROSClient) TestConnection(override *AppSettings) ROSTestResult {
 
 // CleanupManaged deletes all routes, DNS records, and managed address-list entries created by awg-ctl on RouterOS.
 func (c *ROSClient) CleanupManaged() (routesDeleted, dnsDeleted int, err error) {
-	c.syncMu.Lock()
+	return c.CleanupManagedContext(context.Background())
+}
+
+func (c *ROSClient) CleanupManagedContext(parent context.Context) (routesDeleted, dnsDeleted int, err error) {
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+	defer cancel()
+	if err := c.syncMu.LockContext(ctx); err != nil {
+		return 0, 0, err
+	}
 	defer c.syncMu.Unlock()
 
 	conn := c.connSnapshot()
@@ -1323,32 +1621,52 @@ func (c *ROSClient) CleanupManaged() (routesDeleted, dnsDeleted int, err error) 
 		return 0, 0, errors.New("ROS_URL и ROS_USER не настроены")
 	}
 
-	routes, err := c.listResources(conn, "/ip/route", []string{".id", "comment"}, nil)
-	if err != nil {
-		return 0, 0, err
-	}
-	for _, r := range routes {
-		if !strings.HasPrefix(strField(r, "comment"), "awg-ctl:") {
-			continue
-		}
-		if id := strField(r, ".id"); id != "" {
-			if _, _, delErr := c.doWithConn(conn, http.MethodDelete, "/ip/route/"+id, nil); delErr != nil {
-				return routesDeleted, dnsDeleted, delErr
+	var routesByPath = make(map[string][]map[string]any)
+	for _, path := range []string{"/ip/route", "/ipv6/route"} {
+		routes, err := c.listResourcesWithContext(ctx, conn, path, []string{".id", "comment"}, nil)
+		if err != nil {
+			if path == "/ipv6/route" && isMissingROSMenu(err) {
+				continue
 			}
-			routesDeleted++
+			return 0, 0, fmt.Errorf("cleanup read %s: %w", path, err)
 		}
+		routesByPath[path] = routes
 	}
 
-	dnsList, err := c.listResources(conn, "/ip/dns/static", []string{".id", "comment"}, []string{"comment=awg-ctl"})
+	dnsList, err := c.listResourcesWithContext(ctx, conn, "/ip/dns/static", []string{".id", "comment"}, []string{"comment=awg-ctl"})
 	if err != nil {
 		return routesDeleted, dnsDeleted, err
+	}
+	var addresses []addrListRow
+	if conn.mode == ROSModeAddressList && conn.addrList != "" {
+		var transport string
+		addresses, transport, err = c.listAddressList(ctx, conn, c.binSync, conn.addrList)
+		if err != nil {
+			return 0, 0, fmt.Errorf("cleanup read address-list: %w", err)
+		}
+		if transport == "rest" {
+			conn.useBinAPI = false
+		}
+	}
+	for _, path := range keysSorted(routesByPath) {
+		for _, r := range routesByPath[path] {
+			if !strings.HasPrefix(strField(r, "comment"), "awg-ctl:") {
+				continue
+			}
+			if id := strField(r, ".id"); id != "" {
+				if _, _, err := c.doWithConnContext(ctx, conn, http.MethodDelete, path+"/"+id, nil); err != nil {
+					return routesDeleted, dnsDeleted, err
+				}
+				routesDeleted++
+			}
+		}
 	}
 	for _, r := range dnsList {
 		if strField(r, "comment") != "awg-ctl" {
 			continue
 		}
 		if id := strField(r, ".id"); id != "" {
-			if _, _, delErr := c.doWithConn(conn, http.MethodDelete, "/ip/dns/static/"+id, nil); delErr != nil {
+			if _, _, delErr := c.doWithConnContext(ctx, conn, http.MethodDelete, "/ip/dns/static/"+id, nil); delErr != nil {
 				return routesDeleted, dnsDeleted, delErr
 			}
 			dnsDeleted++
@@ -1356,19 +1674,13 @@ func (c *ROSClient) CleanupManaged() (routesDeleted, dnsDeleted int, err error) 
 	}
 
 	addrDeleted := 0
-	if conn.mode == ROSModeAddressList && conn.addrList != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		rows, _, alErr := c.listAddressList(ctx, conn, c.binSync, conn.addrList)
-		if alErr == nil {
-			for _, row := range rows {
-				if isManagedROSComment(row.Comment) && row.ID != "" {
-					if dErr := c.removeAddressListEntry(ctx, conn, c.binSync, row.ID); dErr == nil {
-						addrDeleted++
-					}
-				}
+	for _, row := range addresses {
+		if isManagedROSComment(row.Comment) && row.ID != "" {
+			if err := c.removeAddressListEntry(ctx, conn, c.binSync, row.ID); err != nil {
+				return routesDeleted, dnsDeleted, fmt.Errorf("cleanup remove address-list row %s: %w", row.ID, err)
 			}
+			addrDeleted++
 		}
-		cancel()
 	}
 
 	if c.dynStore != nil {
@@ -1394,38 +1706,75 @@ func (c *ROSClient) CleanupManaged() (routesDeleted, dnsDeleted int, err error) 
 }
 
 func (c *ROSClient) syncAllowedRoutes(byIface map[string][]string) (int, error) {
-	return c.syncAllowedRoutesWithConn(c.connSnapshot(), byIface)
+	return c.syncAllowedRoutesWithConn(context.Background(), c.connSnapshot(), byIface)
 }
 
-func (c *ROSClient) syncAllowedRoutesWithConn(conn rosConnConfig, byIface map[string][]string) (int, error) {
-	existing, err := c.listResources(conn, "/ip/route", []string{".id", "dst-address", "gateway", "comment", "routing-table", "disabled"}, nil)
-	if err != nil {
-		return 0, err
-	}
-
-	desired := map[string]string{}
-	ifaces := make([]string, 0, len(byIface))
-	for iface := range byIface {
-		ifaces = append(ifaces, iface)
-	}
-	sort.Strings(ifaces)
-	for _, iface := range ifaces {
-		comment := "awg-ctl:" + iface
-		cidrs := append([]string(nil), byIface[iface]...)
-		sort.Strings(cidrs)
-		for _, cidr := range cidrs {
+func (c *ROSClient) syncAllowedRoutesWithConn(ctx context.Context, conn rosConnConfig, byIface map[string][]string) (int, error) {
+	v4 := make(map[string]string)
+	v6 := make(map[string]string)
+	for _, iface := range keysSorted(byIface) {
+		for _, cidr := range byIface[iface] {
 			pfx, err := netip.ParsePrefix(strings.TrimSpace(cidr))
 			if err != nil || pfx.Bits() == 0 {
 				continue
 			}
-			norm := pfx.Masked().String()
-			if _, exists := desired[norm]; !exists {
-				desired[norm] = comment
+			desired := v4
+			if pfx.Addr().Is6() {
+				desired = v6
+			}
+			key := pfx.Masked().String()
+			if _, exists := desired[key]; !exists {
+				desired[key] = "awg-ctl:" + iface
 			}
 		}
 	}
 
-	kept := map[string]bool{}
+	fields := []string{".id", "dst-address", "gateway", "comment", "routing-table", "disabled"}
+	const v4Path = "/ip/route"
+	const v6Path = "/ipv6/route"
+	var ipv6Path *rosIPv6Path
+	var err error
+	var existingV6 []map[string]any
+	if len(v6) > 0 {
+		ipv6Path, err = c.resolveROSIPv6Path(ctx, conn)
+		if err != nil {
+			return 0, fmt.Errorf("verify manual IPv6 AllowedIPs route: %w", err)
+		}
+		if ipv6Path == nil {
+			return 0, errors.New("manual IPv6 AllowedIPs require a verified RouterOS IPv6 next hop")
+		}
+	}
+	c.mu.Lock()
+	checkManagedModes := c.verifyManagedMode
+	c.mu.Unlock()
+	if ipv6Path != nil || checkManagedModes {
+		existingV6, err = c.listResourcesWithContext(ctx, conn, v6Path, fields, nil)
+		if err != nil && (ipv6Path != nil || !isMissingROSMenu(err)) {
+			return 0, fmt.Errorf("read manual IPv6 routes: %w", err)
+		}
+	}
+	existingV4, err := c.listResourcesWithContext(ctx, conn, v4Path, fields, nil)
+	if err != nil {
+		return 0, fmt.Errorf("read manual IPv4 routes: %w", err)
+	}
+	v6Gateway := ""
+	if ipv6Path != nil {
+		v6Gateway = ipv6Path.container.Addr().String()
+		if err := c.ensureROSIPv6Path(ctx, conn, *ipv6Path); err != nil {
+			return 0, fmt.Errorf("prepare manual IPv6 gateway: %w", err)
+		}
+	}
+	n, err := c.reconcileAllowedRouteFamily(ctx, conn, v4Path, conn.gatewayIP, existingV4, v4)
+	if err != nil || (len(v6) == 0 && len(existingV6) == 0) {
+		return n, err
+	}
+	n6, err := c.reconcileAllowedRouteFamily(ctx, conn, v6Path, v6Gateway, existingV6, v6)
+	return n + n6, err
+}
+
+func (c *ROSClient) reconcileAllowedRouteFamily(ctx context.Context, conn rosConnConfig, path, gateway string, existing []map[string]any, desired map[string]string) (int, error) {
+	kept := make(map[string]bool, len(desired))
+	var obsolete []string
 	for _, r := range existing {
 		comment := strField(r, "comment")
 		if !strings.HasPrefix(comment, "awg-ctl:") {
@@ -1433,73 +1782,56 @@ func (c *ROSClient) syncAllowedRoutesWithConn(conn rosConnConfig, byIface map[st
 		}
 		id := strField(r, ".id")
 		dst := normalizeRouterCIDR(strField(r, "dst-address"))
-		gw := stripIfaceScope(strField(r, "gateway"))
-		tbl := strField(r, "routing-table")
-		disabled := isTruthyROS(r["disabled"])
-
-		wantComment, ok := desired[dst]
-		if ok && !kept[dst] {
-			if wantComment == comment && gw == conn.gatewayIP && routeTableMatches(tbl, conn.routeTable) && !disabled {
-				kept[dst] = true
-				continue
+		if id == "" {
+			return len(kept), fmt.Errorf("managed %s route %s has no RouterOS ID", path, dst)
+		}
+		wantComment, wanted := desired[dst]
+		if !wanted || kept[dst] {
+			obsolete = append(obsolete, id)
+			continue
+		}
+		if wantComment != comment || stripIfaceScope(strField(r, "gateway")) != gateway ||
+			!routeTableMatches(strField(r, "routing-table"), conn.routeTable) || isTruthyROS(r["disabled"]) {
+			patch := map[string]any{"gateway": gateway, "comment": wantComment, "disabled": "false"}
+			if conn.routeTable != "" {
+				patch["routing-table"] = conn.routeTable
 			}
-			if id != "" {
-				patch := map[string]any{
-					"gateway":  conn.gatewayIP,
-					"comment":  wantComment,
-					"disabled": "false",
-				}
-				if conn.routeTable != "" {
-					patch["routing-table"] = conn.routeTable
-				}
-				if _, _, pErr := c.doWithConn(conn, http.MethodPatch, "/ip/route/"+id, patch); pErr == nil {
-					kept[dst] = true
-					continue
-				} else if isFatalROSError(pErr) {
-					return len(kept), pErr
-				}
+			if _, _, err := c.doWithConnContext(ctx, conn, http.MethodPatch, path+"/"+id, patch); err != nil {
+				return len(kept), fmt.Errorf("update AllowedIPs route %s: %w", dst, err)
 			}
 		}
-		if id != "" {
-			if _, _, delErr := c.doWithConn(conn, http.MethodDelete, "/ip/route/"+id, nil); delErr != nil {
-				return len(kept), delErr
-			}
-		}
+		kept[dst] = true
 	}
 
-	desiredKeys := make([]string, 0, len(desired))
-	for dst := range desired {
-		desiredKeys = append(desiredKeys, dst)
-	}
-	sort.Strings(desiredKeys)
-
-	for _, dst := range desiredKeys {
+	for _, dst := range keysSorted(desired) {
 		if kept[dst] {
 			continue
 		}
-		payload := map[string]any{
-			"dst-address": dst,
-			"gateway":     conn.gatewayIP,
-			"comment":     desired[dst],
-		}
+		payload := map[string]any{"dst-address": dst, "gateway": gateway, "comment": desired[dst]}
 		if conn.routeTable != "" {
 			payload["routing-table"] = conn.routeTable
 		}
-		if _, _, err := c.doWithConn(conn, http.MethodPut, "/ip/route", payload); err != nil {
+		if _, _, err := c.doWithConnContext(ctx, conn, http.MethodPut, path, payload); err != nil {
 			return len(kept), err
 		}
 		kept[dst] = true
 	}
-	return len(desired), nil
+	for _, id := range obsolete {
+		if _, _, err := c.doWithConnContext(ctx, conn, http.MethodDelete, path+"/"+id, nil); err != nil {
+			return len(kept), err
+		}
+	}
+	return len(kept), nil
 }
 
 func (c *ROSClient) syncDNSDomains(domains []string) (int, error) {
-	return c.syncDNSDomainsWithConn(c.connSnapshot(), domains)
+	return c.syncDNSDomainsWithConn(context.Background(), c.connSnapshot(), domains)
 }
 
-func (c *ROSClient) syncDNSDomainsWithConn(conn rosConnConfig, domains []string) (int, error) {
+func (c *ROSClient) syncDNSDomainsWithConn(ctx context.Context, conn rosConnConfig, domains []string) (int, error) {
 	cleanDomains := normalizeDomainLines(strings.Join(domains, "\n"))
-	existing, err := c.listResources(
+	existing, err := c.listResourcesWithContext(
+		ctx,
 		conn,
 		"/ip/dns/static",
 		[]string{".id", "name", "type", "forward-to", "address-list", "match-subdomain", "comment", "disabled"},
@@ -1547,10 +1879,10 @@ func (c *ROSClient) syncDNSDomainsWithConn(conn rosConnConfig, domains []string)
 				if !skipAddrList {
 					patch["address-list"] = conn.addrList
 				}
-				_, status, pErr := c.doWithConn(conn, http.MethodPatch, "/ip/dns/static/"+id, patch)
-				if pErr != nil && !skipAddrList && status == http.StatusBadRequest {
+				_, _, pErr := c.doWithConnContext(ctx, conn, http.MethodPatch, "/ip/dns/static/"+id, patch)
+				if !skipAddrList && isROSAddrListUnsupportedErr(pErr) {
 					delete(patch, "address-list")
-					if _, _, pErr2 := c.doWithConn(conn, http.MethodPatch, "/ip/dns/static/"+id, patch); pErr2 == nil {
+					if _, _, pErr2 := c.doWithConnContext(ctx, conn, http.MethodPatch, "/ip/dns/static/"+id, patch); pErr2 == nil {
 						c.markNoAddrList(conn.baseURL)
 						skipAddrList = true
 						pErr = nil
@@ -1562,13 +1894,12 @@ func (c *ROSClient) syncDNSDomainsWithConn(conn rosConnConfig, domains []string)
 					kept[name] = true
 					continue
 				}
-				if isFatalROSError(pErr) {
-					return len(kept), pErr
-				}
+				return len(kept), fmt.Errorf("update legacy FWD rule %s: %w", name, pErr)
 			}
+			return len(kept), fmt.Errorf("managed legacy FWD rule %s has no RouterOS ID", name)
 		}
 		if id != "" {
-			if _, _, delErr := c.doWithConn(conn, http.MethodDelete, "/ip/dns/static/"+id, nil); delErr != nil {
+			if _, _, delErr := c.doWithConnContext(ctx, conn, http.MethodDelete, "/ip/dns/static/"+id, nil); delErr != nil {
 				return len(kept), delErr
 			}
 		}
@@ -1588,11 +1919,11 @@ func (c *ROSClient) syncDNSDomainsWithConn(conn rosConnConfig, domains []string)
 		if !skipAddrList {
 			payload["address-list"] = conn.addrList
 		}
-		_, status, err := c.doWithConn(conn, http.MethodPut, "/ip/dns/static", payload)
-		if err != nil && !skipAddrList && status == http.StatusBadRequest {
+		_, _, err := c.doWithConnContext(ctx, conn, http.MethodPut, "/ip/dns/static", payload)
+		if !skipAddrList && isROSAddrListUnsupportedErr(err) {
 			// Fallback for RouterOS < 7.15 without address-list on FWD
 			delete(payload, "address-list")
-			if _, _, err2 := c.doWithConn(conn, http.MethodPut, "/ip/dns/static", payload); err2 != nil {
+			if _, _, err2 := c.doWithConnContext(ctx, conn, http.MethodPut, "/ip/dns/static", payload); err2 != nil {
 				return len(kept), err2
 			}
 			c.markNoAddrList(conn.baseURL)
@@ -1640,174 +1971,161 @@ func (c *ROSClient) FlushDynStore() {
 	}
 }
 
-// syncPolicyStaticDNSWithConn keeps RouterOS /ip/dns/static type=FWD rules aligned with explicit
-// PROXY domain/full/wildcard/keyword/regexp rules so RouterOS intercepts matching subdomains natively.
-func (c *ROSClient) syncPolicyStaticDNSWithConn(conn rosConnConfig, pol *PolicyEngine) int {
-	if c == nil || pol == nil || !conn.syncDomains || conn.gatewayIP == "" {
-		return 0
-	}
-	specs := pol.RouterOSStaticDNSSpecs()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+// syncPolicyStaticDNSWithConn records successful FWD reconciliation independently from other RouterOS stages.
+func (c *ROSClient) syncPolicyStaticDNSWithConn(parent context.Context, conn rosConnConfig, pol *PolicyEngine) error {
+	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
 	defer cancel()
+	synced, err := c.reconcilePolicyStaticDNS(ctx, conn, pol.RouterOSStaticDNSSpecs())
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.status.StaticDNSSynced = synced
+	if err != nil {
+		err = fmt.Errorf("RouterOS DNS FWD: %w", err)
+		c.status.StaticDNSError = err.Error()
+		return err
+	}
+	c.lastStaticDNSSyncAt = time.Now()
+	c.status.StaticDNSLastSync = c.lastStaticDNSSyncAt.UTC().Format(time.RFC3339)
+	c.status.StaticDNSError = ""
+	return nil
+}
 
-	existing, err := c.rosPrint(
-		ctx,
-		conn,
-		"/ip/dns/static",
+func (c *ROSClient) reconcilePolicyStaticDNS(ctx context.Context, conn rosConnConfig, specs []ROSStaticDNSSpec) (int, error) {
+	const path = "/ip/dns/static"
+	existing, err := c.rosPrint(ctx, conn, path,
 		[]string{".id", "name", "regexp", "type", "forward-to", "address-list", "match-subdomain", "comment", "disabled"},
 		"comment=awg-ctl",
 	)
 	if err != nil {
-		return 0
+		return 0, fmt.Errorf("read managed records: %w", err)
 	}
 
 	c.mu.Lock()
 	skipAddrList := conn.addrList == "" || conn.mode != ROSModeAddressList || c.noAddrListURL == conn.baseURL
 	c.mu.Unlock()
 
-	type rowKey struct {
-		name string
-		re   string
-	}
-	desiredMap := make(map[rowKey]ROSStaticDNSSpec, len(specs))
+	type rowKey struct{ name, regexp string }
+	desired := make(map[rowKey]ROSStaticDNSSpec, len(specs))
 	for _, sp := range specs {
-		desiredMap[rowKey{name: sp.Name, re: sp.Regexp}] = sp
+		desired[rowKey{name: sp.Name, regexp: sp.Regexp}] = sp
 	}
 
-	kept := make(map[rowKey]bool, len(specs))
+	writeRecord := func(id string, fields map[string]string) error {
+		write := func() error {
+			if id == "" {
+				return c.rosAdd(ctx, conn, path, fields)
+			}
+			return c.rosSet(ctx, conn, path, id, fields)
+		}
+		err := write()
+		if fields["address-list"] != "" && isROSAddrListUnsupportedErr(err) {
+			delete(fields, "address-list")
+			if err = write(); err == nil {
+				c.markNoAddrList(conn.baseURL)
+				skipAddrList = true
+			}
+		}
+		return err
+	}
+
+	synced := 0
+	seen := make(map[rowKey]bool, len(specs))
+	var obsoleteIDs []string
 	for _, r := range existing {
 		if strField(r, "comment") != "awg-ctl" {
 			continue
 		}
 		id := strField(r, ".id")
-		name := normalizeDomain(strField(r, "name"))
-		reVal := strings.TrimSpace(strField(r, "regexp"))
-		if reVal != "" {
-			name = ""
+		key := rowKey{name: normalizeDomain(strField(r, "name")), regexp: strings.TrimSpace(strField(r, "regexp"))}
+		if key.regexp != "" {
+			key.name = ""
 		}
-		k := rowKey{name: name, re: reVal}
-		sp, wantThis := desiredMap[k]
-		if !wantThis || kept[k] {
-			if id != "" {
-				_ = c.rosRemove(ctx, conn, "/ip/dns/static", id)
-			}
+		sp, wanted := desired[key]
+		if id == "" {
+			return synced, errors.New("managed FWD row has no RouterOS ID")
+		}
+		if !wanted || seen[key] {
+			obsoleteIDs = append(obsoleteIDs, id)
 			continue
 		}
+		seen[key] = true
 
-		wantAL := ""
+		wantList := ""
 		if !skipAddrList && sp.AllowAddrList {
-			wantAL = conn.addrList
+			wantList = conn.addrList
 		}
-		wantSub := sp.Name != "" && sp.MatchSubdomain
-
-		typ := strings.ToUpper(strings.TrimSpace(strField(r, "type")))
-		fwd := strings.TrimSpace(strField(r, "forward-to"))
-		al := strings.TrimSpace(strField(r, "address-list"))
-		sub := isTruthyROS(r["match-subdomain"])
-		dis := isTruthyROS(r["disabled"])
-
-		subMatchOK := sp.Name == "" || sub == wantSub
-		if typ == "FWD" && fwd == conn.gatewayIP && subMatchOK && !dis && al == wantAL {
-			kept[k] = true
-			continue
+		fields := policyFWDFields(sp, conn, wantList)
+		haveList := strings.TrimSpace(strField(r, "address-list"))
+		if wantList == "" && haveList != "" {
+			fields["address-list"] = ""
 		}
-		if id != "" {
-			fields := map[string]string{
-				"type":       "FWD",
-				"forward-to": conn.gatewayIP,
-				"disabled":   "false",
+		subMatches := sp.Name == "" || isTruthyROS(r["match-subdomain"]) == sp.MatchSubdomain
+		if !strings.EqualFold(strField(r, "type"), "FWD") || strField(r, "forward-to") != conn.gatewayIP ||
+			!subMatches || isTruthyROS(r["disabled"]) || haveList != wantList {
+			if err := writeRecord(id, fields); err != nil {
+				return synced, fmt.Errorf("update managed record %s: %w", id, err)
 			}
-			if sp.Name != "" {
-				if wantSub {
-					fields["match-subdomain"] = "true"
-				} else {
-					fields["match-subdomain"] = "false"
-				}
-			}
-			if wantAL != "" {
-				fields["address-list"] = wantAL
-			} else if al != "" {
-				fields["address-list"] = ""
-			}
-			setErr := c.rosSet(ctx, conn, "/ip/dns/static", id, fields)
-			if setErr != nil && wantAL != "" && isROSAddrListUnsupportedErr(setErr) {
-				delete(fields, "address-list")
-				if c.rosSet(ctx, conn, "/ip/dns/static", id, fields) == nil {
-					c.markNoAddrList(conn.baseURL)
-					skipAddrList = true
-					setErr = nil
-				}
-			}
-			if setErr == nil {
-				kept[k] = true
-				continue
-			}
-			_ = c.rosRemove(ctx, conn, "/ip/dns/static", id)
-		}
-	}
-
-	synced := len(kept)
-	for _, sp := range specs {
-		k := rowKey{name: sp.Name, re: sp.Regexp}
-		if kept[k] {
-			continue
-		}
-		fields := map[string]string{
-			"type":       "FWD",
-			"forward-to": conn.gatewayIP,
-			"comment":    "awg-ctl",
-			"disabled":   "false",
-		}
-		if sp.Name != "" {
-			fields["name"] = sp.Name
-			if sp.MatchSubdomain {
-				fields["match-subdomain"] = "true"
-			} else {
-				fields["match-subdomain"] = "false"
-			}
-		} else if sp.Regexp != "" {
-			fields["regexp"] = sp.Regexp
-		} else {
-			continue
-		}
-		wantAL := ""
-		if !skipAddrList && sp.AllowAddrList {
-			wantAL = conn.addrList
-			fields["address-list"] = wantAL
-		}
-		addErr := c.rosAdd(ctx, conn, "/ip/dns/static", fields)
-		if addErr != nil && wantAL != "" && isROSAddrListUnsupportedErr(addErr) {
-			delete(fields, "address-list")
-			if err2 := c.rosAdd(ctx, conn, "/ip/dns/static", fields); err2 == nil {
-				c.markNoAddrList(conn.baseURL)
-				skipAddrList = true
-				addErr = nil
-			} else {
-				addErr = err2
-			}
-		}
-		if addErr != nil {
-			if c.logger != nil {
-				c.logger.Logf("WARN ROS /ip/dns/static (%s): %v", sp.Rule, addErr)
-			}
-			continue
 		}
 		synced++
 	}
-	return synced
+
+	for _, sp := range specs {
+		key := rowKey{name: sp.Name, regexp: sp.Regexp}
+		if seen[key] || (key.name == "" && key.regexp == "") {
+			continue
+		}
+		wantList := ""
+		if !skipAddrList && sp.AllowAddrList {
+			wantList = conn.addrList
+		}
+		fields := policyFWDFields(sp, conn, wantList)
+		fields["comment"] = "awg-ctl"
+		if key.name != "" {
+			fields["name"] = key.name
+		} else {
+			fields["regexp"] = key.regexp
+		}
+		if err := writeRecord("", fields); err != nil {
+			return synced, fmt.Errorf("add managed record for %s: %w", sp.Rule, err)
+		}
+		seen[key] = true
+		synced++
+	}
+
+	for _, id := range obsoleteIDs {
+		if err := c.rosRemove(ctx, conn, path, id); err != nil {
+			return synced, fmt.Errorf("remove obsolete managed record %s: %w", id, err)
+		}
+	}
+	return synced, nil
+}
+
+func policyFWDFields(spec ROSStaticDNSSpec, conn rosConnConfig, addressList string) map[string]string {
+	fields := map[string]string{"type": "FWD", "forward-to": conn.gatewayIP, "disabled": "false"}
+	if spec.Name != "" {
+		fields["match-subdomain"] = strconv.FormatBool(spec.MatchSubdomain)
+	}
+	if addressList != "" {
+		fields["address-list"] = addressList
+	}
+	return fields
 }
 
 func isROSAddrListUnsupportedErr(err error) bool {
-	if err == nil {
+	var he *rosHTTPError
+	var trap *rosBinTrapError
+	var message string
+	switch {
+	case errors.As(err, &he) && he.StatusCode == http.StatusBadRequest:
+		message = he.Summary
+	case errors.As(err, &trap):
+		message = trap.Message
+	default:
 		return false
 	}
-	var he *rosHTTPError
-	if errors.As(err, &he) && he.StatusCode == http.StatusBadRequest {
-		return true
-	}
-	low := strings.ToLower(err.Error())
-	return strings.Contains(low, "address-list")
+	message = strings.ToLower(message)
+	return strings.Contains(message, "address-list") &&
+		(strings.Contains(message, "unknown") || strings.Contains(message, "not supported") || strings.Contains(message, "unexpected"))
 }
 
 func (c *ROSClient) markNoAddrList(baseURL string) {

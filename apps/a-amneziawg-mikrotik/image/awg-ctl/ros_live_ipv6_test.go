@@ -56,7 +56,7 @@ func TestReconcileManagedContainerIPv6(t *testing.T) {
 	if err := c.reconcileManagedContainerIPv6ULA(context.Background(), conn, "172.19.0.98"); err != nil {
 		t.Fatal(err)
 	}
-	if writes != 4 || rows["/ipv6/firewall/mangle"][0]["src-address"] != "fd00:172:19:0::98" || rows["/ipv6/route"][0]["gateway"] != "fd00:172:19:0::98" || rows["/ipv6/address"][0]["address"] != "fd00:172:19:0::1/64" || rows["/ipv6/firewall/nat"][0]["src-address"] != "fd00:172:19:0::/64" || rows["/ipv6/firewall/nat"][0]["disabled"] != "true" {
+	if writes != 4 || rows["/ipv6/firewall/mangle"][0]["src-address"] != "fd00:172:19::98" || rows["/ipv6/route"][0]["gateway"] != "fd00:172:19::98" || rows["/ipv6/address"][0]["address"] != "fd00:172:19::1/64" || rows["/ipv6/firewall/nat"][0]["src-address"] != "fd00:172:19::/64" || rows["/ipv6/firewall/nat"][0]["disabled"] != "true" {
 		t.Fatalf("unexpected state (writes=%d): %+v", writes, rows)
 	}
 	if err := c.reconcileManagedContainerIPv6ULA(context.Background(), conn, "172.19.0.98"); err != nil || writes != 4 {
@@ -74,7 +74,7 @@ func TestReconcileManagedContainerIPv6(t *testing.T) {
 	if err := c.reconcileManagedContainerIPv6ULA(context.Background(), conn, "172.19.0.99"); err != nil {
 		t.Fatalf("retry should complete partial update: %v", err)
 	}
-	if got := rows["/ipv6/route"][0]["gateway"]; got != "fd00:172:19:0::99" {
+	if got := rows["/ipv6/route"][0]["gateway"]; got != "fd00:172:19::99" {
 		t.Fatalf("retry left stale gateway: %v", got)
 	}
 	guard := rows["/ipv6/firewall/mangle"][0]
@@ -84,21 +84,21 @@ func TestReconcileManagedContainerIPv6(t *testing.T) {
 	if err := c.reconcileManagedContainerIPv6ULA(context.Background(), conn, "172.19.0.100"); err == nil || !strings.Contains(err.Error(), "unsafe RouterOS IPv6 schema") {
 		t.Fatalf("expected unsafe IPv6 order error, got %v", err)
 	}
-	if got := rows["/ipv6/route"][0]["gateway"]; got != "fd00:172:19:0::99" || writes != before+1 {
+	if got := rows["/ipv6/route"][0]["gateway"]; got != "fd00:172:19::99" || writes != before+1 {
 		t.Fatalf("route changed despite misplaced guard: gateway=%v writes=%d", got, writes-before)
 	}
 	rows["/ipv6/firewall/mangle"] = []map[string]any{guard, mark}
 	if err := c.reconcileManagedContainerIPv6ULA(context.Background(), conn, "172.19.0.100"); err != nil {
 		t.Fatalf("retry after correcting guard order: %v", err)
 	}
-	if got := rows["/ipv6/route"][0]["gateway"]; got != "fd00:172:19:0::100" {
+	if got := rows["/ipv6/route"][0]["gateway"]; got != "fd00:172:19::100" {
 		t.Fatalf("IPv6 route did not update after guard was moved: %v", got)
 	}
 	guard["disabled"] = "true"
 	if err := c.reconcileManagedContainerIPv6ULA(context.Background(), conn, "172.19.0.101"); err == nil || !strings.Contains(err.Error(), "unsafe RouterOS IPv6 schema") {
 		t.Fatalf("expected disabled guard to block an active route update, got %v", err)
 	}
-	if got := rows["/ipv6/route"][0]["gateway"]; got != "fd00:172:19:0::100" || guard["disabled"] != "true" {
+	if got := rows["/ipv6/route"][0]["gateway"]; got != "fd00:172:19::100" || guard["disabled"] != "true" {
 		t.Fatalf("route changed or guard was enabled: gateway=%v guard=%v", got, guard)
 	}
 }

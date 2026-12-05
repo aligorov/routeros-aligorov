@@ -597,6 +597,9 @@ func restoreBackupRecords(tx *sql.Tx, b *FullConfigBackup, opts BackupImportOpti
 		}
 	}
 
+	if _, err := tx.Exec("DELETE FROM config_records WHERE name IN (?, ?)", confirmedTunnelsKey, recoveringTunnelsKey); err != nil {
+		return nil, AppSettings{}, err
+	}
 	if _, err := tx.Exec("DELETE FROM tunnel_profiles"); err != nil {
 		return nil, AppSettings{}, err
 	}

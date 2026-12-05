@@ -188,7 +188,7 @@ func TestDomainDiscovererFullPipelineWithROSStaticDNSAndCache(t *testing.T) {
 		switch {
 		case r.URL.Path == "/rest/ip/firewall/address-list" && r.Method == http.MethodGet:
 			rosMu.Lock()
-			cp := append([]map[string]any(nil), addrRows...)
+				cp := append([]map[string]any{}, addrRows...)
 			rosMu.Unlock()
 			_ = json.NewEncoder(w).Encode(cp)
 		case r.URL.Path == "/rest/ip/firewall/address-list" && r.Method == http.MethodPut:
@@ -231,13 +231,13 @@ func TestDomainDiscovererFullPipelineWithROSStaticDNSAndCache(t *testing.T) {
 			w.WriteHeader(http.StatusNoContent)
 		case r.URL.Path == "/rest/ip/dns/cache" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"name": "cached.pionex.com", "type": "CNAME", "data": "pionex.cdn.example"},
-				{"name": "pionex.cdn.example", "type": "A", "data": "198.51.100.77"},
-				{"name": "direct.other.com", "type": "A", "data": "203.0.113.99"},
+				{"name": "cached.pionex.com", "type": "CNAME", "data": "pionex.cdn.example", "ttl": "30s"},
+				{"name": "pionex.cdn.example", "type": "A", "data": "198.51.100.77", "ttl": "1m"},
+				{"name": "direct.other.com", "type": "A", "data": "203.0.113.99", "ttl": "1m"},
 			})
 		case r.URL.Path == "/rest/ip/dns/static" && r.Method == http.MethodGet:
 			rosMu.Lock()
-			cp := append([]map[string]any(nil), staticDNSRows...)
+				cp := append([]map[string]any{}, staticDNSRows...)
 			rosMu.Unlock()
 			_ = json.NewEncoder(w).Encode(cp)
 		case r.URL.Path == "/rest/ip/dns/static" && r.Method == http.MethodPut:

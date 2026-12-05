@@ -75,8 +75,22 @@ func main() {
 
 	rosClient := NewROSClient(srcDir, logger)
 	rosClient.SetManager(mgr)
+	rosClient.EnableManagedModeReconciliation()
 	rosClient.SetPolicy(policy)
 	rosClient.SetAutoGatewayFn(func() string { return detectInterfaceIPv4(mgr.LanIface()) })
+	mgr.disruptiveGuard = policy.SetDisruptiveGuard
+	mgr.applyLocal = policy.ApplyRouting
+	mgr.onChange = func() {
+		if dnsFwd != nil {
+			dnsFwd.SetUpstreams(mgr.ActiveDNSServers())
+		}
+		rosClient.configureBGPFromState()
+		if rosClient.Status().Enabled {
+			go func() {
+				_ = rosClient.SyncAll(mgr)
+			}()
+		}
+	}
 	rosClient.Configure(st)
 	if dnsFwd != nil {
 		dnsFwd.SetROS(rosClient)
@@ -89,6 +103,9 @@ func main() {
 	tg := NewTGNotifier(settingsStore, mgr, logger)
 	rosClient.SetTGNotifier(tg)
 	failover := NewFailoverMonitor(mgr, settingsStore, tg, logger)
+	mgr.mu.Lock()
+	mgr.healthMonitor = failover
+	mgr.mu.Unlock()
 	subMgr := NewSubscriptionManager(settingsStore, mgr, tg, logger)
 	failover.SetSubscriptionManager(subMgr)
 	vpsFleet := NewVPSFleetManager(srcDir, settingsStore, mgr, subMgr, tg, logger)
@@ -134,21 +151,6 @@ func main() {
 		}
 		return out
 	})
-	subMgr.Start()
-	vpsFleet.Start()
-
-	mgr.onChange = func() {
-		if dnsFwd != nil {
-			dnsFwd.SetUpstreams(mgr.ActiveDNSServers())
-		}
-		_ = policy.ApplyRouting()
-		rosClient.configureBGPFromState()
-		if rosClient.Status().Enabled {
-			go func() {
-				_ = rosClient.SyncAll(mgr)
-			}()
-		}
-	}
 
 	web := NewWebServer(configValue("UI_LISTEN", ":8080"), mgr, dnsFwd, rosClient, settingsStore, geoStore, policy, logger)
 	web.SetDiscoverer(discoverer)
@@ -173,7 +175,6 @@ func main() {
 		if dnsFwd != nil {
 			dnsFwd.SetUpstreams(mgr.ActiveDNSServers())
 		}
-		_ = policy.ApplyRouting()
 		if primary := mgr.PrimaryInterface(); primary != "" {
 			cur := settingsStore.Get()
 			tg.Notify(TGKindStart, "boot:ok", "Контейнер запущен", fmt.Sprintf("Основной туннель: <code>%s</code>\nMulti-Tunnel: %v · Failover: %s",
@@ -181,11 +182,11 @@ func main() {
 		}
 	}
 
+	subMgr.Start()
+	vpsFleet.Start()
+
 	// Periodic RouterOS sync, Telegram digest & optional Geo auto-update
 	go func() {
-		if rosClient.Status().Enabled {
-			_ = rosClient.SyncAll(mgr)
-		}
 		lastGeoCheck := time.Now()
 		ticker := time.NewTicker(60 * time.Second)
 		defer ticker.Stop()

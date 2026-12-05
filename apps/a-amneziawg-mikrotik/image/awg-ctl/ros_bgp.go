@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/netip"
 	"sort"
@@ -40,17 +42,18 @@ type ROSBGPConfig struct {
 }
 
 type ROSBGPStatus struct {
-	Enabled         bool   `json:"bgp_enabled"`
-	State           string `json:"bgp_state"`
-	Peer            string `json:"bgp_peer,omitempty"`
-	LocalAS         uint32 `json:"bgp_local_as,omitempty"`
-	RemoteAS        uint32 `json:"bgp_remote_as,omitempty"`
-	NextHop         string `json:"bgp_next_hop,omitempty"`
-	DesiredRoutes   int    `json:"bgp_desired_routes"`
-	AnnouncedRoutes int    `json:"bgp_routes"`
-	UptimeSec       int64  `json:"bgp_uptime_sec"`
-	LastError       string `json:"bgp_last_error,omitempty"`
-	LastTransition  string `json:"bgp_last_transition,omitempty"`
+	Enabled              bool   `json:"bgp_enabled"`
+	State                string `json:"bgp_state"`
+	Peer                 string `json:"bgp_peer,omitempty"`
+	LocalAS              uint32 `json:"bgp_local_as,omitempty"`
+	RemoteAS             uint32 `json:"bgp_remote_as,omitempty"`
+	NextHop              string `json:"bgp_next_hop,omitempty"`
+	DesiredRoutes        int    `json:"bgp_desired_routes"`
+	AnnouncedRoutes      int    `json:"bgp_routes"`
+	AnnouncementsPending bool   `json:"bgp_pending,omitempty"`
+	UptimeSec            int64  `json:"bgp_uptime_sec"`
+	LastError            string `json:"bgp_last_error,omitempty"`
+	LastTransition       string `json:"bgp_last_transition,omitempty"`
 }
 
 // ROSBGPSpeaker is a pure-stdlib RFC 4271 + RFC 6793 (4-byte AS) BGP speaker
@@ -70,6 +73,8 @@ type ROSBGPSpeaker struct {
 	state          string
 	establishedAt  time.Time
 	announcedCount int
+	announced      map[netip.Prefix]struct{}
+	announceChange chan struct{}
 	lastErr        string
 	lastTransition time.Time
 }
@@ -116,6 +121,8 @@ func (s *ROSBGPSpeaker) Configure(cfg ROSBGPConfig) {
 	s.running = false
 	s.cfg = cfg
 	s.announcedCount = 0
+	s.announced = nil
+	s.notifyAnnounceChangeLocked()
 	s.establishedAt = time.Time{}
 	if !cfg.Enabled {
 		s.state = "disabled"
@@ -175,6 +182,10 @@ func (s *ROSBGPSpeaker) SetDesiredPrefixes(prefixes []netip.Prefix) {
 	}
 
 	s.mu.Lock()
+	if maps.Equal(s.desired, next) {
+		s.mu.Unlock()
+		return
+	}
 	s.desired = next
 	notify := s.notifyCh
 	s.mu.Unlock()
@@ -207,17 +218,18 @@ func (s *ROSBGPSpeaker) Status() ROSBGPStatus {
 		trans = s.lastTransition.UTC().Format(time.RFC3339)
 	}
 	return ROSBGPStatus{
-		Enabled:         s.cfg.Enabled,
-		State:           s.state,
-		Peer:            peer,
-		LocalAS:         s.cfg.LocalAS,
-		RemoteAS:        s.cfg.RemoteAS,
-		NextHop:         nh,
-		DesiredRoutes:   len(s.desired),
-		AnnouncedRoutes: s.announcedCount,
-		UptimeSec:       upSec,
-		LastError:       s.lastErr,
-		LastTransition:  trans,
+		Enabled:              s.cfg.Enabled,
+		State:                s.state,
+		Peer:                 peer,
+		LocalAS:              s.cfg.LocalAS,
+		RemoteAS:             s.cfg.RemoteAS,
+		NextHop:              nh,
+		DesiredRoutes:        len(s.desired),
+		AnnouncedRoutes:      s.announcedCount,
+		AnnouncementsPending: s.state != "established" || !maps.Equal(s.desired, s.announced),
+		UptimeSec:            upSec,
+		LastError:            s.lastErr,
+		LastTransition:       trans,
 	}
 }
 
@@ -235,6 +247,64 @@ func (s *ROSBGPSpeaker) setState(state string, announced int, errStr string) {
 	s.state = state
 	s.announcedCount = announced
 	s.lastErr = errStr
+	if state != "established" {
+		s.announced = nil
+	}
+	s.notifyAnnounceChangeLocked()
+}
+
+func (s *ROSBGPSpeaker) notifyAnnounceChangeLocked() {
+	if s.announceChange != nil {
+		close(s.announceChange)
+		s.announceChange = nil
+	}
+}
+
+func (s *ROSBGPSpeaker) recordAnnouncements(stop <-chan struct{}, announced map[netip.Prefix]struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopCh != stop || s.state != "established" {
+		return
+	}
+	s.announced = make(map[netip.Prefix]struct{}, len(announced))
+	for prefix := range announced {
+		s.announced[prefix] = struct{}{}
+	}
+	s.announcedCount = len(announced)
+	s.notifyAnnounceChangeLocked()
+}
+
+func (s *ROSBGPSpeaker) waitForDNSAnnouncements(ctx context.Context, addresses []DNSAddress) error {
+	for {
+		s.mu.Lock()
+		if !s.cfg.Enabled || !s.running {
+			s.mu.Unlock()
+			return errors.New("BGP speaker is unavailable")
+		}
+		ready := s.state == "established"
+		if ready {
+			for _, item := range addresses {
+				if _, ok := s.announced[netip.PrefixFrom(item.Addr, 32)]; !ok {
+					ready = false
+					break
+				}
+			}
+		}
+		if ready {
+			s.mu.Unlock()
+			return nil
+		}
+		if s.announceChange == nil {
+			s.announceChange = make(chan struct{})
+		}
+		changed := s.announceChange
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+		}
+	}
 }
 
 func (s *ROSBGPSpeaker) desiredSnapshot() map[netip.Prefix]struct{} {
@@ -482,7 +552,7 @@ func (s *ROSBGPSpeaker) runSession(cfg ROSBGPConfig, peerAddr string, stopCh <-c
 				announced[p] = struct{}{}
 			}
 		}
-		s.setState("established", len(announced), "")
+		s.recordAnnouncements(stopCh, announced)
 		return nil
 	}
 

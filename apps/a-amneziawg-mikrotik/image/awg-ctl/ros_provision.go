@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -85,7 +84,7 @@ func (c *ROSClient) rosPrint(ctx context.Context, conn rosConnConfig, path strin
 			}
 			return out, nil
 		}
-		if !isBinTransportFallbackErr(err) || conn.baseURL == "" {
+		if !isBinTransportFallbackErr(err) || ctx.Err() != nil || conn.baseURL == "" {
 			return nil, err
 		}
 	}
@@ -102,7 +101,7 @@ func (c *ROSClient) rosAdd(ctx context.Context, conn rosConnConfig, path string,
 			args = append(args, "="+k+"="+v)
 		}
 		_, err := c.binSync.Exec(ctx, binCfg, path+"/add", args...)
-		if err == nil || !isBinTransportFallbackErr(err) || conn.baseURL == "" {
+		if err == nil || isROSBinOutcomeUnknown(err) || !isBinTransportFallbackErr(err) || ctx.Err() != nil || conn.baseURL == "" {
 			return err
 		}
 	}
@@ -127,7 +126,7 @@ func (c *ROSClient) rosSet(ctx context.Context, conn rosConnConfig, path, id str
 			args = append(args, "="+k+"="+v)
 		}
 		_, err := c.binSync.Exec(ctx, binCfg, path+"/set", args...)
-		if err == nil || !isBinTransportFallbackErr(err) || conn.baseURL == "" {
+		if err == nil || isROSBinOutcomeUnknown(err) || !isBinTransportFallbackErr(err) || ctx.Err() != nil || conn.baseURL == "" {
 			return err
 		}
 	}
@@ -152,7 +151,7 @@ func (c *ROSClient) rosRemove(ctx context.Context, conn rosConnConfig, path, id 
 	}
 	if binCfg, ok := canUseBinAPI(conn); ok && c.binSync != nil {
 		_, err := c.binSync.Exec(ctx, binCfg, path+"/remove", "=.id="+id)
-		if err == nil || !isBinTransportFallbackErr(err) || conn.baseURL == "" {
+		if err == nil || isROSBinOutcomeUnknown(err) || !isBinTransportFallbackErr(err) || ctx.Err() != nil || conn.baseURL == "" {
 			return err
 		}
 	}
@@ -169,7 +168,7 @@ func (c *ROSClient) rosMoveBefore(ctx context.Context, conn rosConnConfig, path,
 	}
 	if binCfg, ok := canUseBinAPI(conn); ok && c.binSync != nil {
 		_, err := c.binSync.Exec(ctx, binCfg, path+"/move", "=numbers="+id, "=destination="+destID)
-		if err == nil || !isBinTransportFallbackErr(err) || conn.baseURL == "" {
+		if err == nil || isROSBinOutcomeUnknown(err) || !isBinTransportFallbackErr(err) || ctx.Err() != nil || conn.baseURL == "" {
 			return err
 		}
 	}
@@ -188,10 +187,15 @@ func rosAddrMatchPrefixOrIP(raw, wantIP string) bool {
 	if s == wantIP {
 		return true
 	}
-	if pfx, err := netip.ParsePrefix(s); err == nil {
-		if a, err2 := netip.ParseAddr(wantIP); err2 == nil {
-			return pfx.Addr() == a
-		}
+	want, err := netip.ParseAddr(wantIP)
+	if err != nil {
+		return false
+	}
+	if actual, err := netip.ParseAddr(s); err == nil {
+		return actual == want
+	}
+	if prefix, err := netip.ParsePrefix(s); err == nil {
+		return prefix.Addr() == want
 	}
 	return false
 }
@@ -221,42 +225,7 @@ func BuildROSSchemaCLIScript(s AppSettings, containerIP, peerIP string) string {
 
 	switch mode {
 	case ROSModeAddressList:
-		cULA, _, ulaSub := deriveDualStackULA(containerIP)
-		v6Block := ""
-		if cULA != "" {
-			v6Block = fmt.Sprintf(`
-:do {
-  :if ([:len [/ipv6/settings/find]] > 0) do={
-    /ipv6/settings set forward=yes
-    /ipv6/route
-    :if ([:len [find comment="AmneziaWGRoS_default"]] = 0) do={
-      add dst-address=::/0 gateway=%s routing-table="%s" comment="AmneziaWGRoS_default"
-    } else={
-      set [find comment="AmneziaWGRoS_default"] gateway=%s routing-table="%s" disabled=no
-    }
-    :if ([:len [find comment="AmneziaWGRoS_bh"]] = 0) do={
-      add blackhole dst-address=::/0 distance=254 routing-table="%s" comment="AmneziaWGRoS_bh"
-    }
-    /ipv6/firewall/mangle
-    :if ([:len [find comment="AWG_Accept_Container"]] = 0) do={ add action=accept chain=prerouting src-address=%s comment="AWG_Accept_Container" } else={ set [find comment="AWG_Accept_Container"] src-address=%s disabled=no }
-    :if ([:len [find comment="AWG_Accept_no_mark"]] = 0) do={ add action=accept chain=prerouting connection-mark=no-mark connection-state=established comment="AWG_Accept_no_mark" }
-    :if ([:len [find comment="AWG_Route_Conn"]] = 0) do={ add action=mark-routing chain=prerouting in-interface-list=LAN connection-mark="%s" new-routing-mark="%s" passthrough=no comment="AWG_Route_Conn" }
-    :if ([:len [find comment="AWG_Mark_AddressList"]] = 0) do={ add action=mark-connection chain=prerouting in-interface-list=LAN connection-mark=no-mark connection-state=new dst-address-list="%s" new-connection-mark="%s" comment="AWG_Mark_AddressList" }
-    :if ([:len [find comment="AWG_Route_New"]] = 0) do={ add action=mark-routing chain=prerouting in-interface-list=LAN connection-mark="%s" new-routing-mark="%s" passthrough=no comment="AWG_Route_New" }
-    /ipv6/firewall/nat
-    :if ([:len [find comment="AWG_Container_IPv6_NAT"]] = 0) do={
-      add chain=srcnat src-address=%s action=masquerade comment="AWG_Container_IPv6_NAT"
-    }
-  }
-} on-error={}`,
-				cULA, tableName, cULA, tableName, tableName,
-				cULA, cULA,
-				tableName, tableName,
-				listName, tableName,
-				tableName, tableName,
-				ulaSub,
-			)
-		}
+
 		return fmt.Sprintf(`# === Режим: Address-List + Mangle + Route -> в контейнер (%s) ===
 /interface/list
 :if ([:len [find name="LAN"]] = 0) do={ add name=LAN }
@@ -271,20 +240,24 @@ func BuildROSSchemaCLIScript(s AppSettings, containerIP, peerIP string) string {
 :if ([:len [find comment="AmneziaWGRoS_bh"]] = 0) do={
   add blackhole dst-address=0.0.0.0/0 distance=254 routing-table="%s" comment="AmneziaWGRoS_bh"
 }
-:do { /ip/firewall/filter set [find where action=fasttrack-connection] connection-mark=no-mark } on-error={}
+:foreach ft in=[/ip/firewall/filter/find where action=fasttrack-connection and disabled=no] do={
+  :if ([:len [/ip/firewall/filter/get $ft connection-mark]] = 0) do={
+    /ip/firewall/filter/set $ft connection-mark=no-mark
+  }
+}
 /ip/firewall/mangle
 :if ([:len [find comment="AWG_Accept_Container"]] = 0) do={ add action=accept chain=prerouting src-address=%s comment="AWG_Accept_Container" } else={ set [find comment="AWG_Accept_Container"] src-address=%s disabled=no }
 :if ([:len [find comment="AWG_Accept_no_mark"]] = 0) do={ add action=accept chain=prerouting connection-mark=no-mark connection-state=established comment="AWG_Accept_no_mark" }
 :if ([:len [find comment="AWG_Route_Conn"]] = 0) do={ add action=mark-routing chain=prerouting in-interface-list=LAN connection-mark="%s" new-routing-mark="%s" passthrough=no comment="AWG_Route_Conn" }
 :if ([:len [find comment="AWG_Mark_AddressList"]] = 0) do={ add action=mark-connection chain=prerouting in-interface-list=LAN connection-mark=no-mark connection-state=new dst-address-type=!local dst-address-list="%s" new-connection-mark="%s" comment="AWG_Mark_AddressList" }
-:if ([:len [find comment="AWG_Route_New"]] = 0) do={ add action=mark-routing chain=prerouting in-interface-list=LAN connection-mark="%s" new-routing-mark="%s" passthrough=no comment="AWG_Route_New" }%s`,
+:if ([:len [find comment="AWG_Route_New"]] = 0) do={ add action=mark-routing chain=prerouting in-interface-list=LAN connection-mark="%s" new-routing-mark="%s" passthrough=no comment="AWG_Route_New" }
+# IPv6 и переключение с gateway: используйте Provision в WebUI для проверки адреса и отключения старой маркировки.`,
 			containerIP, tableName, tableName,
 			containerIP, tableName, containerIP, tableName, tableName,
 			containerIP, containerIP,
 			tableName, tableName,
 			listName, tableName,
 			tableName, tableName,
-			v6Block,
 		)
 
 	case ROSModeBGP:
@@ -345,7 +318,11 @@ func BuildROSSchemaCLIScript(s AppSettings, containerIP, peerIP string) string {
 :if ([:len [find comment="AmneziaWGRoS_bh"]] = 0) do={
   add blackhole dst-address=0.0.0.0/0 distance=254 routing-table="%s" comment="AmneziaWGRoS_bh"
 }
-:do { /ip/firewall/filter set [find where action=fasttrack-connection] connection-mark=no-mark } on-error={}
+:foreach ft in=[/ip/firewall/filter/find where action=fasttrack-connection and disabled=no] do={
+  :if ([:len [/ip/firewall/filter/get $ft connection-mark]] = 0) do={
+    /ip/firewall/filter/set $ft connection-mark=no-mark
+  }
+}
 /ip/firewall/mangle
 :if ([:len [find comment="AWG_Accept_Container"]] = 0) do={ add action=accept chain=prerouting src-address=%s comment="AWG_Accept_Container" } else={ set [find comment="AWG_Accept_Container"] src-address=%s }
 :if ([:len [find comment="AWG_GW_Bypass_10"]] = 0) do={ add action=accept chain=prerouting in-interface-list=LAN dst-address=10.0.0.0/8 comment="AWG_GW_Bypass_10" }
@@ -404,6 +381,7 @@ func (c *ROSClient) snapshotSettingsForSchema(s AppSettings, opts *ROSProvisionO
 		s.ROSBGPRouteTable = conn.bgpRouteTable
 	}
 	mode := normalizeROSMode(s.ROSMode)
+	conn.mode = mode
 	listName := firstNonEmpty(s.ROSAddressList, "AmneziaWGRoS")
 	tableName := firstNonEmpty(s.ROSRouteTable, "AmneziaWGRoS")
 	if opts != nil && strings.TrimSpace(opts.RouteTable) != "" {
@@ -414,6 +392,8 @@ func (c *ROSClient) snapshotSettingsForSchema(s AppSettings, opts *ROSProvisionO
 	}
 	if mode == ROSModeBGP {
 		tableName = firstNonEmpty(s.ROSBGPRouteTable, "main")
+	} else {
+		s.ROSRouteTable = tableName
 	}
 	return conn, s, mode, listName, tableName
 }
@@ -511,7 +491,7 @@ func (c *ROSClient) InspectSchema(s AppSettings) ROSSchemaReport {
 				continue
 			}
 			totalFT++
-			if strings.TrimSpace(strField(r, "connection-mark")) == "" {
+			if fasttrackMatchesAWGMark(strField(r, "connection-mark"), tableName) {
 				badCount++
 			}
 		}
@@ -527,7 +507,7 @@ func (c *ROSClient) InspectSchema(s AppSettings) ROSSchemaReport {
 				Detail: fmt.Sprintf("%d правил(а) fasttrack-connection без connection-mark=no-mark — маркированные соединения будут обходить контейнер", badCount),
 			}
 		}
-		return ROSSchemaCheck{Key: "fasttrack", Title: "FastTrack с connection-mark=no-mark", OK: true, Detail: fmt.Sprintf("проверено правил: %d", totalFT)}
+		return ROSSchemaCheck{Key: "fasttrack", Title: "FastTrack исключает AWG-марку", OK: true, Detail: fmt.Sprintf("проверено правил: %d", totalFT)}
 	}
 
 	// Helper to check LAN interface-list members (never silently alters port membership).
@@ -615,7 +595,7 @@ func (c *ROSClient) InspectSchema(s AppSettings) ROSSchemaReport {
 
 		mangleRows, err := c.rosPrint(ctx, conn, "/ip/firewall/mangle", []string{
 			".id", "chain", "action", "src-address", "in-interface", "in-interface-list",
-			"dst-address-list", "connection-mark", "new-connection-mark",
+			"dst-address-list", "connection-mark", "connection-state", "new-connection-mark",
 			"new-routing-mark", "disabled", "comment",
 		})
 		if err != nil {
@@ -627,7 +607,6 @@ func (c *ROSClient) InspectSchema(s AppSettings) ROSSchemaReport {
 			firstMarkOrRouteIdx := -1
 			routeConnOK := false
 			routeNewOK := false
-			gwMarkAllOK := false
 			for i, r := range mangleRows {
 				if isTruthyROS(r["disabled"]) || strField(r, "chain") != "prerouting" {
 					continue
@@ -642,13 +621,12 @@ func (c *ROSClient) InspectSchema(s AppSettings) ROSSchemaReport {
 						loopGuardViaIface = false
 					}
 				}
-				if act == "mark-connection" && mode == ROSModeAddressList && strField(r, "dst-address-list") == listName && strField(r, "new-connection-mark") != "" {
+				if act == "mark-connection" && mode == ROSModeAddressList && strField(r, "dst-address-list") == listName && strField(r, "new-connection-mark") == tableName {
 					if markIdx == -1 {
 						markIdx = i
 					}
 				}
-				if act == "mark-connection" && mode == ROSModeGateway && cmt == "AWG_GW_Mark_All" && strField(r, "new-connection-mark") != "" {
-					gwMarkAllOK = true
+				if act == "mark-connection" && mode == ROSModeGateway && cmt == "AWG_GW_Mark_All" && strField(r, "new-connection-mark") == tableName {
 					if markIdx == -1 {
 						markIdx = i
 					}
@@ -656,14 +634,10 @@ func (c *ROSClient) InspectSchema(s AppSettings) ROSSchemaReport {
 				if isMarkOrRouteRuleForTable(r, mode, listName, tableName) && firstMarkOrRouteIdx == -1 {
 					firstMarkOrRouteIdx = i
 				}
-				if act == "mark-routing" && strField(r, "new-routing-mark") == tableName {
-					if cmt == "AWG_Route_Conn" || strField(r, "connection-mark") == tableName {
-						if !routeConnOK {
-							routeConnOK = true
-						} else {
-							routeNewOK = true
-						}
-					}
+				if act == "mark-routing" && strField(r, "new-routing-mark") == tableName &&
+					strField(r, "connection-mark") == tableName {
+					routeConnOK = true
+					routeNewOK = routeNewOK || markIdx >= 0
 				}
 			}
 
@@ -698,7 +672,7 @@ func (c *ROSClient) InspectSchema(s AppSettings) ROSSchemaReport {
 					Detail: detail,
 				})
 			} else {
-				gwOK := gwMarkAllOK && routeConnOK && routeNewOK
+				gwOK := markIdx >= 0 && routeConnOK && routeNewOK
 				detail := fmt.Sprintf("весь LAN трафик -> table=%s", tableName)
 				if !gwOK {
 					detail = "правила перехвата LAN -> контейнер не развёрнуты (либо используется стандартная настройка DNS/route)"
@@ -710,6 +684,26 @@ func (c *ROSClient) InspectSchema(s AppSettings) ROSSchemaReport {
 					Detail: detail,
 				})
 			}
+			obsolete, _, staleErr := checkAWGMangleTransition(mangleRows, mode, tableName, listName)
+			staleCheck := ROSSchemaCheck{Key: "mangle_obsolete", Title: "Правила предыдущего режима", OK: staleErr == nil && len(obsolete) == 0}
+			if staleErr != nil {
+				staleCheck.Detail = staleErr.Error()
+			} else if len(obsolete) > 0 {
+				staleCheck.Detail = fmt.Sprintf("активных правил предыдущего режима: %d", len(obsolete))
+			}
+			report.Checks = append(report.Checks, staleCheck)
+		}
+
+		if path, ipv6Err := c.resolveROSIPv6Path(ctx, conn); ipv6Err != nil {
+			report.Checks = append(report.Checks, ROSSchemaCheck{
+				Key: "ipv6_path", Title: "IPv6-адрес контейнера и маршрут", Detail: ipv6Err.Error(),
+			})
+		} else if path != nil {
+			ipv6Err = c.verifyModeDefaultRoute(ctx, conn, rosIPv6ManglePath, tableName)
+			report.Checks = append(report.Checks, ROSSchemaCheck{
+				Key: "ipv6_path", Title: "IPv6-адрес контейнера и маршрут", OK: ipv6Err == nil,
+				Detail: map[bool]string{true: path.container.Addr().String(), false: fmt.Sprint(ipv6Err)}[ipv6Err == nil],
+			})
 		}
 
 		if mode == ROSModeAddressList {
@@ -831,11 +825,16 @@ func (c *ROSClient) InspectSchema(s AppSettings) ROSSchemaReport {
 		})
 
 		bgpSt := c.bgpSpeaker.Status()
+		c.mu.Lock()
+		pathChecked := c.mgr == nil || c.bgpHealthChecked
+		pathError := c.status.BGPPathError
+		c.mu.Unlock()
 		report.Checks = append(report.Checks, ROSSchemaCheck{
-			Key:    "bgp_session",
-			Title:  "Сессия BGP в контейнере",
-			OK:     bgpSt.State == "established",
-			Detail: fmt.Sprintf("state=%s, routes=%d, peer=%s %s", bgpSt.State, bgpSt.AnnouncedRoutes, bgpSt.Peer, bgpSt.LastError),
+			Key:   "bgp_session",
+			Title: "Сессия BGP и путь AWG",
+			OK:    bgpSt.State == "established" && !bgpSt.AnnouncementsPending && pathChecked && pathError == "",
+			Detail: fmt.Sprintf("state=%s, announced=%d, desired=%d, peer=%s %s", bgpSt.State,
+				bgpSt.AnnouncedRoutes, bgpSt.DesiredRoutes, bgpSt.Peer, firstNonEmpty(pathError, bgpSt.LastError)),
 		})
 
 	default: // manual
@@ -894,6 +893,12 @@ func (c *ROSClient) InspectSchema(s AppSettings) ROSSchemaReport {
 // ProvisionSchema explicitly and idempotently applies the required RouterOS objects
 // for the configured ros_mode upon explicit user action.
 func (c *ROSClient) ProvisionSchema(s AppSettings, opts ROSProvisionOptions) ROSProvisionResult {
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	return c.provisionSchemaLocked(s, opts)
+}
+
+func (c *ROSClient) provisionSchemaLocked(s AppSettings, opts ROSProvisionOptions) ROSProvisionResult {
 	conn, normS, mode, listName, tableName := c.snapshotSettingsForSchema(s, &opts)
 	res := ROSProvisionResult{}
 
@@ -918,21 +923,19 @@ func (c *ROSClient) ProvisionSchema(s AppSettings, opts ROSProvisionOptions) ROS
 
 	var applied []string
 
-	var ipv6Enabled bool
-	var cULA, rULA, ulaSub string
-	if cCand, rCand, subCand := deriveDualStackULA(conn.gatewayIP); cCand != "" {
-		cULA = cCand
-		rULA = rCand
-		ulaSub = subCand
-		if v6Sets, err := c.rosPrint(ctx, conn, "/ipv6/settings", []string{"disable-ipv6", "forward"}); err == nil && len(v6Sets) > 0 {
-			if !isTruthyROS(v6Sets[0]["disable-ipv6"]) {
-				ipv6Enabled = true
-				if !isTruthyROS(v6Sets[0]["forward"]) {
-					_ = c.rosSet(ctx, conn, "/ipv6/settings", "", map[string]string{"forward": "yes"})
-					applied = append(applied, "enabled /ipv6/settings forward=yes")
-				}
-			}
+	var ipv6Path *rosIPv6Path
+	if mode == ROSModeGateway || mode == ROSModeAddressList {
+		var err error
+		ipv6Path, err = c.resolveROSIPv6Path(ctx, conn)
+		if err != nil {
+			res.Error = err.Error()
+			res.Report = c.InspectSchema(normS)
+			return res
 		}
+	}
+	cIPv6 := ""
+	if ipv6Path != nil {
+		cIPv6 = ipv6Path.container.Addr().String()
 	}
 
 	ensureRoutingTable := func(name string) error {
@@ -962,198 +965,67 @@ func (c *ROSClient) ProvisionSchema(s AppSettings, opts ROSProvisionOptions) ROS
 		return nil
 	}
 
-	ensureDefaultRoutes := func(tbl string) error {
-		rows, err := c.rosPrint(ctx, conn, "/ip/route", []string{".id", "dst-address", "gateway", "routing-table", "blackhole", "disabled", "comment"}, "routing-table="+tbl)
+	ensureDefaultRoutes := func(path, tbl, dst, gateway string) error {
+		rows, err := c.rosPrint(ctx, conn, path, []string{".id", "dst-address", "gateway", "routing-table", "blackhole", "distance", "disabled", "comment"}, "routing-table="+tbl)
 		if err != nil {
 			return err
 		}
-		var foundDefID, foundBHID string
-		var foundDefGW, foundDefTbl string
-		var foundDefDisabled, foundBHDisabled bool
-		for _, r := range rows {
-			cmt := strField(r, "comment")
-			dst := strField(r, "dst-address")
-			rtbl := strField(r, "routing-table")
-			id := strField(r, ".id")
-			if cmt == "AmneziaWGRoS_default" || (dst == "0.0.0.0/0" && rtbl == tbl && !isTruthyROS(r["blackhole"])) {
-				if foundDefID == "" {
-					foundDefID = id
-					foundDefGW = stripIfaceScope(strField(r, "gateway"))
-					foundDefTbl = rtbl
-					foundDefDisabled = isTruthyROS(r["disabled"])
+		for _, route := range []struct {
+			comment string
+			fields  map[string]string
+		}{
+			{"AmneziaWGRoS_bh", map[string]string{"blackhole": "yes", "distance": "254"}},
+			{"AmneziaWGRoS_default", map[string]string{"gateway": gateway}},
+		} {
+			var existing map[string]any
+			satisfied := false
+			for _, row := range rows {
+				if strField(row, "routing-table") != tbl || strField(row, "dst-address") != dst {
+					continue
 				}
-			}
-			if cmt == "AmneziaWGRoS_bh" || (dst == "0.0.0.0/0" && rtbl == tbl && isTruthyROS(r["blackhole"])) {
-				if foundBHID == "" {
-					foundBHID = id
-					foundBHDisabled = isTruthyROS(r["disabled"])
+				if isTruthyROS(row["blackhole"]) != (route.fields["blackhole"] == "yes") {
+					if strField(row, "comment") == route.comment {
+						return fmt.Errorf("invalid managed default route %s %q", path, route.comment)
+					}
+					continue
 				}
-			}
-		}
-
-		if foundDefID == "" {
-			if err := c.rosAdd(ctx, conn, "/ip/route", map[string]string{
-				"dst-address":   "0.0.0.0/0",
-				"gateway":       conn.gatewayIP,
-				"routing-table": tbl,
-				"comment":       "AmneziaWGRoS_default",
-			}); err != nil {
-				return err
-			}
-			applied = append(applied, fmt.Sprintf("added route 0.0.0.0/0 -> %s (table=%s)", conn.gatewayIP, tbl))
-		} else if foundDefGW != conn.gatewayIP || foundDefTbl != tbl || foundDefDisabled {
-			if err := c.rosSet(ctx, conn, "/ip/route", foundDefID, map[string]string{
-				"gateway":       conn.gatewayIP,
-				"routing-table": tbl,
-				"disabled":      "no",
-				"comment":       "AmneziaWGRoS_default",
-			}); err != nil {
-				return err
-			}
-			applied = append(applied, fmt.Sprintf("updated route 0.0.0.0/0 -> %s (table=%s)", conn.gatewayIP, tbl))
-		}
-
-		if foundBHID == "" {
-			if err := c.rosAdd(ctx, conn, "/ip/route", map[string]string{
-				"dst-address":   "0.0.0.0/0",
-				"blackhole":     "yes",
-				"distance":      "254",
-				"routing-table": tbl,
-				"comment":       "AmneziaWGRoS_bh",
-			}); err != nil {
-				return err
-			}
-			applied = append(applied, "added blackhole fallback route in "+tbl)
-		} else if foundBHDisabled {
-			_ = c.rosSet(ctx, conn, "/ip/route", foundBHID, map[string]string{"disabled": "no"})
-		}
-
-		if ipv6Enabled && cULA != "" {
-			v6rows, err := c.rosPrint(ctx, conn, "/ipv6/route", []string{".id", "dst-address", "gateway", "routing-table", "blackhole", "disabled", "comment"}, "routing-table="+tbl)
-			if err == nil {
-				var foundDefID, foundBHID string
-				var foundDefGW, foundDefTbl string
-				var foundDefDisabled, foundBHDisabled bool
-				for _, r := range v6rows {
-					cmt := strField(r, "comment")
-					dst := strField(r, "dst-address")
-					rtbl := strField(r, "routing-table")
-					id := strField(r, ".id")
-					if cmt == "AmneziaWGRoS_default" || (dst == "::/0" && rtbl == tbl && !isTruthyROS(r["blackhole"])) {
-						if foundDefID == "" {
-							foundDefID = id
-							foundDefGW = stripIfaceScope(strField(r, "gateway"))
-							foundDefTbl = rtbl
-							foundDefDisabled = isTruthyROS(r["disabled"])
-						}
-					}
-					if cmt == "AmneziaWGRoS_bh" || (dst == "::/0" && rtbl == tbl && isTruthyROS(r["blackhole"])) {
-						if foundBHID == "" {
-							foundBHID = id
-							foundBHDisabled = isTruthyROS(r["disabled"])
-						}
-					}
+				usable := !isTruthyROS(row["disabled"])
+				if route.fields["blackhole"] == "yes" {
+					usable = usable && strField(row, "distance") == "254"
+				} else {
+					usable = usable && rosAddrMatchPrefixOrIP(stripIfaceScope(strField(row, "gateway")), gateway)
 				}
-				if foundDefID == "" {
-					if err := c.rosAdd(ctx, conn, "/ipv6/route", map[string]string{
-						"dst-address":   "::/0",
-						"gateway":       cULA,
-						"routing-table": tbl,
-						"comment":       "AmneziaWGRoS_default",
-					}); err == nil {
-						applied = append(applied, fmt.Sprintf("added route ::/0 -> %s (table=%s)", cULA, tbl))
-					}
-				} else if foundDefGW != cULA || foundDefTbl != tbl || foundDefDisabled {
-					if err := c.rosSet(ctx, conn, "/ipv6/route", foundDefID, map[string]string{
-						"gateway":       cULA,
-						"routing-table": tbl,
-						"disabled":      "no",
-						"comment":       "AmneziaWGRoS_default",
-					}); err == nil {
-						applied = append(applied, fmt.Sprintf("updated route ::/0 -> %s (table=%s)", cULA, tbl))
-					}
+				if route.fields["blackhole"] != "yes" && strField(row, "comment") != route.comment &&
+					!isTruthyROS(row["disabled"]) && !usable {
+					return fmt.Errorf("conflicting unmanaged default route in %s table %q", path, tbl)
 				}
-				if foundBHID == "" {
-					if err := c.rosAdd(ctx, conn, "/ipv6/route", map[string]string{
-						"dst-address":   "::/0",
-						"blackhole":     "yes",
-						"distance":      "254",
-						"routing-table": tbl,
-						"comment":       "AmneziaWGRoS_bh",
-					}); err == nil {
-						applied = append(applied, "added blackhole fallback route ::/0 in "+tbl)
+				if strField(row, "comment") == route.comment {
+					if existing != nil || strField(row, ".id") == "" {
+						return fmt.Errorf("ambiguous managed default route %s %q", path, route.comment)
 					}
-				} else if foundBHDisabled {
-					_ = c.rosSet(ctx, conn, "/ipv6/route", foundBHID, map[string]string{"disabled": "no"})
+					existing = row
 				}
+				satisfied = satisfied || usable
 			}
-		}
-		return nil
-	}
-
-	ensureIPv6BridgeAndNAT := func() {
-		if !ipv6Enabled || cULA == "" {
-			return
-		}
-		ipAddrs, err := c.rosPrint(ctx, conn, "/ip/address", []string{".id", "address", "interface", "disabled"})
-		if err != nil {
-			return
-		}
-		var targetIface string
-		cIP := net.ParseIP(conn.gatewayIP)
-		for _, a := range ipAddrs {
-			if isTruthyROS(a["disabled"]) {
+			if satisfied {
 				continue
 			}
-			if _, ipnet, err := net.ParseCIDR(strField(a, "address")); err == nil && cIP != nil && ipnet.Contains(cIP) {
-				targetIface = strField(a, "interface")
-				break
+			if existing != nil {
+				route.fields["disabled"] = "no"
+				if err := c.rosSet(ctx, conn, path, strField(existing, ".id"), route.fields); err != nil {
+					return err
+				}
+			} else {
+				route.fields["dst-address"] = dst
+				route.fields["routing-table"] = tbl
+				route.fields["comment"] = route.comment
+				if err := c.rosAdd(ctx, conn, path, route.fields); err != nil {
+					return err
+				}
 			}
+			applied = append(applied, fmt.Sprintf("configured %s %s (%s)", path, route.comment, tbl))
 		}
-		if targetIface != "" {
-			v6Addrs, err := c.rosPrint(ctx, conn, "/ipv6/address", []string{".id", "address", "interface", "disabled"})
-			if err == nil {
-				hasAddr := false
-				for _, a := range v6Addrs {
-					if !isTruthyROS(a["disabled"]) && rosAddrMatchPrefixOrIP(strField(a, "address"), rULA) {
-						hasAddr = true
-						break
-					}
-				}
-				if !hasAddr {
-					if err := c.rosAdd(ctx, conn, "/ipv6/address", map[string]string{
-						"address":   rULA + "/64",
-						"interface": targetIface,
-						"advertise": "no",
-						"comment":   "awg-ctl: Container IPv6 GW",
-					}); err == nil {
-						applied = append(applied, fmt.Sprintf("added /ipv6/address %s/64 on %s", rULA, targetIface))
-					}
-				}
-			}
-		}
-
-		natRules, err := c.rosPrint(ctx, conn, "/ipv6/firewall/nat", []string{".id", "chain", "src-address", "action", "disabled"})
-		if err == nil {
-			hasNAT := false
-			for _, r := range natRules {
-				if !isTruthyROS(r["disabled"]) && strField(r, "chain") == "srcnat" &&
-					rosAddrMatchPrefixOrIP(strField(r, "src-address"), ulaSub) && strField(r, "action") == "masquerade" {
-					hasNAT = true
-					break
-				}
-			}
-			if !hasNAT {
-				if err := c.rosAdd(ctx, conn, "/ipv6/firewall/nat", map[string]string{
-					"chain":       "srcnat",
-					"src-address": ulaSub,
-					"action":      "masquerade",
-					"comment":     "AWG_Container_IPv6_NAT",
-				}); err == nil {
-					applied = append(applied, fmt.Sprintf("added /ipv6/firewall/nat masquerade for %s", ulaSub))
-				}
-			}
-		}
+		return nil
 	}
 
 	ensureFasttrackNoMark := func() error {
@@ -1165,7 +1037,11 @@ func (c *ROSClient) ProvisionSchema(s AppSettings, opts ROSProvisionOptions) ROS
 			if isTruthyROS(r["disabled"]) || strField(r, "action") != "fasttrack-connection" {
 				continue
 			}
-			if strings.TrimSpace(strField(r, "connection-mark")) == "" {
+			mark := strings.TrimSpace(strField(r, "connection-mark"))
+			if mark != "" && fasttrackMatchesAWGMark(mark, tableName) {
+				return fmt.Errorf("FastTrack rule %s includes AWG connection mark %q", strField(r, ".id"), tableName)
+			}
+			if mark == "" {
 				id := strField(r, ".id")
 				if id != "" {
 					if err := c.rosSet(ctx, conn, "/ip/firewall/filter", id, map[string]string{"connection-mark": "no-mark"}); err != nil {
@@ -1195,56 +1071,111 @@ func (c *ROSClient) ProvisionSchema(s AppSettings, opts ROSProvisionOptions) ROS
 		return nil
 	}
 
-	upsertMangleRule := func(existing []map[string]any, matchComment string, fields map[string]string, placeBeforeID string) (string, error) {
-		for _, r := range existing {
-			if strField(r, "comment") != matchComment {
-				continue
+	mangleFields := []string{
+		".id", "chain", "action", "src-address", "dst-address", "in-interface", "in-interface-list",
+		"dst-address-type", "dst-address-list", "connection-mark", "connection-state",
+		"new-connection-mark", "new-routing-mark", "passthrough", "disabled", "comment",
+	}
+	ensureMangle := func(path, gateway string) error {
+		rows, err := c.rosPrint(ctx, conn, path, mangleFields)
+		if err != nil {
+			return err
+		}
+		var markAnchor, routeNewID string
+		for _, row := range rows {
+			comment := strField(row, "comment")
+			oldTable := strField(row, "new-routing-mark")
+			if (comment == "AWG_Route_Conn" || comment == "AWG_Route_New") &&
+				!isTruthyROS(row["disabled"]) && oldTable != "" && oldTable != tableName {
+				return fmt.Errorf("active managed %s rule %q still uses table %q; preserve its rules before changing the routing table", path, comment, oldTable)
 			}
-			id := strField(r, ".id")
-			needsUpdate := isTruthyROS(r["disabled"])
-			if !needsUpdate {
-				for k, v := range fields {
-					if strField(r, k) != v {
-						needsUpdate = true
-						break
-					}
-				}
+			if markAnchor == "" && strField(row, "chain") == "prerouting" &&
+				isMarkOrRouteRuleForTable(row, mode, listName, tableName) {
+				markAnchor = strField(row, ".id")
 			}
-			if needsUpdate && id != "" {
-				setFields := make(map[string]string, len(fields)+1)
-				for k, v := range fields {
-					setFields[k] = v
-				}
-				setFields["disabled"] = "no"
-				if err := c.rosSet(ctx, conn, "/ip/firewall/mangle", id, setFields); err != nil {
-					return id, err
-				}
-				applied = append(applied, "updated mangle "+matchComment)
+			if strField(row, "comment") == "AWG_Route_New" {
+				routeNewID = strField(row, ".id")
 			}
-			return id, nil
 		}
 
-		addFields := make(map[string]string, len(fields)+2)
-		for k, v := range fields {
-			addFields[k] = v
+		type mangleRule struct {
+			comment string
+			fields  map[string]string
+			before  string
 		}
-		addFields["comment"] = matchComment
-		if placeBeforeID != "" {
-			addFields["place-before"] = placeBeforeID
+		desired := []mangleRule{
+			{"AWG_Accept_Container", map[string]string{
+				"chain": "prerouting", "action": "accept", "src-address": gateway,
+			}, markAnchor},
+			{"AWG_Accept_no_mark", map[string]string{
+				"chain": "prerouting", "action": "accept", "connection-mark": "no-mark", "connection-state": "established",
+			}, markAnchor},
 		}
-		if err := c.rosAdd(ctx, conn, "/ip/firewall/mangle", addFields); err != nil {
-			// Fallback without place-before if API rejects relative ID placement
-			if placeBeforeID != "" {
-				delete(addFields, "place-before")
-				if err2 := c.rosAdd(ctx, conn, "/ip/firewall/mangle", addFields); err2 == nil {
-					applied = append(applied, "added mangle "+matchComment)
-					return "", nil
+		if mode == ROSModeGateway {
+			bypass := [][2]string{{"10", "10.0.0.0/8"}, {"172", "172.16.0.0/12"}, {"192", "192.168.0.0/16"}}
+			if path == "/ipv6/firewall/mangle" {
+				bypass = [][2]string{{"LL", "fe80::/10"}, {"ULA", "fc00::/7"}, {"Mcast", "ff00::/8"}}
+			}
+			for _, network := range bypass {
+				desired = append(desired, mangleRule{"AWG_GW_Bypass_" + network[0], map[string]string{
+					"chain": "prerouting", "action": "accept", "in-interface-list": "LAN", "dst-address": network[1],
+				}, markAnchor})
+			}
+		}
+		routeFields := func() map[string]string {
+			return map[string]string{"chain": "prerouting", "action": "mark-routing", "in-interface-list": "LAN",
+				"connection-mark": tableName, "new-routing-mark": tableName, "passthrough": "no"}
+		}
+		markFields := map[string]string{"chain": "prerouting", "action": "mark-connection", "in-interface-list": "LAN",
+			"connection-mark": "no-mark", "connection-state": "new", "dst-address-type": "!local",
+			"new-connection-mark": tableName, "passthrough": "yes"}
+		markComment := "AWG_GW_Mark_All"
+		if mode == ROSModeAddressList {
+			markComment = "AWG_Mark_AddressList"
+			markFields["dst-address-list"] = listName
+		}
+		desired = append(desired,
+			mangleRule{"AWG_Route_Conn", routeFields(), ""},
+			mangleRule{"AWG_Route_New", routeFields(), ""},
+			mangleRule{markComment, markFields, routeNewID},
+		)
+
+		for _, want := range desired {
+			if want.comment == markComment && want.before == "" {
+				current, err := c.rosPrint(ctx, conn, path, mangleFields, "comment=AWG_Route_New")
+				if err != nil {
+					return err
+				}
+				for _, row := range current {
+					if strField(row, "comment") == "AWG_Route_New" && !isTruthyROS(row["disabled"]) {
+						if want.before != "" {
+							return fmt.Errorf("ambiguous %s routing selector AWG_Route_New", path)
+						}
+						want.before = strField(row, ".id")
+					}
+				}
+				if want.before == "" {
+					return fmt.Errorf("cannot verify %s routing selector AWG_Route_New", path)
 				}
 			}
-			return "", err
+			id, changed, err := c.upsertOwnedMangle(ctx, conn, path, rows, want.comment, want.fields, want.before)
+			if err != nil {
+				return err
+			}
+			if changed {
+				applied = append(applied, "configured "+path+" "+want.comment)
+			}
+			if id == "" || want.before == "" {
+				continue
+			}
+			if rosRowBefore(rows, want.before, id) {
+				if err := c.rosMoveBefore(ctx, conn, path, id, want.before); err != nil {
+					return err
+				}
+				applied = append(applied, "moved "+path+" "+want.comment)
+			}
 		}
-		applied = append(applied, "added mangle "+matchComment)
-		return "", nil
+		return nil
 	}
 
 	var provErr error
@@ -1258,254 +1189,30 @@ func (c *ROSClient) ProvisionSchema(s AppSettings, opts ROSProvisionOptions) ROS
 			provErr = err
 			break
 		}
-		if err := ensureDefaultRoutes(tableName); err != nil {
+		if err := ensureDefaultRoutes("/ip/route", tableName, "0.0.0.0/0", conn.gatewayIP); err != nil {
 			provErr = err
 			break
 		}
-		ensureIPv6BridgeAndNAT()
 		if err := ensureFasttrackNoMark(); err != nil {
 			provErr = err
 			break
 		}
-		mangles, err := c.rosPrint(ctx, conn, "/ip/firewall/mangle", []string{
-			".id", "chain", "action", "src-address", "dst-address", "in-interface", "in-interface-list",
-			"dst-address-type", "dst-address-list", "connection-mark", "connection-state",
-			"new-connection-mark", "new-routing-mark", "passthrough", "disabled", "comment",
-		})
-		if err != nil {
+		if err := ensureMangle("/ip/firewall/mangle", conn.gatewayIP); err != nil {
 			provErr = err
 			break
 		}
-
-		var markAnchorID string
-		markAnchorIdx := -1
-		containerIdx := -1
-		for i, r := range mangles {
-			cmt := strField(r, "comment")
-			if cmt == "AWG_Accept_Container" && containerIdx == -1 {
-				containerIdx = i
-			}
-			if strField(r, "chain") == "prerouting" && isMarkOrRouteRuleForTable(r, mode, listName, tableName) {
-				if markAnchorID == "" {
-					markAnchorID = strField(r, ".id")
-					markAnchorIdx = i
-				}
-			}
-		}
-
-		// Always place container loop-guard before any mark-connection or mark-routing rule.
-		containerRuleID, err := upsertMangleRule(mangles, "AWG_Accept_Container", map[string]string{
-			"chain":       "prerouting",
-			"action":      "accept",
-			"src-address": conn.gatewayIP,
-		}, markAnchorID)
-		if err != nil {
-			provErr = err
-			break
-		}
-		if containerRuleID != "" && markAnchorID != "" && markAnchorIdx >= 0 && containerIdx > markAnchorIdx {
-			if mErr := c.rosMoveBefore(ctx, conn, "/ip/firewall/mangle", containerRuleID, markAnchorID); mErr == nil {
-				applied = append(applied, "moved AWG_Accept_Container before mark rule")
-			}
-		}
-		if _, err := upsertMangleRule(mangles, "AWG_Accept_no_mark", map[string]string{
-			"chain":            "prerouting",
-			"action":           "accept",
-			"connection-mark":  "no-mark",
-			"connection-state": "established",
-		}, markAnchorID); err != nil {
-			provErr = err
-			break
-		}
-
-		if mode == ROSModeGateway {
-			for _, bp := range []struct {
-				cmt  string
-				cidr string
-			}{
-				{"AWG_GW_Bypass_10", "10.0.0.0/8"},
-				{"AWG_GW_Bypass_172", "172.16.0.0/12"},
-				{"AWG_GW_Bypass_192", "192.168.0.0/16"},
-			} {
-				if _, err := upsertMangleRule(mangles, bp.cmt, map[string]string{
-					"chain":             "prerouting",
-					"action":            "accept",
-					"in-interface-list": "LAN",
-					"dst-address":       bp.cidr,
-				}, markAnchorID); err != nil {
-					provErr = err
-					break
-				}
-			}
-			if provErr != nil {
-				break
-			}
-		}
-
-		if _, err := upsertMangleRule(mangles, "AWG_Route_Conn", map[string]string{
-			"chain":             "prerouting",
-			"action":            "mark-routing",
-			"in-interface-list": "LAN",
-			"connection-mark":   tableName,
-			"new-routing-mark":  tableName,
-			"passthrough":       "no",
-		}, ""); err != nil {
-			provErr = err
-			break
-		}
-
-		if mode == ROSModeAddressList {
-			if _, err := upsertMangleRule(mangles, "AWG_Mark_AddressList", map[string]string{
-				"chain":               "prerouting",
-				"action":              "mark-connection",
-				"in-interface-list":   "LAN",
-				"connection-mark":     "no-mark",
-				"connection-state":    "new",
-				"dst-address-type":    "!local",
-				"dst-address-list":    listName,
-				"new-connection-mark": tableName,
-			}, ""); err != nil {
+		if ipv6Path != nil {
+			if err := c.ensureROSIPv6Path(ctx, conn, *ipv6Path); err != nil {
 				provErr = err
 				break
 			}
-		} else {
-			if _, err := upsertMangleRule(mangles, "AWG_GW_Mark_All", map[string]string{
-				"chain":               "prerouting",
-				"action":              "mark-connection",
-				"in-interface-list":   "LAN",
-				"connection-mark":     "no-mark",
-				"connection-state":    "new",
-				"dst-address-type":    "!local",
-				"new-connection-mark": tableName,
-			}, ""); err != nil {
+			if err := ensureDefaultRoutes("/ipv6/route", tableName, "::/0", cIPv6); err != nil {
 				provErr = err
 				break
 			}
-		}
-
-		if _, err := upsertMangleRule(mangles, "AWG_Route_New", map[string]string{
-			"chain":             "prerouting",
-			"action":            "mark-routing",
-			"in-interface-list": "LAN",
-			"connection-mark":   tableName,
-			"new-routing-mark":  tableName,
-			"passthrough":       "no",
-		}, ""); err != nil {
-			provErr = err
-			break
-		}
-
-		if ipv6Enabled && cULA != "" {
-			v6mangles, err := c.rosPrint(ctx, conn, "/ipv6/firewall/mangle", []string{
-				".id", "chain", "action", "src-address", "dst-address", "in-interface", "in-interface-list",
-				"dst-address-type", "dst-address-list", "connection-mark", "connection-state",
-				"new-connection-mark", "new-routing-mark", "passthrough", "disabled", "comment",
-			})
-			if err == nil {
-				var v6MarkAnchorID string
-				for _, r := range v6mangles {
-					if strField(r, "chain") == "prerouting" && isMarkOrRouteRuleForTable(r, mode, listName, tableName) {
-						v6MarkAnchorID = strField(r, ".id")
-						break
-					}
-				}
-				upsertV6Mangle := func(comment string, fields map[string]string, placeBeforeID string) {
-					ruleFields := map[string]string{"comment": comment, "disabled": "no"}
-					for k, v := range fields {
-						ruleFields[k] = v
-					}
-					var foundID string
-					for _, r := range v6mangles {
-						if strField(r, "comment") == comment {
-							foundID = strField(r, ".id")
-							break
-						}
-					}
-					if foundID == "" {
-						if placeBeforeID != "" {
-							ruleFields["place-before"] = placeBeforeID
-						}
-						if err := c.rosAdd(ctx, conn, "/ipv6/firewall/mangle", ruleFields); err == nil {
-							applied = append(applied, "added /ipv6/firewall/mangle "+comment)
-						} else if placeBeforeID != "" {
-							delete(ruleFields, "place-before")
-							if err2 := c.rosAdd(ctx, conn, "/ipv6/firewall/mangle", ruleFields); err2 == nil {
-								applied = append(applied, "added /ipv6/firewall/mangle "+comment)
-							}
-						}
-					} else {
-						_ = c.rosSet(ctx, conn, "/ipv6/firewall/mangle", foundID, ruleFields)
-					}
-				}
-
-				upsertV6Mangle("AWG_Accept_Container", map[string]string{
-					"chain":       "prerouting",
-					"action":      "accept",
-					"src-address": cULA,
-				}, v6MarkAnchorID)
-				upsertV6Mangle("AWG_Accept_no_mark", map[string]string{
-					"chain":            "prerouting",
-					"action":           "accept",
-					"connection-mark":  "no-mark",
-					"connection-state": "established",
-				}, v6MarkAnchorID)
-				if mode == ROSModeGateway {
-					for _, bp := range []struct {
-						cmt  string
-						cidr string
-					}{
-						{"AWG_GW_Bypass_LL", "fe80::/10"},
-						{"AWG_GW_Bypass_ULA", "fc00::/7"},
-						{"AWG_GW_Bypass_Mcast", "ff00::/8"},
-					} {
-						upsertV6Mangle(bp.cmt, map[string]string{
-							"chain":             "prerouting",
-							"action":            "accept",
-							"in-interface-list": "LAN",
-							"dst-address":       bp.cidr,
-						}, v6MarkAnchorID)
-					}
-				}
-				upsertV6Mangle("AWG_Route_Conn", map[string]string{
-					"chain":             "prerouting",
-					"action":            "mark-routing",
-					"in-interface-list": "LAN",
-					"connection-mark":   tableName,
-					"new-routing-mark":  tableName,
-					"passthrough":       "no",
-				}, "")
-				if mode == ROSModeAddressList {
-					upsertV6Mangle("AWG_Mark_AddressList", map[string]string{
-						"chain":               "prerouting",
-						"action":              "mark-connection",
-						"in-interface-list":   "LAN",
-						"connection-mark":     "no-mark",
-						"connection-state":    "new",
-						"dst-address-type":    "!local",
-						"dst-address-list":    listName,
-						"new-connection-mark": tableName,
-						"passthrough":         "yes",
-					}, "")
-				} else {
-					upsertV6Mangle("AWG_GW_Mark_All", map[string]string{
-						"chain":               "prerouting",
-						"action":              "mark-connection",
-						"in-interface-list":   "LAN",
-						"connection-mark":     "no-mark",
-						"connection-state":    "new",
-						"dst-address-type":    "!local",
-						"new-connection-mark": tableName,
-						"passthrough":         "yes",
-					}, "")
-				}
-				upsertV6Mangle("AWG_Route_New", map[string]string{
-					"chain":             "prerouting",
-					"action":            "mark-routing",
-					"in-interface-list": "LAN",
-					"connection-mark":   tableName,
-					"new-routing-mark":  tableName,
-					"passthrough":       "no",
-				}, "")
+			if err := ensureMangle("/ipv6/firewall/mangle", cIPv6); err != nil {
+				provErr = err
+				break
 			}
 		}
 
@@ -1693,6 +1400,10 @@ func (c *ROSClient) ProvisionSchema(s AppSettings, opts ROSProvisionOptions) ROS
 		}
 	}
 
+	if provErr == nil {
+		provErr = c.reconcileManagedRoutingMode(ctx, conn, mode, tableName, listName)
+	}
+
 	if provErr == nil && opts.SetupDNS {
 		if err := c.rosSet(ctx, conn, "/ip/dns", "", map[string]string{
 			"allow-remote-requests": "yes",
@@ -1711,7 +1422,11 @@ func (c *ROSClient) ProvisionSchema(s AppSettings, opts ROSProvisionOptions) ROS
 		res.OK = false
 		return res
 	}
-	res.OK = true
+	res.OK = res.Report.OK
+	if !res.OK {
+		res.Error = "RouterOS: проверка после применения нашла ошибки"
+		return res
+	}
 	if c.logger != nil && len(applied) > 0 {
 		c.logger.Logf("ROS schema provisioned (%s): %s", mode, strings.Join(applied, "; "))
 	}
@@ -1728,7 +1443,7 @@ func (c *ROSClient) readIPDNSConfig(ctx context.Context, conn rosConnConfig) (ma
 			}
 			return out, nil
 		}
-		if !isBinTransportFallbackErr(err) || conn.baseURL == "" {
+		if !isBinTransportFallbackErr(err) || ctx.Err() != nil || conn.baseURL == "" {
 			if err != nil {
 				return nil, err
 			}

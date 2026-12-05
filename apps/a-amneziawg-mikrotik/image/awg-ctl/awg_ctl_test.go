@@ -398,6 +398,7 @@ func TestPrepareRuntimeConfigAndFastSwitchIPv6(t *testing.T) {
 	tmp := t.TempDir()
 	logger := NewRingLogger(30)
 	mgr := NewTunnelManager(tmp, filepath.Join(tmp, "run"), "veth-app", true, true, logger)
+	mgr.runCmdFn = func(context.Context, string, ...string) (string, error) { return "", nil }
 
 	raw := "[Interface]\nPrivateKey = priv=\nAddress = 10.105.200.2/32, fd42:42:42::2/128\nMTU = 1200\n[Peer]\nPublicKey = pub=\nAllowedIPs = 0.0.0.0/0, ::/0\n"
 	prep := mgr.prepareRuntimeConfig("nid.conf", raw, "202", false)
@@ -415,6 +416,8 @@ func TestPrepareRuntimeConfigAndFastSwitchIPv6(t *testing.T) {
 		return nil
 	}
 	_ = os.WriteFile(filepath.Join(tmp, "nid.conf"), []byte(raw), 0o600)
+	mgr.primaryCfg = "old.conf"
+	mgr.runningMeta = map[string]ConfigMeta{"old.conf": parseConfigMeta("old.conf", raw), "nid.conf": parseConfigMeta("nid.conf", raw)}
 	if err := mgr.switchPrimaryFastOp("nid.conf"); err != nil {
 		t.Fatalf("switchPrimaryFastOp failed: %v", err)
 	}
@@ -422,7 +425,7 @@ func TestPrepareRuntimeConfigAndFastSwitchIPv6(t *testing.T) {
 	for _, want := range []string{
 		"ip route replace default dev nid table awg",
 		"ip -6 route replace ::/0 dev nid table awg",
-		"ip -6 route replace blackhole default table awg metric 254",
+		"ip -6 route replace blackhole default table awg metric " + ipv6FallbackMetric,
 		"ip -6 rule add priority 300 from all iif veth-app lookup awg",
 	} {
 		if !strings.Contains(joined, want) {
@@ -471,6 +474,9 @@ func TestHandleSaveConfigKeepPrimary(t *testing.T) {
 	w, _, mgr, _ := newTestWebServer(t, "SecretPass123")
 	mgr.SetRuntimeOptions(true, true, true)
 	mgr.runCmdFn = func(ctx context.Context, name string, args ...string) (string, error) {
+		if name == "ip" {
+			return "default dev " + args[len(args)-1], nil
+		}
 		return "", nil
 	}
 	mgr.ipCmdFn = func(args ...string) error {
@@ -520,6 +526,7 @@ func TestFailedIPv6SwitchRestoresIPv4AndKeepsSelection(t *testing.T) {
 	}
 	dir := t.TempDir()
 	mgr := NewTunnelManager(dir, dir, "eth0", true, true, NewRingLogger(30))
+	mgr.runCmdFn = func(context.Context, string, ...string) (string, error) { return "", nil }
 	for _, name := range []string{"first.conf", "second.conf"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("[Interface]"), 0600); err != nil {
 			t.Fatal(err)
@@ -529,6 +536,8 @@ func TestFailedIPv6SwitchRestoresIPv4AndKeepsSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	mgr.primaryCfg = "first.conf"
+	dual := ConfigMeta{AllowedIPs: []string{"0.0.0.0/0", "::/0"}}
+	mgr.runningMeta = map[string]ConfigMeta{"first.conf": dual, "second.conf": dual}
 	mgr.ifaceTable = map[string]string{"first": "awg", "second": "202"}
 	var routed string
 	mgr.ipCmdFn = func(args ...string) error {

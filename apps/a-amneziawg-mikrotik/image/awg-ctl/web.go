@@ -661,6 +661,10 @@ func (w *WebServer) backupConfigDir() string {
 
 func (w *WebServer) applyBackupAndHotReload(raw []byte, opts BackupImportOptions, restartTunnels bool) (*BackupImportSummary, AppSettings, error) {
 	dir := w.backupConfigDir()
+	if w.mgr != nil {
+		w.mgr.opMu.Lock()
+		defer w.mgr.opMu.Unlock()
+	}
 	sum, nextSt, err := ValidateAndImportBackup(dir, raw, opts)
 	if err != nil {
 		return nil, AppSettings{}, err
@@ -1105,41 +1109,12 @@ func (w *WebServer) handleReady(rw http.ResponseWriter, r *http.Request) {
 }
 
 func (w *WebServer) handleHealth(rw http.ResponseWriter, _ *http.Request) {
-	ifaces, err := w.mgr.ShowInterfaces()
-	if err != nil || len(ifaces) == 0 {
-		writeJSON(rw, http.StatusServiceUnavailable, map[string]any{
-			"ok":     false,
-			"reason": "no active awg interfaces",
-		})
+	primary, err := w.mgr.PrimaryPathHealthy(w.maxHSAge)
+	if err != nil {
+		writeJSON(rw, http.StatusServiceUnavailable, map[string]any{"ok": false, "interface": primary, "reason": err.Error()})
 		return
 	}
-	if w.maxHSAge > 0 {
-		for _, iface := range ifaces {
-			for _, p := range iface.Peers {
-				if p.Endpoint == "" || p.Endpoint == "(none)" {
-					continue
-				}
-				if p.HandshakeAgeSec < 0 || p.HandshakeAgeSec > w.maxHSAge {
-					writeJSON(rw, http.StatusServiceUnavailable, map[string]any{
-						"ok":        false,
-						"interface": iface.Name,
-						"reason":    "handshake stale or missing",
-						"age_sec":   p.HandshakeAgeSec,
-					})
-					return
-				}
-			}
-		}
-	}
-	names := make([]string, 0, len(ifaces))
-	for _, i := range ifaces {
-		names = append(names, i.Name)
-	}
-	writeJSON(rw, http.StatusOK, map[string]any{
-		"ok":         true,
-		"version":    AppVersion,
-		"interfaces": names,
-	})
+	writeJSON(rw, http.StatusOK, map[string]any{"ok": true, "version": AppVersion, "primary": primary, "interfaces": []string{primary}})
 }
 
 func (w *WebServer) handleStatus(rw http.ResponseWriter, _ *http.Request) {
@@ -1157,12 +1132,12 @@ func (w *WebServer) handleStatus(rw http.ResponseWriter, _ *http.Request) {
 	}
 	var defPol string
 	var multiTun bool
-	var subs map[string]SubscriptionConfig
+	var subs map[string]SubscriptionView
 	if w.settings != nil {
 		st := w.settings.Get()
 		defPol = st.DefaultPolicy
 		multiTun = st.MultiTunnel
-		subs = st.Subscriptions
+		subs = subscriptionViews(st.Subscriptions)
 	}
 	containerIP, gw, containerIP6, gw6 := w.containerNetInfo()
 	var foStatus any
@@ -1175,6 +1150,9 @@ func (w *WebServer) handleStatus(rw http.ResponseWriter, _ *http.Request) {
 	}
 	conflicts := w.mgr.DetectConflicts(cfgs)
 	applying, applyingOp := w.mgr.ApplyingState()
+	w.mgr.mu.Lock()
+	autoRoute, killSwitch := w.mgr.autoRoute, w.mgr.killSwitch
+	w.mgr.mu.Unlock()
 	writeJSON(rw, http.StatusOK, map[string]any{
 		"version":           AppVersion,
 		"interfaces":        ifaces,
@@ -1187,8 +1165,8 @@ func (w *WebServer) handleStatus(rw http.ResponseWriter, _ *http.Request) {
 		"gateway":           gw,
 		"container_ip6":     containerIP6,
 		"gateway6":          gw6,
-		"auto_route":        w.mgr.autoRoute,
-		"kill_switch":       w.mgr.killSwitch,
+		"auto_route":        autoRoute,
+		"kill_switch":       killSwitch,
 		"multi_tunnel":      multiTun,
 		"subscriptions":     subs,
 		"default_policy":    defPol,
@@ -1251,21 +1229,14 @@ func (w *WebServer) handleSaveConfig(rw http.ResponseWriter, r *http.Request) {
 		writeJSON(rw, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if err := w.mgr.SaveConfig(name, body.Content); err != nil {
-		writeJSON(rw, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	saveErr, applyErr := w.mgr.saveAndApplyConfig(name, body.Content, body.Apply, body.KeepPrimary)
+	if saveErr != nil {
+		writeJSON(rw, http.StatusBadRequest, map[string]string{"error": saveErr.Error()})
 		return
 	}
-	if body.Apply {
-		var applyErr error
-		if body.KeepPrimary {
-			applyErr = w.mgr.ApplySyncedConfig(name)
-		} else {
-			applyErr = w.mgr.ApplySavedConfig(name)
-		}
-		if applyErr != nil {
-			writeJSON(rw, http.StatusInternalServerError, map[string]string{"error": applyErr.Error()})
-			return
-		}
+	if applyErr != nil {
+		writeJSON(rw, http.StatusInternalServerError, map[string]any{"saved": true, "applied": false, "error": applyErr.Error()})
+		return
 	}
 	if w.tg != nil {
 		w.tg.Notify(TGKindConfig, "cfg:"+name, "Профиль обновлён", "Профиль: <b>"+html.EscapeString(name)+"</b>")
@@ -1340,7 +1311,7 @@ func (w *WebServer) handleGetSubscriptions(rw http.ResponseWriter, _ *http.Reque
 		writeJSON(rw, http.StatusOK, map[string]any{})
 		return
 	}
-	writeJSON(rw, http.StatusOK, w.settings.Get().Subscriptions)
+	writeJSON(rw, http.StatusOK, subscriptionViews(w.settings.Get().Subscriptions))
 }
 
 func (w *WebServer) handleSaveSubscription(rw http.ResponseWriter, r *http.Request) {
@@ -1447,7 +1418,7 @@ func (w *WebServer) handleSaveSubscription(rw http.ResponseWriter, r *http.Reque
 				"ok":      true,
 				"name":    name,
 				"warning": "Сохранено, но ошибка синхронизации: " + err.Error(),
-				"sub":     w.settings.Get().Subscriptions[name],
+				"sub":     subscriptionView(w.settings.Get().Subscriptions[name]),
 			})
 			return
 		}
@@ -1456,7 +1427,7 @@ func (w *WebServer) handleSaveSubscription(rw http.ResponseWriter, r *http.Reque
 	writeJSON(rw, http.StatusOK, map[string]any{
 		"ok":   true,
 		"name": name,
-		"sub":  w.settings.Get().Subscriptions[name],
+		"sub":  subscriptionView(w.settings.Get().Subscriptions[name]),
 	})
 }
 
@@ -1492,7 +1463,7 @@ func (w *WebServer) handleSyncSubscription(rw http.ResponseWriter, r *http.Reque
 	writeJSON(rw, http.StatusOK, map[string]any{
 		"ok":   true,
 		"name": name,
-		"sub":  w.settings.Get().Subscriptions[name],
+		"sub":  subscriptionView(w.settings.Get().Subscriptions[name]),
 	})
 }
 
@@ -1528,7 +1499,7 @@ func (w *WebServer) handleImportSubscription(rw http.ResponseWriter, r *http.Req
 	writeJSON(rw, http.StatusOK, map[string]any{
 		"ok":   true,
 		"name": createdName,
-		"sub":  w.settings.Get().Subscriptions[createdName],
+		"sub":  subscriptionView(w.settings.Get().Subscriptions[createdName]),
 	})
 }
 
@@ -1547,7 +1518,10 @@ func (w *WebServer) handleTunnelUp(rw http.ResponseWriter, _ *http.Request) {
 }
 
 func (w *WebServer) handleTunnelDown(rw http.ResponseWriter, _ *http.Request) {
-	w.mgr.StopAll()
+	if err := w.mgr.StopAll(); err != nil {
+		writeJSON(rw, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	if w.tg != nil {
 		w.tg.Notify(TGKindDown, "down:manual", "Туннели остановлены", "Остановлено вручную через WebUI")
 	}
@@ -1780,6 +1754,10 @@ func (w *WebServer) handleSaveDomains(rw http.ResponseWriter, r *http.Request) {
 }
 
 func (w *WebServer) syncROSNow() error {
+	return w.syncROSNowContext(context.Background())
+}
+
+func (w *WebServer) syncROSNowContext(ctx context.Context) error {
 	if w.ros == nil {
 		return nil
 	}
@@ -1788,9 +1766,9 @@ func (w *WebServer) syncROSNow() error {
 		return nil
 	}
 	if st.Mode == ROSModeAddressList || st.Mode == ROSModeBGP {
-		return w.ros.OnPolicyChangedSync(w.mgr)
+		return w.ros.OnPolicyChangedSyncContext(ctx, w.mgr)
 	}
-	return w.ros.SyncAll(w.mgr)
+	return w.ros.SyncAllContext(ctx, w.mgr)
 }
 
 func (w *WebServer) rosPrefixPlanPayload() *PolicyRouterOSPlan {
@@ -1812,13 +1790,13 @@ func (w *WebServer) rosPrefixPlanPayload() *PolicyRouterOSPlan {
 	return &plan
 }
 
-func (w *WebServer) handleROSSync(rw http.ResponseWriter, _ *http.Request) {
-	if !w.ros.Status().Enabled {
+func (w *WebServer) handleROSSync(rw http.ResponseWriter, r *http.Request) {
+	if w.ros == nil || !w.ros.Status().Enabled {
 		writeJSON(rw, http.StatusBadRequest, map[string]string{"error": "ROS_URL and ROS_USER are not configured"})
 		return
 	}
-	if err := w.syncROSNow(); err != nil {
-		writeJSON(rw, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	if err := w.syncROSNowContext(r.Context()); err != nil {
+		writeJSON(rw, http.StatusInternalServerError, map[string]any{"error": err.Error(), "ros": w.ros.Status()})
 		return
 	}
 	writeJSON(rw, http.StatusOK, map[string]any{"ok": true, "ros": w.ros.Status()})
@@ -1981,29 +1959,34 @@ func (w *WebServer) handleROSMode(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.ros.Configure(next)
+	var applyError string
 	if w.ros.Status().Enabled {
-		go func() {
-			_ = w.syncROSNow()
-		}()
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		if err := w.syncROSNowContext(ctx); err != nil {
+			applyError = err.Error()
+		}
+		cancel()
 	}
 	st := w.ros.Status()
-	w.logger.Logf("ROS mode switched -> %s", next.ROSMode)
+	w.logger.Logf("ROS mode saved (%s, router_verified=%v)", next.ROSMode, st.Enabled && !st.ModePending && applyError == "")
 	writeJSON(rw, http.StatusOK, map[string]any{
-		"ok":         true,
-		"settings":   w.settings.View(),
-		"ros":        st,
-		"cli_script": BuildROSSchemaCLIScript(next, st.GatewayIP, next.ROSBGPPeerIP),
+		"ok":          applyError == "",
+		"persisted":   true,
+		"apply_error": applyError,
+		"settings":    w.settings.View(),
+		"ros":         st,
+		"cli_script":  BuildROSSchemaCLIScript(next, st.GatewayIP, next.ROSBGPPeerIP),
 	})
 }
 
-func (w *WebServer) handleROSCleanup(rw http.ResponseWriter, _ *http.Request) {
+func (w *WebServer) handleROSCleanup(rw http.ResponseWriter, r *http.Request) {
 	if w.ros == nil || !w.ros.Status().Enabled {
 		writeJSON(rw, http.StatusBadRequest, map[string]string{"error": "ROS_URL and ROS_USER are not configured"})
 		return
 	}
-	routesDel, dnsDel, err := w.ros.CleanupManaged()
+	routesDel, dnsDel, err := w.ros.CleanupManagedContext(r.Context())
 	if err != nil {
-		writeJSON(rw, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeJSON(rw, http.StatusInternalServerError, map[string]any{"error": err.Error(), "routes_deleted": routesDel, "dns_deleted": dnsDel})
 		return
 	}
 	writeJSON(rw, http.StatusOK, map[string]any{
@@ -2078,7 +2061,7 @@ func (w *WebServer) handleSaveSettings(rw http.ResponseWriter, r *http.Request) 
 		}
 	}
 	var applyErr string
-	if prev.AutoRoute != next.AutoRoute || prev.MultiTunnel != next.MultiTunnel {
+	if prev.AutoRoute != next.AutoRoute || prev.MultiTunnel != next.MultiTunnel || prev.KillSwitch != next.KillSwitch {
 		if err := w.mgr.RestartAll(); err != nil {
 			applyErr = err.Error()
 		}
@@ -2141,7 +2124,10 @@ func (w *WebServer) handleSaveRules(rw http.ResponseWriter, r *http.Request) {
 	if body.DefaultPolicy != "" && w.settings != nil {
 		cur := w.settings.Get()
 		cur.DefaultPolicy = body.DefaultPolicy
-		_, _ = w.settings.Update(SettingsUpdate{AppSettings: cur})
+		if _, err := w.settings.Update(SettingsUpdate{AppSettings: cur}); err != nil {
+			writeJSON(rw, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
 	}
 	rules, err := w.policy.SaveRules(body.Raw)
 	if err != nil {
@@ -2153,33 +2139,25 @@ func (w *WebServer) handleSaveRules(rw http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	var rosStatus any
-	if w.ros != nil {
-		done := make(chan struct{})
-		go func() {
-			_ = w.ros.OnPolicyChangedSync(w.mgr)
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(15 * time.Second):
-		}
-		rosStatus = w.ros.Status()
-	}
 	resp := map[string]any{
 		"ok":    true,
 		"rules": rules,
 		"stats": w.policy.Stats(),
 		"geo":   w.geo.Status(),
 	}
+	if w.ros != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		if err := w.ros.OnPolicyChangedSyncContext(ctx, w.mgr); err != nil {
+			resp["ros_apply_error"] = err.Error()
+		}
+		cancel()
+		resp["ros"] = w.ros.Status()
+	}
 	if plan := w.rosPrefixPlanPayload(); plan != nil {
 		resp["ros_prefix_plan"] = plan
 	}
 	if wcs := w.wildcardStatsPayload(); len(wcs) > 0 {
 		resp["wildcard_stats"] = wcs
-	}
-	if rosStatus != nil {
-		resp["ros"] = rosStatus
 	}
 	writeJSON(rw, http.StatusOK, resp)
 }

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"net"
 	"net/netip"
@@ -13,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,6 +24,8 @@ import (
 )
 
 const (
+	ipv6FallbackMetric = "32760" // Kernel IPv6 device routes normally have metric 1024.
+	probeTableBase     = 10000
 	defaultCmdTimeout  = 25 * time.Second
 	defaultShowTimeout = 5 * time.Second
 	defaultIPTimeout   = 10 * time.Second
@@ -77,30 +81,34 @@ type ConfigMeta struct {
 }
 
 type TunnelManager struct {
-	mu          sync.Mutex
-	opMu        sync.Mutex
-	srcDir      string
-	runDir      string
-	lanIface    string
-	autoRoute   bool
-	killSwitch  bool
-	multiTunnel bool
-	allowHooks  bool
-	order       []string
-	disabled    map[string]bool
-	started     []string
-	primaryCfg  string
-	ifaceTable  map[string]string
-	ifaceMark   map[string]int
-	startedAt   map[string]time.Time
-	startErrors map[string]string
-	applying    bool
-	applyingOp  string
-	logger      *RingLogger
-	onChange    func()
-	ipCmdFn     func(args ...string) error
-	runCmdFn    func(ctx context.Context, name string, args ...string) (string, error)
-	cmdTimeout  time.Duration
+	mu              sync.Mutex
+	opMu            sync.Mutex
+	srcDir          string
+	runDir          string
+	lanIface        string
+	autoRoute       bool
+	killSwitch      bool
+	multiTunnel     bool
+	allowHooks      bool
+	order           []string
+	disabled        map[string]bool
+	started         []string
+	primaryCfg      string
+	ifaceTable      map[string]string
+	ifaceMark       map[string]int
+	startedAt       map[string]time.Time
+	startErrors     map[string]string
+	runningMeta     map[string]ConfigMeta
+	healthMonitor   *FailoverMonitor
+	applying        bool
+	applyingOp      string
+	logger          *RingLogger
+	onChange        func()
+	applyLocal      func() error
+	disruptiveGuard func(bool) error
+	ipCmdFn         func(args ...string) error
+	runCmdFn        func(ctx context.Context, name string, args ...string) (string, error)
+	cmdTimeout      time.Duration
 
 	epMu            sync.Mutex
 	cachedEndpoints []string
@@ -250,15 +258,24 @@ func normalizeConfigSections(text string) string {
 }
 
 func (m *TunnelManager) ListConfigs() ([]ConfigMeta, error) {
+	return m.listConfigs(false)
+}
+
+func (m *TunnelManager) listConfigs(requireInterfaces bool) ([]ConfigMeta, error) {
 	profiles, err := storedTunnelProfiles(m.srcDir)
 	if err != nil {
 		return nil, err
 	}
+	if len(profiles) == 0 {
+		return nil, nil
+	}
 	activeSet := map[string]bool{}
-	if ifaces, err := m.ShowInterfaces(); err == nil {
-		for _, i := range ifaces {
-			activeSet[i.Name] = true
-		}
+	ifaces, err := m.ShowInterfaces()
+	if err != nil && requireInterfaces {
+		return nil, fmt.Errorf("read active tunnel interfaces: %w", err)
+	}
+	for _, i := range ifaces {
+		activeSet[i.Name] = true
 	}
 
 	m.mu.Lock()
@@ -271,6 +288,10 @@ func (m *TunnelManager) ListConfigs() ([]ConfigMeta, error) {
 	ifaceTable := make(map[string]string, len(m.ifaceTable))
 	for k, v := range m.ifaceTable {
 		ifaceTable[k] = v
+	}
+	runningMeta := make(map[string]ConfigMeta, len(m.runningMeta))
+	for k, v := range m.runningMeta {
+		runningMeta[k] = v
 	}
 	startErrors := make(map[string]string, len(m.startErrors))
 	for k, v := range m.startErrors {
@@ -290,6 +311,9 @@ func (m *TunnelManager) ListConfigs() ([]ConfigMeta, error) {
 			continue
 		}
 		meta := parseConfigMeta(profile.name, profile.content)
+		if current, ok := runningMeta[profile.name]; ok && activeSet[meta.Interface] {
+			meta = current
+		}
 		meta.Active = activeSet[meta.Interface]
 		meta.Selected = profile.active
 		selected = selected || profile.active
@@ -433,11 +457,7 @@ func (m *TunnelManager) activateConfigOp(name string) error {
 			}
 		}
 	}
-	if err := m.SetActiveConfig(name); err != nil {
-		return err
-	}
-	m.logger.Logf("Switched active profile to %s", name)
-	return m.restartAllOp()
+	return m.applyProfileOp(name, false)
 }
 
 // ApplySavedConfig sets name as active and reloads tunnels so edits in the saved .conf
@@ -445,11 +465,7 @@ func (m *TunnelManager) activateConfigOp(name string) error {
 func (m *TunnelManager) ApplySavedConfig(name string) error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
-	if err := m.SetActiveConfig(name); err != nil {
-		return err
-	}
-	m.logger.Logf("Applying saved profile %s", name)
-	return m.restartAllOp()
+	return m.applyProfileOp(name, false)
 }
 
 // ApplySyncedConfig reloads tunnels after a subscription sync without stealing Primary
@@ -457,16 +473,7 @@ func (m *TunnelManager) ApplySavedConfig(name string) error {
 func (m *TunnelManager) ApplySyncedConfig(name string) error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
-	m.mu.Lock()
-	multi := m.multiTunnel
-	m.mu.Unlock()
-	if !multi || m.GetActiveConfig() == "" {
-		if err := m.SetActiveConfig(name); err != nil {
-			return err
-		}
-	}
-	m.logger.Logf("Applying synced profile %s (active=%s)", name, m.GetActiveConfig())
-	return m.restartAllOp()
+	return m.applyProfileOp(name, true)
 }
 
 // SwitchPrimaryFast switches Primary routing (table awg -> new interface) in <100ms
@@ -475,6 +482,22 @@ func (m *TunnelManager) SwitchPrimaryFast(name string) error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 	return m.switchPrimaryFastOp(name)
+}
+
+// A fast swap changes only default routes. Prefix routes and explicit Table
+// directives require the normal profile apply to reproduce the kernel state.
+func canSwapDefaultRoutes(old, target ConfigMeta) bool {
+	for _, cfg := range []ConfigMeta{old, target} {
+		if cfg.HasTable || !slices.Contains(cfg.AllowedIPs, "0.0.0.0/0") {
+			return false
+		}
+		for _, cidr := range cfg.AllowedIPs {
+			if cidr != "0.0.0.0/0" && cidr != "::/0" {
+				return false
+			}
+		}
+	}
+	return slices.Contains(old.AllowedIPs, "::/0") == slices.Contains(target.AllowedIPs, "::/0")
 }
 
 func (m *TunnelManager) switchPrimaryFastOp(name string) error {
@@ -491,8 +514,19 @@ func (m *TunnelManager) switchPrimaryFastOp(name string) error {
 	lanIface := m.lanIface
 	ipCmd := m.ipCmdFn
 	prevPrimary := m.primaryCfg
+	oldMeta, oldManaged := m.runningMeta[prevPrimary]
+	target, managed := m.runningMeta[name]
+	disabled := m.disabled[name]
 	m.mu.Unlock()
-
+	if disabled || !managed {
+		return fmt.Errorf("target %s is not a running, enabled profile", name)
+	}
+	if prevPrimary == name {
+		return nil
+	}
+	if !oldManaged || autoRoute && (!canSwapDefaultRoutes(oldMeta, target)) {
+		return m.applyProfileOp(name, false)
+	}
 	previousIface := strings.TrimSuffix(prevPrimary, ".conf")
 	changed4, changed6 := false, false
 	rollback := func(cause error) error {
@@ -522,30 +556,35 @@ func (m *TunnelManager) switchPrimaryFastOp(name string) error {
 		}
 		changed4 = true
 		if killSwitch {
-			_ = ipCmd("route", "replace", "blackhole", "default", "table", "awg", "metric", "254")
+			if err := ipCmd("route", "replace", "blackhole", "default", "table", "awg", "metric", "254"); err != nil {
+				return rollback(err)
+			}
 		}
 		if lanIface != "" {
-			_ = ipCmd("rule", "del", "priority", "300")
-			_ = ipCmd("rule", "add", "priority", "300", "from", "all", "iif", lanIface, "lookup", "awg")
+			if err := m.ensurePrimaryRule(false, lanIface); err != nil {
+				return rollback(err)
+			}
 		}
-		if isRuntimeIPv6Active() {
+		if isRuntimeIPv6Active() && slices.Contains(target.AllowedIPs, "::/0") {
 			if err := ipCmd("-6", "route", "replace", "::/0", "dev", targetIface, "table", "awg"); err != nil {
 				return rollback(fmt.Errorf("replace IPv6 primary route: %w", err))
 			}
 			changed6 = true
 			if killSwitch {
-				_ = ipCmd("-6", "route", "replace", "blackhole", "default", "table", "awg", "metric", "254")
+				if err := m.ensureIPv6Fallback(); err != nil {
+					return rollback(err)
+				}
 			}
 			if lanIface != "" {
-				_ = ipCmd("-6", "rule", "del", "priority", "300")
-				_ = ipCmd("-6", "rule", "add", "priority", "300", "from", "all", "iif", lanIface, "lookup", "awg")
+				if err := m.ensurePrimaryRule(true, lanIface); err != nil {
+					return rollback(err)
+				}
 			}
 		}
 	}
-	if err := m.SetActiveConfig(name); err != nil {
-		return rollback(err)
-	}
+
 	m.mu.Lock()
+	oldTable := maps.Clone(m.ifaceTable)
 	m.primaryCfg = name
 	if m.ifaceTable == nil {
 		m.ifaceTable = map[string]string{}
@@ -558,6 +597,23 @@ func (m *TunnelManager) switchPrimaryFastOp(name string) error {
 	}
 	m.ifaceTable[targetIface] = "awg"
 	m.mu.Unlock()
+	var err error
+	if m.applyLocal != nil {
+		err = m.applyLocal()
+	}
+	if err == nil {
+		err = m.commitFastPrimary(name)
+	}
+	if err != nil {
+		m.mu.Lock()
+		m.primaryCfg, m.ifaceTable = prevPrimary, oldTable
+		m.mu.Unlock()
+		err = rollback(err)
+		if m.applyLocal != nil {
+			err = errors.Join(err, m.applyLocal())
+		}
+		return err
+	}
 	m.logger.Logf("Primary tunnel fast-switched to %s (iface=%s)", name, targetIface)
 	if m.onChange != nil {
 		go m.onChange()
@@ -583,13 +639,7 @@ func (m *TunnelManager) PrimaryInterface() string {
 			return pifc
 		}
 	}
-	if active := m.GetActiveConfig(); active != "" {
-		aifc := strings.TrimSuffix(active, ".conf")
-		if up[aifc] {
-			return aifc
-		}
-	}
-	return ifaces[0].Name
+	return ""
 }
 
 func (m *TunnelManager) ProbeMarkForInterface(iface string) int {
@@ -824,6 +874,12 @@ func validateCIDRList(field, val string) error {
 }
 
 func (m *TunnelManager) SaveConfig(name, content string) error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	return m.saveConfigOp(name, content)
+}
+
+func (m *TunnelManager) saveConfigOp(name, content string) error {
 	if !validConfNameRe.MatchString(name) {
 		return fmt.Errorf("invalid config filename %q (allowed: [a-zA-Z0-9_-]{1,15}.conf)", name)
 	}
@@ -861,37 +917,31 @@ func (m *TunnelManager) DeleteConfig(name string) error {
 	if err := m.checkRuntimeDirectory(); err != nil {
 		return err
 	}
-	if err := deleteTunnelProfile(m.srcDir, name); err != nil {
+	if _, err := m.ReadConfig(name); err != nil {
 		return err
 	}
-	runPath := filepath.Join(m.runDir, name)
-	if _, err := os.Stat(runPath); err == nil {
-		_ = m.runCmd("/usr/bin/awg-quick", "down", runPath)
-		_ = os.Remove(runPath)
+	if err := m.setDisruptiveGuard(true); err != nil {
+		return err
 	}
-	iface := strings.TrimSuffix(name, ".conf")
+	if err := m.stopRuntimeProfile(filepath.Join(m.runDir, name)); err != nil {
+		return err
+	}
+	err := deleteTunnelProfile(m.srcDir, name)
 	m.mu.Lock()
-	filtered := m.started[:0]
-	for _, p := range m.started {
-		if p != runPath {
-			filtered = append(filtered, p)
-		}
-	}
-	m.started = filtered
-	if m.primaryCfg == name {
-		m.primaryCfg = ""
-	}
-	delete(m.startedAt, iface)
-	delete(m.ifaceTable, iface)
-	delete(m.ifaceMark, iface)
 	delete(m.startErrors, name)
 	m.mu.Unlock()
+	if m.applyLocal != nil {
+		err = errors.Join(err, m.applyLocal())
+	}
 
+	if err == nil {
+		err = m.setDisruptiveGuard(false)
+	}
 	m.invalidateEndpointsCache()
 	if m.onChange != nil {
 		go m.onChange()
 	}
-	return nil
+	return err
 }
 
 func isRuntimeIPv6Active() bool {
@@ -1012,7 +1062,10 @@ func (m *TunnelManager) injectAutoRoute(text string, table string, primary bool)
 
 func (m *TunnelManager) injectAutoRouteWithIPv6(text string, table string, primary, ipv6Enabled bool) string {
 	text = normalizeConfigSections(text)
-	if !m.autoRoute || m.lanIface == "" {
+	m.mu.Lock()
+	autoRoute, killSwitch := m.autoRoute, m.killSwitch
+	m.mu.Unlock()
+	if !autoRoute || m.lanIface == "" {
 		return text
 	}
 	meta := parseConfigMeta("tmp.conf", text)
@@ -1024,15 +1077,19 @@ func (m *TunnelManager) injectAutoRouteWithIPv6(text string, table string, prima
 	lines = append(lines,
 		"PostUp = iptables -t nat -C POSTROUTING -o %i -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -o %i -j MASQUERADE",
 		"PostDown = iptables -t nat -D POSTROUTING -o %i -j MASQUERADE || true",
-		"PostUp = iptables -C FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
-		"PostDown = iptables -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu || true",
+		"PostUp = iptables -C FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -A FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+		"PostUp = iptables -C FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -A FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+		"PostDown = iptables -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu || true",
+		"PostDown = iptables -D FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu || true",
 	)
-	if ipv6Enabled {
+	if ipv6Enabled && slices.ContainsFunc(meta.AllowedIPs, func(cidr string) bool { return strings.Contains(cidr, ":") }) {
 		lines = append(lines,
-			"PostUp = ip6tables -t nat -C POSTROUTING -o %i -j MASQUERADE 2>/dev/null || ip6tables -t nat -A POSTROUTING -o %i -j MASQUERADE 2>/dev/null || true",
+			"PostUp = ip6tables -t nat -C POSTROUTING -o %i -j MASQUERADE 2>/dev/null || ip6tables -t nat -A POSTROUTING -o %i -j MASQUERADE",
 			"PostDown = ip6tables -t nat -D POSTROUTING -o %i -j MASQUERADE 2>/dev/null || true",
-			"PostUp = ip6tables -C FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || ip6tables -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true",
-			"PostDown = ip6tables -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true",
+			"PostUp = ip6tables -C FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || ip6tables -A FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+			"PostUp = ip6tables -C FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || ip6tables -A FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+			"PostDown = ip6tables -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true",
+			"PostDown = ip6tables -D FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true",
 		)
 	}
 	if table != "" {
@@ -1049,13 +1106,13 @@ func (m *TunnelManager) injectAutoRouteWithIPv6(text string, table string, prima
 				fmt.Sprintf("PostDown = ip -6 rule del priority 300 from all iif %s lookup %s 2>/dev/null || true", m.lanIface, table),
 			)
 		}
-		if m.killSwitch {
+		if killSwitch {
 			lines = append(lines,
 				fmt.Sprintf("PostUp = ip route show table %s | grep -q \"blackhole\" || ip route add blackhole default table %s metric 254 || true", table, table),
 			)
 			if ipv6Enabled {
 				lines = append(lines,
-					fmt.Sprintf("PostUp = ip -6 route show table %s 2>/dev/null | grep -q \"blackhole\" || ip -6 route add blackhole default table %s metric 254 2>/dev/null || true", table, table),
+					fmt.Sprintf("PostUp = ip -6 route replace blackhole default table %s metric %s", table, ipv6FallbackMetric),
 				)
 			}
 		}
@@ -1078,7 +1135,13 @@ func (m *TunnelManager) injectAutoRouteWithIPv6(text string, table string, prima
 func (m *TunnelManager) StartAll() error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
-	return m.startAllOp()
+	m.mu.Lock()
+	running := len(m.started) > 0
+	m.mu.Unlock()
+	if running {
+		return nil
+	}
+	return m.applyTunnelPlan(m.GetActiveConfig(), "", true)
 }
 
 func (m *TunnelManager) checkRuntimeDirectory() error {
@@ -1099,30 +1162,25 @@ func (m *TunnelManager) checkRuntimeDirectory() error {
 	return nil
 }
 
-func (m *TunnelManager) startAllOp() error {
+func (m *TunnelManager) startPlanOp(plan []BackupProfile) error {
 	m.setApplying(true, "Запуск профилей")
 	defer m.setApplying(false, "")
 
 	if err := os.MkdirAll(m.runDir, 0o700); err != nil {
 		return err
 	}
-	configs, err := m.ListConfigs()
+	old, err := os.ReadDir(m.runDir)
 	if err != nil {
 		return err
 	}
-	if err := m.checkRuntimeDirectory(); err != nil {
-		return err
-	}
-	// Clean stale runtime files
-	if old, err := os.ReadDir(m.runDir); err == nil {
-		for _, e := range old {
-			if strings.HasSuffix(e.Name(), ".conf") {
-				_ = os.Remove(filepath.Join(m.runDir, e.Name()))
+	for _, e := range old {
+		if validConfNameRe.MatchString(e.Name()) {
+			if err := m.clearRuntimeFile(filepath.Join(m.runDir, e.Name())); err != nil {
+				return err
 			}
 		}
 	}
-
-	if len(configs) == 0 {
+	if len(plan) == 0 {
 		m.logger.Logf("No tunnel profiles in SQLite; waiting for configuration via WebUI")
 		return nil
 	}
@@ -1132,6 +1190,7 @@ func (m *TunnelManager) startAllOp() error {
 	autoRoute := m.autoRoute
 	ipCmd := m.ipCmdFn
 	m.started = nil
+	m.runningMeta = make(map[string]ConfigMeta)
 	m.primaryCfg = ""
 	m.ifaceTable = map[string]string{}
 	m.ifaceMark = map[string]int{}
@@ -1139,143 +1198,115 @@ func (m *TunnelManager) startAllOp() error {
 	m.startErrors = map[string]string{}
 	m.mu.Unlock()
 
-	target := selectStartConfigs(configs, m.GetActiveConfig(), multi)
 	var firstErr error
 	startedCount := 0
-	for _, cfg := range target {
+	for _, profile := range plan {
+		cfg := parseConfigMeta(profile.Name, profile.Content)
 		m.setApplying(true, "Запуск "+cfg.Name)
-		content, err := m.ReadConfig(cfg.Name)
-		if err != nil {
-			m.mu.Lock()
-			m.startErrors[cfg.Name] = err.Error()
-			m.mu.Unlock()
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
+		content := profile.Content
 		isPrimary := (startedCount == 0)
-		probeNum := 201 + startedCount
+		probeNum := probeTableBase + startedCount
 		table := "awg"
 		if !isPrimary {
 			table = strconv.Itoa(probeNum)
 		}
 		prepared := m.prepareRuntimeConfig(cfg.Name, normalizeLF(content), table, isPrimary)
 		runPath := filepath.Join(m.runDir, cfg.Name)
-		if err := os.WriteFile(runPath, []byte(prepared), 0o600); err != nil {
-			m.mu.Lock()
-			m.startErrors[cfg.Name] = err.Error()
-			m.mu.Unlock()
-			if firstErr == nil {
-				firstErr = err
+		probeMark := 0
+		if multi && ipCmd != nil {
+			probeMark = 0x201 + startedCount
+			prepared = probeMarkComment + strconv.Itoa(probeMark) + "\n" + prepared
+		}
+		err := func() error {
+			exists, err := interfaceExists(cfg.Interface)
+			if err != nil {
+				return err
 			}
-			continue
-		}
-		if autoRoute && ipCmd != nil {
-			_ = ipCmd("route", "flush", "table", table)
-			_ = ipCmd("-6", "route", "flush", "table", table)
-		}
-		m.logger.Logf("Starting %s (table=%s, primary=%v)...", cfg.Name, table, isPrimary)
-		if err := m.runCmd("/usr/bin/awg-quick", "up", runPath); err != nil {
+			if exists {
+				return fmt.Errorf("interface %s is already in use", cfg.Interface)
+			}
+			if err := writePrivateFileAtomic(runPath, []byte(prepared)); err != nil {
+				return err
+			}
+			m.logger.Logf("Starting %s (table=%s, primary=%v)...", cfg.Name, table, isPrimary)
+			if err := m.runCmd("/usr/bin/awg-quick", "up", runPath); err != nil {
+				return err
+			}
+			if autoRoute && isPrimary {
+				if err := m.verifyPrimaryRoutes(cfg); err != nil {
+					return err
+				}
+			}
+			if probeMark != 0 {
+				return m.setProbeRouting(cfg.Interface, probeMark, true)
+			}
+			return nil
+		}()
+		if err != nil {
+			err = errors.Join(err, m.clearRuntimeFile(runPath))
 			m.mu.Lock()
 			m.startErrors[cfg.Name] = err.Error()
 			m.mu.Unlock()
 			m.logger.Logf("ERROR starting %s: %v", cfg.Name, err)
-			_ = m.runCmd("/usr/bin/awg-quick", "down", runPath)
-			if firstErr == nil {
-				firstErr = fmt.Errorf("awg-quick up %s: %w", cfg.Name, err)
-			}
+			firstErr = errors.Join(firstErr, fmt.Errorf("start %s: %w", cfg.Name, err))
 			if !multi {
-				m.stopStartedOp()
-				return firstErr
+				break
 			}
 			continue
 		}
 		now := time.Now()
-		var probeTbl, markHex string
-		var probeMark int
+
 		m.mu.Lock()
 		m.started = append(m.started, runPath)
+		m.runningMeta[cfg.Name] = cfg
 		m.startedAt[cfg.Interface] = now
 		m.ifaceTable[cfg.Interface] = table
 		if isPrimary {
 			m.primaryCfg = cfg.Name
 		}
-		// Install dedicated per-tunnel probe table + fwmark (0x201, 0x202, ...) when Multi-Tunnel is active
-		// so health probes always traverse THAT exact tunnel even if table "awg" swaps to another primary.
-		if multi && ipCmd != nil {
-			probeTbl = strconv.Itoa(probeNum)
-			probeMark = 0x201 + startedCount
+		if probeMark != 0 {
 			m.ifaceMark[cfg.Interface] = probeMark
-			markHex = fmt.Sprintf("0x%x", probeMark)
 		}
 		m.mu.Unlock()
-		if probeMark != 0 && ipCmd != nil {
-			_ = ipCmd("route", "replace", "default", "dev", cfg.Interface, "table", probeTbl)
-			_ = ipCmd("rule", "del", "priority", "241", "from", "all", "fwmark", markHex, "lookup", probeTbl)
-			_ = ipCmd("rule", "add", "priority", "241", "from", "all", "fwmark", markHex, "lookup", probeTbl)
-			if isRuntimeIPv6Active() {
-				_ = ipCmd("-6", "route", "replace", "::/0", "dev", cfg.Interface, "table", probeTbl)
-				_ = ipCmd("-6", "rule", "del", "priority", "241", "from", "all", "fwmark", markHex, "lookup", probeTbl)
-				_ = ipCmd("-6", "rule", "add", "priority", "241", "from", "all", "fwmark", markHex, "lookup", probeTbl)
-			}
-		}
 		startedCount++
 	}
 
-	if startedCount == 0 && firstErr != nil {
-		return firstErr
-	}
-	if m.onChange != nil {
-		go m.onChange()
-	}
-	return nil
+	return firstErr
 }
 
-func (m *TunnelManager) StopAll() {
+func (m *TunnelManager) StopAll() error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
-	m.stopStartedOp()
+	if err := m.setDisruptiveGuard(true); err != nil {
+		return err
+	}
+	err := m.stopStartedOp()
+	if m.applyLocal != nil {
+		err = errors.Join(err, m.applyLocal())
+	}
+	if err == nil {
+		err = m.setDisruptiveGuard(false)
+	}
 	if m.onChange != nil {
 		go m.onChange()
 	}
+	return err
 }
 
-func (m *TunnelManager) stopStartedOp() {
+func (m *TunnelManager) stopStartedOp() error {
 	m.setApplying(true, "Остановка туннелей")
 	defer m.setApplying(false, "")
 
 	m.mu.Lock()
-	ipCmd := m.ipCmdFn
-	marks := make(map[string]int, len(m.ifaceMark))
-	for k, v := range m.ifaceMark {
-		marks[k] = v
-	}
 	started := append([]string(nil), m.started...)
-	m.ifaceMark = map[string]int{}
-	m.started = nil
-	m.primaryCfg = ""
-	m.ifaceTable = map[string]string{}
-	m.startedAt = map[string]time.Time{}
 	m.mu.Unlock()
-
-	for _, mk := range marks {
-		if ipCmd != nil && mk >= 0x201 {
-			tbl := strconv.Itoa(mk - 0x200 + 200)
-			markHex := fmt.Sprintf("0x%x", mk)
-			_ = ipCmd("rule", "del", "priority", "241", "from", "all", "fwmark", markHex, "lookup", tbl)
-			_ = ipCmd("route", "flush", "table", tbl)
-			_ = ipCmd("-6", "rule", "del", "priority", "241", "from", "all", "fwmark", markHex, "lookup", tbl)
-			_ = ipCmd("-6", "route", "flush", "table", tbl)
-		}
-	}
+	var errs []error
 	for i := len(started) - 1; i >= 0; i-- {
-		p := started[i]
-		m.logger.Logf("Stopping %s...", p)
-		if err := m.runCmd("/usr/bin/awg-quick", "down", p); err != nil {
-			m.logger.Logf("WARN: awg-quick down %s: %v", p, err)
+		if err := m.stopRuntimeProfile(started[i]); err != nil {
+			errs = append(errs, err)
 		}
 	}
+	return errors.Join(errs...)
 }
 
 func (m *TunnelManager) RestartAll() error {
@@ -1285,12 +1316,7 @@ func (m *TunnelManager) RestartAll() error {
 }
 
 func (m *TunnelManager) restartAllOp() error {
-	m.stopStartedOp()
-	err := m.startAllOp()
-	if err != nil && m.onChange != nil {
-		go m.onChange()
-	}
-	return err
+	return m.applyTunnelPlan(m.GetActiveConfig(), "", false)
 }
 
 func (m *TunnelManager) runCmd(name string, args ...string) error {
@@ -1305,9 +1331,20 @@ func (m *TunnelManager) runCmd(name string, args ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	out, err := runner(ctx, name, args...)
-	if trimmed := strings.TrimSpace(out); trimmed != "" {
-		for _, line := range strings.Split(trimmed, "\n") {
-			m.logger.Logf("%s: %s", filepath.Base(name), line)
+	if filepath.Base(name) != "awg-quick" {
+		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+			if line != "" {
+				m.logger.Logf("%s: %s", filepath.Base(name), line)
+			}
+		}
+	} else if err != nil {
+		// awg-quick echoes hooks and can repeat malformed keys. Report known
+		// error classes without publishing raw profile fragments to status.
+		for _, symptom := range []string{"Key is not the correct length", "Unable to resolve endpoint", "RTNETLINK answers: File exists", "RTNETLINK answers: Network is unreachable", "Cannot find device", "Operation not permitted", "Configuration parsing error", "Address already in use"} {
+			if strings.Contains(strings.ToLower(out), strings.ToLower(symptom)) {
+				err = fmt.Errorf("%s: %w", symptom, err)
+				break
+			}
 		}
 	}
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -1321,10 +1358,7 @@ func defaultRunCmdFn(ctx context.Context, name string, args ...string) (string, 
 	// amneziawg-go daemons inheriting stdout/stderr do not block cmd.Run().
 	logFile, err := os.CreateTemp("", "awg-cmd-*.log")
 	if err != nil {
-		cmd := exec.CommandContext(ctx, name, args...)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		return "", cmd.Run()
+		return "", fmt.Errorf("create private command log: %w", err)
 	}
 	logPath := logFile.Name()
 	defer os.Remove(logPath)
@@ -1461,10 +1495,14 @@ func (m *TunnelManager) ActiveDNSServers() []string {
 	return out
 }
 
-func (m *TunnelManager) AllNonDefaultAllowedIPs() map[string][]string {
-	cfgs, err := m.ListConfigs()
+func (m *TunnelManager) AllNonDefaultAllowedIPs() (map[string][]string, error) {
+	if !m.opMu.TryLock() {
+		return nil, errors.New("tunnel configuration is being applied; AllowedIPs snapshot deferred")
+	}
+	defer m.opMu.Unlock()
+	cfgs, err := m.listConfigs(true)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	out := map[string][]string{}
 	for _, c := range cfgs {
@@ -1484,7 +1522,7 @@ func (m *TunnelManager) AllNonDefaultAllowedIPs() map[string][]string {
 			out[c.Interface] = cidrs
 		}
 	}
-	return out
+	return out, nil
 }
 
 // AllEndpoints returns cached WireGuard peer Endpoint strings across all configured tunnels.

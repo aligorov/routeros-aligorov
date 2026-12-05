@@ -28,7 +28,12 @@
   /interface/veth/add name=AmneziaWGRoS address="192.168.253.2/30,fd00:192:168:253::2/64" gateway=192.168.253.1 gateway6=fd00:192:168:253::1
   :put "+ veth AmneziaWGRoS (192.168.253.2/30 + fd00:192:168:253::2/64)"
 } else={
-  /interface/veth/set [find name="AmneziaWGRoS"] address="192.168.253.2/30,fd00:192:168:253::2/64" gateway=192.168.253.1 gateway6=fd00:192:168:253::1
+  :local veth [/interface/veth/find name="AmneziaWGRoS"]
+  :if ([:len $veth] != 1) do={ :error "Ambiguous AmneziaWGRoS veth" }
+  :local addresses [:tostr [/interface/veth/get $veth address]]
+  :if ([:typeof [:find $addresses "192.168.253.2/30"]] != "num" || [:typeof [:find $addresses "fd00:192:168:253::2/64"]] != "num" || [/interface/veth/get $veth gateway] != 192.168.253.1 || [/interface/veth/get $veth gateway6] != fd00:192:168:253::1) do={
+    :error "Existing AmneziaWGRoS veth differs from the explicit setup. Use WebUI Provision with the running container address."
+  }
 }
 :if ([:len [/ip/address/find address="192.168.253.1/30"]] = 0) do={
   /ip/address/add address=192.168.253.1/30 interface=AmneziaWGRoS
@@ -52,8 +57,18 @@
   :put "+ AmneziaWGRoS -> InAccept"
 }
 
-# --- 3. fasttrack не должен съедать маркированный трафик ---
-:do { /ip firewall filter set [find where action=fasttrack-connection] connection-mark=no-mark } on-error={}
+# --- 3. исключаем маркированный трафик из FastTrack ---
+/ip firewall filter
+:foreach id in=[find where action=fasttrack-connection and disabled=no] do={
+  :local mark [get $id connection-mark]
+  :if ([:len $mark] = 0) do={
+    set $id connection-mark=no-mark
+  } else={
+    :if ($mark = "AmneziaWGRoS" || ([:pick $mark 0 1] = "!" && $mark != "!AmneziaWGRoS")) do={
+      :error "FastTrack rule includes AmneziaWGRoS connection mark"
+    }
+  }
+}
 
 # --- 4. Таблица маршрутизации + маршруты (default -> контейнер + blackhole-страховка, dual-stack) ---
 :if ([:len [/routing/table/find name="AmneziaWGRoS"]] = 0) do={
@@ -63,15 +78,19 @@
 /ip route
 :if ([:len [find comment="AmneziaWGRoS_default"]] = 0) do={
   add dst-address=0.0.0.0/0 gateway=192.168.253.2 routing-table=AmneziaWGRoS comment="AmneziaWGRoS_default"
+  :put "+ default -> 192.168.253.2 в таблицу AmneziaWGRoS"
+}
+:if ([:len [find comment="AmneziaWGRoS_bh" routing-table=AmneziaWGRoS]] = 0) do={
   add blackhole dst-address=0.0.0.0/0 distance=254 routing-table=AmneziaWGRoS comment="AmneziaWGRoS_bh"
-  :put "+ default -> 192.168.253.2 в таблицу AmneziaWGRoS (+blackhole fallback)"
 }
 :do {
   /ipv6/route
   :if ([:len [find comment="AmneziaWGRoS_default"]] = 0) do={
     add dst-address=::/0 gateway=fd00:192:168:253::2 routing-table=AmneziaWGRoS comment="AmneziaWGRoS_default"
+    :put "+ IPv6 default -> fd00:192:168:253::2 в таблицу AmneziaWGRoS"
+  }
+  :if ([:len [find comment="AmneziaWGRoS_bh" routing-table=AmneziaWGRoS]] = 0) do={
     add blackhole dst-address=::/0 distance=254 routing-table=AmneziaWGRoS comment="AmneziaWGRoS_bh"
-    :put "+ IPv6 default -> fd00:192:168:253::2 в таблицу AmneziaWGRoS (+blackhole fallback)"
   }
 } on-error={}
 
@@ -109,11 +128,22 @@
 
 # --- 8. Заготовка Netwatch failover на health-зонд :8081 (отключена по умолчанию) ---
 /tool netwatch
-:if ([:len [find comment="AWG_Health"]] = 0) do={
-  add type=http-get host=192.168.253.2 port=8081 interval=15s disabled=yes comment="AWG_Health" \
-    down-script="/ip route disable [find comment=\"AmneziaWGRoS_default\"]" \
-    up-script="/ip route enable [find comment=\"AmneziaWGRoS_default\"]"
+:local downAction "/ip route disable [find comment=\"AmneziaWGRoS_default\" routing-table=\"AmneziaWGRoS\"]; /ipv6 route disable [find comment=\"AmneziaWGRoS_default\" routing-table=\"AmneziaWGRoS\"]"
+:local upAction "/ip route enable [find comment=\"AmneziaWGRoS_default\" routing-table=\"AmneziaWGRoS\"]; /ipv6 route enable [find comment=\"AmneziaWGRoS_default\" routing-table=\"AmneziaWGRoS\"]"
+:local probes [find comment="AWG_Health"]
+:if ([:len $probes] = 0) do={
+  add type=http-get host=192.168.253.2 port=8081 interval=15s disabled=yes comment="AWG_Health" down-script=$downAction up-script=$upAction
   :put "+ netwatch AWG_Health (disabled=yes, включите после запуска туннеля)"
+} else={
+  :if ([:len $probes] = 1) do={
+    :local id [:pick $probes 0]
+    :local legacyDown "/ip route disable [find comment=\"AmneziaWGRoS_default\"]"
+    :local legacyUp "/ip route enable [find comment=\"AmneziaWGRoS_default\"]"
+    :if ([get $id type] = "http-get" && [get $id port] = 8081 && [get $id down-script] = $legacyDown && [get $id up-script] = $legacyUp) do={
+      set $id down-script=$downAction up-script=$upAction
+      :put "+ netwatch AWG_Health обновляет IPv4 и IPv6 маршруты"
+    }
+  }
 }
 
 :put "==="

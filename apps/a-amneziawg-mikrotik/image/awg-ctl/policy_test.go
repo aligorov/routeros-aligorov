@@ -154,6 +154,8 @@ func TestPolicyMatchingAndBatchScript(t *testing.T) {
 	gs := NewGeoStore(dir, logger)
 	mgr := NewTunnelManager(dir, filepath.Join(dir, "run"), "veth0", true, true, logger)
 	pe := NewPolicyEngine(dir, st, gs, mgr, logger)
+	pe.listIPRulesFn = func(string) (string, error) { return "", nil }
+	pe.ipv6PolicyFn = func() bool { return false }
 
 	var recordedBatches []string
 	var recordedCmds []string
@@ -198,7 +200,7 @@ DROP,8.8.8.8
 
 	// Build batch script explicitly with awg0 UP and learned /32
 	learned := map[netip.Addr]learnedEntry{
-		netip.MustParseAddr("77.88.8.8"): {Action: ActionDirect, Domain: "yandex.ru", Rule: "domain:yandex.ru", Target: "via:172.18.0.1"},
+		netip.MustParseAddr("77.88.8.8"): {Action: ActionDirect, Domain: "yandex.ru", Rule: "domain:yandex.ru"},
 	}
 	script, staticCnt := pe.BuildBatchScript(
 		"veth0", "172.18.0.1", "awg0", ActionProxy, true,
@@ -226,7 +228,7 @@ DROP,8.8.8.8
 	recordedBatches = nil
 	pe.RecordResolvedIPs("yandex.ru", ActionDirect, "domain:yandex.ru", []netip.Addr{netip.MustParseAddr("5.255.255.77")})
 	pe.RecordResolvedIPs("yandex.ru", ActionDirect, "domain:yandex.ru", []netip.Addr{netip.MustParseAddr("5.255.255.77")})
-	if len(recordedBatches) != 1 || !strings.Contains(recordedBatches[0], "route replace 5.255.255.77/32 via 172.18.0.1 dev veth0 table 210") {
+	if len(recordedBatches) != 1 || !strings.Contains(recordedBatches[0], "route replace 5.255.255.77/32 via 172.18.0.1 dev veth0 table 211") {
 		t.Fatalf("unexpected dynamic batches: %#v", recordedBatches)
 	}
 	if len(recordedCmds) == 0 {
@@ -385,6 +387,8 @@ func TestRunIPBatchLargeTableSafeFlushAndDiffSync(t *testing.T) {
 	gs := NewGeoStore(dir, NewRingLogger(20))
 	mgr := NewTunnelManager(dir, filepath.Join(dir, "run"), "veth0", true, true, NewRingLogger(20))
 	pe := NewPolicyEngine(dir, st, gs, mgr, NewRingLogger(20))
+	pe.listIPRulesFn = func(string) (string, error) { return "", nil }
+	pe.ipv6PolicyFn = func() bool { return false }
 
 	var rulesTxt strings.Builder
 	for i := 0; i < 300; i++ {
@@ -409,7 +413,11 @@ func TestRunIPBatchLargeTableSafeFlushAndDiffSync(t *testing.T) {
 		t.Fatalf("first apply should send full script, got %d batches", len(appliedBatches))
 	}
 
-	// Switch tunnel awg0 -> awg1 and re-apply
+	// Stage the other table once before applying incremental updates.
+	if err := pe.ApplyRouting(); err != nil {
+		t.Fatalf("populate alternate policy table: %v", err)
+	}
+	// Switch tunnel awg0 -> awg1 and re-apply.
 	appliedBatches = nil
 	curTun = "awg1"
 	if err := pe.ApplyRouting(); err != nil {

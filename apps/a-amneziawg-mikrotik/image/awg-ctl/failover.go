@@ -83,6 +83,8 @@ type FailoverMonitor struct {
 }
 
 func (f *FailoverMonitor) SetSubscriptionManager(sm *SubscriptionManager) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.subMgr = sm
 }
 
@@ -235,7 +237,7 @@ func (f *FailoverMonitor) SwitchTo(target string, reason string) error {
 	var currentPrimary string
 	var enabled []ConfigMeta
 	for _, c := range cfgs {
-		if c.Primary || c.Selected {
+		if c.Primary || (currentPrimary == "" && c.Selected) {
 			currentPrimary = c.Name
 		}
 		if c.Enabled {
@@ -480,7 +482,7 @@ func (f *FailoverMonitor) CheckNow(forceProbe bool) FailoverStatus {
 			h.ProbeMethod = method
 			var probeOK *bool
 			var probeErr error
-			if allowProbe && (f.probeFn != nil || f.pingFn != nil) {
+			if (allowProbe || (h.Primary && st.ROSMode == ROSModeBGP && st.FailoverMode == "off")) && (f.probeFn != nil || f.pingFn != nil) {
 				mark := 0
 				if f.markFn != nil {
 					mark = f.markFn(c.Interface)

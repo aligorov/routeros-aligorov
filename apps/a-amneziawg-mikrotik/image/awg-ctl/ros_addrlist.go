@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
@@ -40,11 +41,14 @@ type DynIPStore struct {
 	path   string
 	logger *RingLogger
 
-	mu        sync.Mutex
-	entries   map[string]DynEntry
-	dirty     bool
-	saveTimer *time.Timer
-	closed    bool
+	mu           sync.Mutex
+	entries      map[string]DynEntry
+	appliedUntil map[string]time.Time
+	dirty        bool
+	saveTimer    *time.Timer
+	expiryTimer  *time.Timer
+	onExpiry     func()
+	closed       bool
 }
 
 func NewDynIPStore(path string, logger *RingLogger) *DynIPStore {
@@ -150,6 +154,10 @@ func (s *DynIPStore) Close() {
 		s.saveTimer.Stop()
 		s.saveTimer = nil
 	}
+	if s.expiryTimer != nil {
+		s.expiryTimer.Stop()
+		s.expiryTimer = nil
+	}
 	if s.dirty {
 		_ = s.saveLocked()
 	}
@@ -163,6 +171,8 @@ func (s *DynIPStore) Clear() {
 		return
 	}
 	s.entries = make(map[string]DynEntry)
+	s.appliedUntil = nil
+	s.scheduleExpiryLocked()
 	_ = s.saveLocked()
 }
 
@@ -178,18 +188,32 @@ func (s *DynIPStore) Reload() {
 	}
 	s.dirty = false
 	s.entries = make(map[string]DynEntry)
+	s.appliedUntil = nil
 	s.load()
+	s.scheduleExpiryLocked()
 	s.mu.Unlock()
 }
 
-// Record stores or refreshes resolved IPv4 addresses and returns those that are new,
-// changed rule, or past half their TTL (so RouterOS RAM timeouts stay fresh).
 func (s *DynIPStore) Record(ips []netip.Addr, domain, rule string, ttl time.Duration) (toPush []netip.Addr, storeChanged bool) {
 	if ttl <= 0 {
 		ttl = 12 * time.Hour
 	}
+	observations := make([]DNSAddress, 0, len(ips))
+	for _, addr := range ips {
+		observations = append(observations, DNSAddress{Addr: addr, ExpiresAt: time.Now().Add(ttl)})
+	}
+	desired, storeChanged := s.recordObservations(observations, domain, rule, ttl)
+	for addr := range desired {
+		toPush = append(toPush, addr)
+	}
+	return toPush, storeChanged
+}
+
+// recordObservations preserves DNS expiry. A RouterOS failure does not acknowledge the lease.
+func (s *DynIPStore) recordObservations(observations []DNSAddress, domain, rule string, ttl time.Duration) (map[netip.Addr]DynEntry, bool) {
 	now := time.Now().UTC()
-	exp := now.Add(ttl)
+	toPush := make(map[netip.Addr]DynEntry)
+	storeChanged := false
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -197,21 +221,21 @@ func (s *DynIPStore) Record(ips []netip.Addr, domain, rule string, ttl time.Dura
 	for k, e := range s.entries {
 		if !e.ExpiresAt.IsZero() && now.After(e.ExpiresAt) {
 			delete(s.entries, k)
+			delete(s.appliedUntil, k)
 			s.dirty = true
 			storeChanged = true
 		}
 	}
 
-	for _, addr := range ips {
-		if !isSyncableIPv4Addr(addr) {
+	for _, item := range observations {
+		addr := item.Addr
+		exp := earlierDNSExpiry(item.ExpiresAt, now.Add(ttl))
+		if !isSyncableIPv4Addr(addr) || !exp.After(now) {
 			continue
 		}
 		key := addr.String()
 		cur, exists := s.entries[key]
-		needsPush := !exists || cur.Rule != rule || cur.Domain != domain
-		if !needsPush && !cur.ExpiresAt.IsZero() && cur.ExpiresAt.Sub(now) < ttl/2 {
-			needsPush = true
-		}
+		changedRule := !exists || cur.Rule != rule || cur.Domain != domain
 
 		if !exists {
 			if len(s.entries) >= maxDynStoreEntries {
@@ -219,22 +243,100 @@ func (s *DynIPStore) Record(ips []netip.Addr, domain, rule string, ttl time.Dura
 			}
 			storeChanged = true
 		}
-		if needsPush {
-			toPush = append(toPush, addr)
-			s.entries[key] = DynEntry{
+		if changedRule || exp.Sub(cur.ExpiresAt).Abs() >= time.Second {
+			cur = DynEntry{
 				Domain:    domain,
 				Rule:      rule,
 				ExpiresAt: exp,
 				UpdatedAt: now,
 			}
+			s.entries[key] = cur
 			storeChanged = true
+		}
+		if changedRule {
+			delete(s.appliedUntil, key)
+		}
+		applied := s.appliedUntil[key]
+		if applied.Before(now.Add(exp.Sub(now)/2)) || applied.After(exp.Add(time.Second)) {
+			toPush[addr] = cur
 		}
 	}
 
 	if storeChanged || s.dirty {
 		s.scheduleSaveLocked()
 	}
+	if storeChanged {
+		s.scheduleExpiryLocked()
+	}
 	return toPush, storeChanged
+}
+
+func (s *DynIPStore) setExpiryHandler(onExpiry func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onExpiry = onExpiry
+	s.scheduleExpiryLocked()
+}
+
+func (s *DynIPStore) scheduleExpiryLocked() {
+	if s.expiryTimer != nil {
+		s.expiryTimer.Stop()
+		s.expiryTimer = nil
+	}
+	if s.closed || s.onExpiry == nil {
+		return
+	}
+	var next time.Time
+	for _, entry := range s.entries {
+		next = earlierDNSExpiry(next, entry.ExpiresAt)
+	}
+	if !next.IsZero() {
+		s.expiryTimer = time.AfterFunc(time.Until(next), s.expireObservations)
+	}
+}
+
+func (s *DynIPStore) expireObservations() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	pruned := false
+	for addr, entry := range s.entries {
+		if !entry.ExpiresAt.IsZero() && !entry.ExpiresAt.After(now) {
+			delete(s.entries, addr)
+			delete(s.appliedUntil, addr)
+			pruned = true
+		}
+	}
+	if pruned {
+		s.scheduleSaveLocked()
+	}
+	s.scheduleExpiryLocked()
+	onExpiry := s.onExpiry
+	s.mu.Unlock()
+	if pruned && onExpiry != nil {
+		onExpiry()
+	}
+}
+
+func (s *DynIPStore) resetAcknowledgements() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.appliedUntil = nil
+}
+
+func (s *DynIPStore) acknowledge(addr netip.Addr, expiresAt time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := addr.String()
+	if entry, ok := s.entries[key]; ok && !expiresAt.IsZero() && !expiresAt.After(entry.ExpiresAt) {
+		if s.appliedUntil == nil {
+			s.appliedUntil = make(map[string]time.Time)
+		}
+		s.appliedUntil[key] = expiresAt
+	}
 }
 
 func (s *DynIPStore) evictOldestLocked() {
@@ -248,6 +350,7 @@ func (s *DynIPStore) evictOldestLocked() {
 	}
 	if oldestKey != "" {
 		delete(s.entries, oldestKey)
+		delete(s.appliedUntil, oldestKey)
 	}
 }
 
@@ -261,6 +364,7 @@ func (s *DynIPStore) Snapshot() map[netip.Addr]DynEntry {
 	for k, v := range s.entries {
 		if !v.ExpiresAt.IsZero() && now.After(v.ExpiresAt) {
 			delete(s.entries, k)
+			delete(s.appliedUntil, k)
 			pruned = true
 			continue
 		}
@@ -284,6 +388,7 @@ func (s *DynIPStore) Revalidate(fn func(domain string, ip netip.Addr) (keep bool
 	for k, v := range s.entries {
 		if !v.ExpiresAt.IsZero() && now.After(v.ExpiresAt) {
 			delete(s.entries, k)
+			delete(s.appliedUntil, k)
 			removed++
 			changed = true
 			continue
@@ -291,6 +396,7 @@ func (s *DynIPStore) Revalidate(fn func(domain string, ip netip.Addr) (keep bool
 		addr, err := netip.ParseAddr(k)
 		if err != nil || !isSyncableIPv4Addr(addr) {
 			delete(s.entries, k)
+			delete(s.appliedUntil, k)
 			removed++
 			changed = true
 			continue
@@ -299,6 +405,7 @@ func (s *DynIPStore) Revalidate(fn func(domain string, ip netip.Addr) (keep bool
 			keep, newRule := fn(v.Domain, addr)
 			if !keep {
 				delete(s.entries, k)
+				delete(s.appliedUntil, k)
 				removed++
 				changed = true
 				continue
@@ -306,6 +413,7 @@ func (s *DynIPStore) Revalidate(fn func(domain string, ip netip.Addr) (keep bool
 			if newRule != "" && newRule != v.Rule {
 				v.Rule = newRule
 				s.entries[k] = v
+				delete(s.appliedUntil, k)
 				changed = true
 			}
 		}
@@ -449,7 +557,7 @@ func canUseBinAPI(conn rosConnConfig) (rosBinConfig, bool) {
 }
 
 func isBinTransportFallbackErr(err error) bool {
-	if err == nil {
+	if err == nil || isROSBinOutcomeUnknown(err) {
 		return false
 	}
 	var trap *rosBinTrapError
@@ -461,13 +569,15 @@ func isBinTransportFallbackErr(err error) bool {
 
 func (c *ROSClient) listAddressList(ctx context.Context, conn rosConnConfig, bin *ROSBinClient, listName string) ([]addrListRow, string, error) {
 	if binCfg, ok := canUseBinAPI(conn); ok && bin != nil {
+		readCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		rawRows, err := bin.Exec(
-			ctx,
+			readCtx,
 			binCfg,
 			"/ip/firewall/address-list/print",
 			"?list="+listName,
 			"=.proplist=.id,list,address,comment,timeout,dynamic,disabled",
 		)
+		cancel()
 		if err == nil {
 			out := make([]addrListRow, 0, len(rawRows))
 			for _, r := range rawRows {
@@ -494,7 +604,8 @@ func (c *ROSClient) listAddressList(ctx context.Context, conn rosConnConfig, bin
 	if conn.baseURL == "" {
 		return nil, "", errors.New("RouterOS REST URL is not configured")
 	}
-	rawRows, err := c.listResources(
+	rawRows, err := c.listResourcesWithContext(
+		ctx,
 		conn,
 		"/ip/firewall/address-list",
 		[]string{".id", "list", "address", "comment", "timeout", "dynamic", "disabled"},
@@ -560,7 +671,8 @@ func (c *ROSClient) findSingleAddressListRow(ctx context.Context, conn rosConnCo
 	if conn.baseURL == "" {
 		return nil, nil
 	}
-	rows, err := c.listResources(
+	rows, err := c.listResourcesWithContext(
+		ctx,
 		conn,
 		"/ip/firewall/address-list",
 		[]string{".id", "list", "address", "comment", "timeout", "dynamic", "disabled"},
@@ -604,20 +716,8 @@ func (c *ROSClient) upsertAddressListEntry(ctx context.Context, conn rosConnConf
 			return "binapi", false, nil
 		}
 		if isROSAlreadyExistsErr(err) {
-			existing, fErr := c.findSingleAddressListRow(ctx, conn, bin, listName, addrKey, true)
-			if fErr == nil && existing != nil {
-				if !isManagedROSComment(existing.Comment) {
-					// Preserve user's manual address-list entry untouched; report if disabled so sync doesn't mark it active.
-					return "binapi", existing.Disabled, nil
-				}
-				if existing.ID != "" {
-					if uErr := c.updateAddressListEntry(ctx, conn, bin, existing.ID, comment, timeout, true); uErr == nil {
-						return "binapi", false, nil
-					}
-				}
-				return "binapi", false, nil
-			}
-			return "binapi", false, nil
+			blocked, err := c.resolveExistingAddressListEntry(ctx, conn, bin, listName, addrKey, comment, timeout, true)
+			return "binapi", blocked, err
 		}
 		if !isBinTransportFallbackErr(err) || conn.baseURL == "" {
 			return "binapi", false, err
@@ -635,25 +735,42 @@ func (c *ROSClient) upsertAddressListEntry(ctx context.Context, conn rosConnConf
 	if timeout != "" {
 		payload["timeout"] = timeout
 	}
-	_, status, err := c.doWithConn(conn, http.MethodPut, "/ip/firewall/address-list", payload)
+	_, status, err := c.doWithConnContext(ctx, conn, http.MethodPut, "/ip/firewall/address-list", payload)
 	if err == nil {
 		return "rest", false, nil
 	}
 	if status == http.StatusBadRequest && isROSAlreadyExistsErr(err) {
-		existing, fErr := c.findSingleAddressListRow(ctx, conn, nil, listName, addrKey, false)
-		if fErr == nil && existing != nil {
-			if !isManagedROSComment(existing.Comment) {
-				return "rest", existing.Disabled, nil
-			}
-			if existing.ID != "" {
-				if uErr := c.updateAddressListEntry(ctx, conn, nil, existing.ID, comment, timeout, false); uErr == nil {
-					return "rest", false, nil
-				}
-			}
-		}
-		return "rest", false, nil
+		blocked, err := c.resolveExistingAddressListEntry(ctx, conn, nil, listName, addrKey, comment, timeout, false)
+		return "rest", blocked, err
 	}
 	return "rest", false, err
+}
+
+func (c *ROSClient) resolveExistingAddressListEntry(ctx context.Context, conn rosConnConfig, bin *ROSBinClient, listName, addrKey, comment, timeout string, viaBinary bool) (bool, error) {
+	existing, err := c.findSingleAddressListRow(ctx, conn, bin, listName, addrKey, viaBinary)
+	if err != nil {
+		return false, fmt.Errorf("read existing address-list entry: %w", err)
+	}
+	if existing == nil || existing.ID == "" {
+		return false, errors.New("address-list add reported a duplicate but its row could not be identified")
+	}
+	if !isManagedROSComment(existing.Comment) {
+		if !existing.Disabled && existing.Dynamic && strings.HasPrefix(comment, rosDynCommentPrefix) {
+			current, currentOK := parseROSDuration(existing.Timeout)
+			requested, requestedOK := parseROSDuration(timeout)
+			if !currentOK || (requestedOK && current+time.Second < requested) {
+				return false, errors.New("manual or native RouterOS address-list entry expires before the requested lease")
+			}
+		}
+		return existing.Disabled, nil
+	}
+	if !existing.Disabled && strings.HasPrefix(existing.Comment, rosStaticComment) && strings.HasPrefix(comment, rosDynCommentPrefix) {
+		return false, nil
+	}
+	if err := c.updateAddressListEntry(ctx, conn, bin, existing.ID, comment, timeout, viaBinary); err != nil {
+		return false, fmt.Errorf("update existing address-list entry: %w", err)
+	}
+	return false, nil
 }
 
 func (c *ROSClient) updateAddressListEntry(ctx context.Context, conn rosConnConfig, bin *ROSBinClient, id, comment, timeout string, preferBin bool) error {
@@ -684,7 +801,7 @@ func (c *ROSClient) updateAddressListEntry(ctx context.Context, conn rosConnConf
 	if timeout != "" {
 		patch["timeout"] = timeout
 	}
-	_, _, err := c.doWithConn(conn, http.MethodPatch, "/ip/firewall/address-list/"+id, patch)
+	_, _, err := c.doWithConnContext(ctx, conn, http.MethodPatch, "/ip/firewall/address-list/"+id, patch)
 	return err
 }
 
@@ -698,7 +815,7 @@ func (c *ROSClient) removeAddressListEntry(ctx context.Context, conn rosConnConf
 	if conn.baseURL == "" {
 		return errors.New("RouterOS REST URL is not configured")
 	}
-	_, _, err := c.doWithConn(conn, http.MethodDelete, "/ip/firewall/address-list/"+id, nil)
+	_, _, err := c.doWithConnContext(ctx, conn, http.MethodDelete, "/ip/firewall/address-list/"+id, nil)
 	return err
 }
 
@@ -711,17 +828,22 @@ func shouldRefreshTimeout(curTimeoutStr string, targetTTL time.Duration, hasDyna
 	}
 	rem, ok := parseROSDuration(curTimeoutStr)
 	if !ok {
-		return false
+		return true
 	}
-	return rem < targetTTL/2
+	return rem < targetTTL/2 || rem > targetTTL+time.Second
+}
+
+func formatROSLease(ttl time.Duration) string {
+	return fmt.Sprintf("%ds", max(1, (ttl+time.Second-1)/time.Second))
 }
 
 type addrListDesired struct {
-	Key     string
-	Comment string
-	Timeout string
-	TTL     time.Duration
-	IsDyn   bool
+	Key       string
+	Comment   string
+	Timeout   string
+	TTL       time.Duration
+	IsDyn     bool
+	ExpiresAt time.Time
 }
 
 type addrListPlan struct {
@@ -789,24 +911,24 @@ func (c *ROSClient) buildDesiredAddressList(conn rosConnConfig, mgr *TunnelManag
 				return pol.RevalidateDynamicHostIP(domain, ip, exclude...)
 			})
 		}
-		dynTimeoutStr := normalizeROSDynamicTimeout(conn.dynamicTimeout)
-		dynTTL, ok := parseROSDuration(dynTimeoutStr)
-		if !ok {
-			dynTimeoutStr = "12:00:00"
-			dynTTL = 12 * time.Hour
-		}
 		snap := dynStore.Snapshot()
+		now := time.Now()
 		for addr, entry := range snap {
 			key := addr.String()
 			if _, exists := planOut.desired[key]; exists {
 				continue
 			}
+			remaining := entry.ExpiresAt.Sub(now)
+			if remaining <= 0 {
+				continue
+			}
 			planOut.desired[key] = addrListDesired{
-				Key:     key,
-				Comment: formatDynComment(entry.Domain, entry.Rule),
-				Timeout: dynTimeoutStr,
-				TTL:     dynTTL,
-				IsDyn:   true,
+				Key:       key,
+				Comment:   formatDynComment(entry.Domain, entry.Rule),
+				Timeout:   formatROSLease(remaining),
+				TTL:       remaining,
+				IsDyn:     true,
+				ExpiresAt: entry.ExpiresAt,
 			}
 			planOut.dynCount++
 		}
@@ -815,7 +937,7 @@ func (c *ROSClient) buildDesiredAddressList(conn rosConnConfig, mgr *TunnelManag
 	return planOut
 }
 
-func (c *ROSClient) syncPolicyAddressListWithConn(conn rosConnConfig, mgr *TunnelManager) (addrListSyncResult, error) {
+func (c *ROSClient) syncPolicyAddressListWithConn(parent context.Context, conn rosConnConfig, mgr *TunnelManager) (addrListSyncResult, error) {
 	listName := strings.TrimSpace(conn.addrList)
 	if listName == "" {
 		listName = "AmneziaWGRoS"
@@ -831,17 +953,56 @@ func (c *ROSClient) syncPolicyAddressListWithConn(conn rosConnConfig, mgr *Tunne
 	}
 
 	syncTimeout := max(30*time.Second, min(5*time.Minute, 15*time.Second+time.Duration(len(desired))*30*time.Millisecond))
-	ctx, cancel := context.WithTimeout(context.Background(), syncTimeout)
+	ctx, cancel := context.WithTimeout(parent, syncTimeout)
 	defer cancel()
 
 	existing, transport, err := c.listAddressList(ctx, conn, c.binSync, listName)
 	res.transport = transport
 	if err != nil {
-		return res, err
+		return res, fmt.Errorf("read address-list via %s: %w", transport, err)
+	}
+	if transport == "rest" {
+		conn.useBinAPI = false
 	}
 
 	manualCovered := make(map[string]bool)
 	kept := make(map[string]addrListDesired)
+	var obsolete []string
+	c.mu.Lock()
+	dynStore := c.dynStore
+	c.mu.Unlock()
+	acknowledge := func(want addrListDesired, expiry time.Time) {
+		if dynStore != nil && want.IsDyn && expiry.After(time.Now()) {
+			if addr, err := netip.ParseAddr(want.Key); err == nil {
+				dynStore.acknowledge(addr, expiry)
+			}
+		}
+	}
+	confirm := func(key string, want addrListDesired, expiry time.Time) {
+		kept[key] = want
+		if want.IsDyn {
+			res.dynSynced++
+			acknowledge(want, expiry)
+		} else {
+			res.staticSynced++
+		}
+	}
+	snapshotTime := time.Now()
+	for _, row := range existing {
+		key := normalizeAddrListKey(row.Address)
+		want, requested := desired[key]
+		if !requested || row.Disabled || isManagedROSComment(row.Comment) || manualCovered[key] {
+			continue
+		}
+		manualCovered[key] = true
+		if !want.IsDyn {
+			res.staticManualCovered++
+		} else if !row.Dynamic {
+			acknowledge(want, want.ExpiresAt)
+		} else if ttl, ok := parseROSDuration(row.Timeout); ok {
+			acknowledge(want, earlierDNSExpiry(want.ExpiresAt, snapshotTime.Add(ttl)))
+		}
+	}
 
 	for _, row := range existing {
 		key := normalizeAddrListKey(row.Address)
@@ -849,39 +1010,41 @@ func (c *ROSClient) syncPolicyAddressListWithConn(conn rosConnConfig, mgr *Tunne
 			continue
 		}
 		if !isManagedROSComment(row.Comment) {
-			if !row.Disabled {
-				if want, isDes := desired[key]; isDes && !manualCovered[key] && !want.IsDyn {
-					res.staticManualCovered++
-				}
-				manualCovered[key] = true
-			}
 			continue
 		}
 
 		want, ok := desired[key]
+		if want.IsDyn {
+			want.TTL = time.Until(want.ExpiresAt)
+			ok = ok && want.TTL > 0
+			want.Timeout = formatROSLease(want.TTL)
+		}
 		if ok && !manualCovered[key] {
 			if _, alreadyKept := kept[key]; !alreadyKept {
 				needsUpdate := row.Disabled || row.Comment != want.Comment || shouldRefreshTimeout(row.Timeout, want.TTL, row.Dynamic)
 				if !needsUpdate {
-					kept[key] = want
+					expiry := want.ExpiresAt
+					if ttl, ok := parseROSDuration(row.Timeout); ok {
+						expiry = earlierDNSExpiry(expiry, snapshotTime.Add(ttl))
+					}
+					confirm(key, want, expiry)
 					continue
 				}
-				if row.ID != "" {
-					if uErr := c.updateAddressListEntry(ctx, conn, c.binSync, row.ID, want.Comment, want.Timeout, transport == "binapi"); uErr == nil {
-						kept[key] = want
-						continue
-					} else if !isROSAlreadyExistsErr(uErr) {
-						return res, uErr
-					}
+				if row.ID == "" {
+					return res, errors.New("managed address-list row has no RouterOS ID")
 				}
+				if err := c.updateAddressListEntry(ctx, conn, c.binSync, row.ID, want.Comment, want.Timeout, transport == "binapi"); err != nil {
+					return res, fmt.Errorf("update managed address-list row %s: %w", row.ID, err)
+				}
+				confirm(key, want, want.ExpiresAt)
+				continue
 			}
 		}
 
-		if row.ID != "" {
-			if dErr := c.removeAddressListEntry(ctx, conn, c.binSync, row.ID); dErr != nil {
-				return res, dErr
-			}
+		if row.ID == "" {
+			return res, errors.New("obsolete managed address-list row has no RouterOS ID")
 		}
+		obsolete = append(obsolete, row.ID)
 	}
 
 	keys := make([]string, 0, len(desired))
@@ -898,6 +1061,13 @@ func (c *ROSClient) syncPolicyAddressListWithConn(conn rosConnConfig, mgr *Tunne
 			continue
 		}
 		want := desired[key]
+		if want.IsDyn {
+			want.TTL = time.Until(want.ExpiresAt)
+			if want.TTL <= 0 {
+				continue
+			}
+			want.Timeout = formatROSLease(want.TTL)
+		}
 		usedTr, blockedDisabled, uErr := c.upsertAddressListEntry(ctx, conn, c.binSync, listName, want.Key, want.Comment, want.Timeout)
 		if uErr != nil {
 			return res, uErr
@@ -905,33 +1075,34 @@ func (c *ROSClient) syncPolicyAddressListWithConn(conn rosConnConfig, mgr *Tunne
 		if usedTr != "" {
 			transport = usedTr
 			res.transport = usedTr
+			if usedTr == "rest" {
+				conn.useBinAPI = false
+			}
 		}
 		if blockedDisabled {
 			res.disabledConflicts++
 			continue
 		}
-		kept[key] = want
+		confirm(key, want, want.ExpiresAt)
 	}
 
-	for _, w := range kept {
-		if w.IsDyn {
-			res.dynSynced++
-		} else {
-			res.staticSynced++
+	for _, id := range obsolete {
+		if err := c.removeAddressListEntry(ctx, conn, c.binSync, id); err != nil {
+			return res, fmt.Errorf("remove obsolete managed address-list row %s: %w", id, err)
 		}
 	}
 	return res, nil
 }
 
-// EnsureDynamicIPs records resolved IPv4 addresses for an explicit PROXY domain rule and pushes
-// any new or expiring IPs to RouterOS immediately using a lock-free fast path so DNS does not stall.
 func (c *ROSClient) EnsureDynamicIPs(domain, matchedRule string, ips []netip.Addr) {
-	c.ensureDynamicIPs(domain, matchedRule, ips, true)
+	ctx, cancel := context.WithTimeout(context.Background(), livePushTimeout)
+	defer cancel()
+	_ = c.ensureDNSObservations(ctx, domain, matchedRule, legacyDNSObservations(ips), true)
 }
 
-func (c *ROSClient) ensureDynamicIPs(domain, matchedRule string, ips []netip.Addr, pushLiveNow bool) {
-	if c == nil || len(ips) == 0 {
-		return
+func (c *ROSClient) ensureDNSObservations(ctx context.Context, domain, matchedRule string, observations []DNSAddress, pushLiveNow bool) error {
+	if c == nil || len(observations) == 0 {
+		return nil
 	}
 	c.mu.Lock()
 	mode := c.rosMode
@@ -939,13 +1110,14 @@ func (c *ROSClient) ensureDynamicIPs(domain, matchedRule string, ips []netip.Add
 	dynStore := c.dynStore
 	dynTimeoutStr := normalizeROSDynamicTimeout(c.dynamicTimeout)
 	listName := strings.TrimSpace(c.addrList)
+	bgp := c.bgpSpeaker
 	c.mu.Unlock()
 
-	if dynStore == nil {
-		return
-	}
 	if mode != ROSModeAddressList && mode != ROSModeBGP {
-		return
+		return nil
+	}
+	if dynStore == nil {
+		return errors.New("RouterOS DNS observation store unavailable")
 	}
 	if listName == "" {
 		listName = "AmneziaWGRoS"
@@ -953,75 +1125,86 @@ func (c *ROSClient) ensureDynamicIPs(domain, matchedRule string, ips []netip.Add
 
 	dynTTL, ok := parseROSDuration(dynTimeoutStr)
 	if !ok {
-		dynTimeoutStr = "12:00:00"
 		dynTTL = 12 * time.Hour
 	}
-
-	toPush, storeChanged := dynStore.Record(ips, domain, matchedRule, dynTTL)
-
+	toPush, storeChanged := dynStore.recordObservations(observations, domain, matchedRule, dynTTL)
 	if mode == ROSModeBGP {
-		if storeChanged || len(toPush) > 0 {
+		if storeChanged {
 			c.refreshBGPDesiredPrefixes()
 		}
-		return
+		if pushLiveNow && bgp != nil {
+			return bgp.waitForDNSAnnouncements(ctx, observations)
+		}
+		return nil
 	}
-
-	if storeChanged {
-		c.mu.Lock()
-		c.status.DynSynced = dynStore.Count()
-		c.mu.Unlock()
-	}
-
-	// When invoked right before a full SyncAll reconciliation, skip single-item REST calls;
-	// SyncAll will push the consolidated diff cleanly in one pass.
 	if !pushLiveNow || len(toPush) == 0 {
-		return
+		return nil
 	}
-	conn := c.connSnapshot()
 	if !enabled {
-		return
+		return errors.New("RouterOS address-list integration unavailable")
 	}
 
 	c.liveBreakerMu.Lock()
 	brokenUntil := c.liveBreakerUntil
 	c.liveBreakerMu.Unlock()
 	if time.Now().Before(brokenUntil) {
-		return
+		return errors.New("RouterOS DNS update paused after a previous failure")
+	}
+	if !c.syncMu.TryLock() {
+		return errors.New("RouterOS reconciliation still in progress")
+	}
+	defer c.syncMu.Unlock()
+	pushCtx, cancel := context.WithTimeout(ctx, livePushTimeout)
+	defer cancel()
+	conn := c.connSnapshot()
+	if conn.mode != mode || (strings.TrimSpace(conn.addrList) != "" && conn.addrList != listName) {
+		return errors.New("RouterOS settings changed during DNS update")
 	}
 
-	comment := formatDynComment(domain, matchedRule)
-	usedTransport := ""
-	for _, addr := range toPush {
-		ctx, cancel := context.WithTimeout(context.Background(), livePushTimeout)
-		tr, _, err := c.upsertAddressListEntry(ctx, conn, c.binLive, listName, addr.String(), comment, dynTimeoutStr)
-		cancel()
+	var transport string
+	for addr, entry := range toPush {
+		if err := pushCtx.Err(); err != nil {
+			return err
+		}
+		remaining := time.Until(entry.ExpiresAt)
+		if remaining <= 0 {
+			return errors.New("DNS observation expired before RouterOS acknowledgement")
+		}
+		tr, blocked, err := c.upsertAddressListEntry(pushCtx, conn, c.binLive, listName, addr.String(), formatDynComment(domain, matchedRule), formatROSLease(remaining))
+		if blocked {
+			return errors.New("RouterOS address-list entry is disabled")
+		}
 		if err != nil {
 			c.liveBreakerMu.Lock()
 			c.liveBreakerUntil = time.Now().Add(liveBreakerCooldown)
 			c.liveBreakerMu.Unlock()
 			if c.logger != nil {
-				c.logger.Logf("WARN ROS live dynamic push (%s -> %s): %v", domain, addr, err)
+				c.logger.Logf("WARN ROS live dynamic push: %v", err)
 			}
-			return
+			return err
 		}
 		if tr != "" {
-			usedTransport = tr
+			transport = tr
 		}
+		dynStore.acknowledge(addr, entry.ExpiresAt)
 	}
-
-	if usedTransport != "" {
+	if transport != "" {
 		c.mu.Lock()
-		c.status.Transport = usedTransport
-		c.status.DynSynced = dynStore.Count()
+		c.status.Transport = transport
 		c.mu.Unlock()
 	}
+	return nil
 }
 
-// PushDynamicFromDNS checks policy eligibility and forwards resolved IPv4 answers
-// when operating in address_list or bgp RouterOS mode.
 func (c *ROSClient) PushDynamicFromDNS(domain string, ips []netip.Addr) {
-	if c == nil || len(ips) == 0 {
-		return
+	ctx, cancel := context.WithTimeout(context.Background(), livePushTimeout)
+	defer cancel()
+	_ = c.pushDNSObservations(ctx, domain, legacyDNSObservations(ips))
+}
+
+func (c *ROSClient) pushDNSObservations(ctx context.Context, domain string, observations []DNSAddress) error {
+	if c == nil || len(observations) == 0 {
+		return nil
 	}
 	c.mu.Lock()
 	mode := c.rosMode
@@ -1029,20 +1212,18 @@ func (c *ROSClient) PushDynamicFromDNS(domain string, ips []netip.Addr) {
 	mgr := c.mgr
 	disc := c.discoverer
 	c.mu.Unlock()
-
 	if (mode != ROSModeAddressList && mode != ROSModeBGP) || pol == nil {
-		return
+		return nil
 	}
 	conn := c.connSnapshot()
-	exclude := rosExcludedHostAddrs(conn, mgr)
-	okROS, rule, filtered := pol.EvaluateForRouterOS(domain, ips, exclude...)
-	if !okROS || len(filtered) == 0 {
-		return
+	rule, filtered := pol.routerOSDNSObservations(domain, observations, time.Now(), rosExcludedHostAddrs(conn, mgr)...)
+	if len(filtered) == 0 {
+		return nil
 	}
 	if disc != nil {
 		disc.RecordLiveDiscovery(domain)
 	}
-	c.EnsureDynamicIPs(domain, rule, filtered)
+	return c.ensureDNSObservations(ctx, domain, rule, filtered, true)
 }
 
 func (c *ROSClient) harvestROSDNSCache(ctx context.Context, conn rosConnConfig, mgr *TunnelManager) (matchedHosts, pushedIPs int) {
@@ -1065,86 +1246,63 @@ func (c *ROSClient) harvestROSDNSCache(ctx context.Context, conn rosConnConfig, 
 	}
 
 	qCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	rows, err := c.rosPrint(qCtx, conn, "/ip/dns/cache", []string{"name", "type", "data"})
+	rows, err := c.rosPrint(qCtx, conn, "/ip/dns/cache", []string{"name", "type", "data", "ttl"})
 	cancel()
-	if err != nil || len(rows) == 0 {
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Logf("WARN ROS DNS cache read: %v", err)
+		}
 		return 0, 0
 	}
 
-	cnames := make(map[string][]string)
-	aRecs := make(map[string][]netip.Addr)
-	hostSet := make(map[string]struct{})
-	for _, r := range rows {
-		name := normalizeDomain(strField(r, "name"))
-		if name == "" || !strings.Contains(name, ".") {
+	now := time.Now()
+	records := make(map[string][]dnsRouteRecord)
+	for _, row := range rows {
+		host := normalizeDomain(strField(row, "name"))
+		ttl, validTTL := parseROSDuration(strField(row, "ttl"))
+		if !strings.Contains(host, ".") || !validTTL || ttl <= 0 {
 			continue
 		}
-		typ := strings.ToUpper(strings.TrimSpace(strField(r, "type")))
-		data := strings.TrimSpace(strField(r, "data"))
-		if data == "" {
-			continue
-		}
-		switch typ {
-		case "A":
-			if addr, aErr := netip.ParseAddr(data); aErr == nil && isSyncableIPv4Addr(addr) {
-				aRecs[name] = append(aRecs[name], addr)
-				hostSet[name] = struct{}{}
-			}
+		data := strings.TrimSpace(strField(row, "data"))
+		record := dnsRouteRecord{expiresAt: now.Add(ttl)}
+		switch strings.ToUpper(strings.TrimSpace(strField(row, "type"))) {
+		case "A", "AAAA":
+			record.address, _ = netip.ParseAddr(data)
 		case "CNAME":
-			target := normalizeDomain(data)
-			if target != "" && target != name {
-				cnames[name] = append(cnames[name], target)
-				hostSet[name] = struct{}{}
-			}
+			record.alias = normalizeDomain(data)
 		}
-	}
-	if len(hostSet) == 0 {
-		return 0, 0
-	}
-
-	resolveCachedIPs := func(host string) []netip.Addr {
-		visited := map[string]bool{host: true}
-		queue := []string{host}
-		var out []netip.Addr
-		for depth := 0; depth < 5 && len(queue) > 0; depth++ {
-			var next []string
-			for _, cur := range queue {
-				if ips := aRecs[cur]; len(ips) > 0 {
-					out = append(out, ips...)
-				}
-				for _, cn := range cnames[cur] {
-					if !visited[cn] {
-						visited[cn] = true
-						next = append(next, cn)
-					}
-				}
-			}
-			queue = next
+		if record.address.IsValid() || record.alias != "" {
+			records[host] = append(records[host], record)
 		}
-		return out
 	}
 
 	exclude := rosExcludedHostAddrs(conn, mgr)
-	pushLive := (mode == ROSModeBGP)
-	hosts := keysSorted(hostSet)
-	for _, dom := range hosts {
-		ips := resolveCachedIPs(dom)
-		if len(ips) == 0 {
+	for _, domain := range keysSorted(records) {
+		var addresses []DNSAddress
+		for _, rrType := range []uint16{1, 28} {
+			resolved, _, _ := dnsAddressChain(records, domain, rrType)
+			addresses = append(addresses, resolved...)
+		}
+		if len(addresses) == 0 {
 			continue
 		}
-		okROS, rule, filtered := pol.EvaluateForRouterOS(dom, ips, exclude...)
-		if !okROS || len(filtered) == 0 {
+		pol.recordRecentDNSObservations(domain, addresses)
+		action, rule, target := pol.MatchDomainTarget(domain)
+		if action != ActionProxy || rule == "default" {
 			continue
 		}
-		pol.RecordRecentDNS(dom, filtered)
-		pol.RecordResolvedIPsForTarget(dom, ActionProxy, rule, "", filtered)
-		c.ensureDynamicIPs(dom, rule, filtered, pushLive)
+		_ = pol.recordDNSRoutes(ctx, domain, action, rule, target, addresses)
+		_, filtered := pol.routerOSDNSObservations(domain, addresses, now, exclude...)
+		if len(filtered) > 0 {
+			_ = c.ensureDNSObservations(ctx, domain, rule, filtered, false)
+			pushedIPs += len(filtered)
+		}
 		if disc != nil {
-			disc.RecordLiveDiscovery(dom)
+			disc.RecordLiveDiscovery(domain)
 		}
 		matchedHosts++
-		pushedIPs += len(filtered)
 	}
+
 	return matchedHosts, pushedIPs
 }
 
@@ -1167,13 +1325,17 @@ func (c *ROSClient) syncBackfillAndSeedDomains(ctx context.Context, mgr *TunnelM
 	if pol == nil || (mode != ROSModeAddressList && mode != ROSModeBGP) {
 		return
 	}
-	if resolveFn == nil && dnsFwd != nil {
-		resolveFn = dnsFwd.ResolveSeedIPv4
+	var resolveDNS func(context.Context, string) []DNSAddress
+	if resolveFn != nil {
+		resolveDNS = func(ctx context.Context, domain string) []DNSAddress {
+			return legacyDNSObservations(resolveFn(ctx, domain))
+		}
+	} else if dnsFwd != nil {
+		resolveDNS = dnsFwd.resolveSeedDNS
 	}
 
 	conn := c.connSnapshot()
 	exclude := rosExcludedHostAddrs(conn, mgr)
-	pushLiveDuringBackfill := (mode == ROSModeBGP)
 
 	// 1. Instantly backfill any matching domains recently seen on the container DNS resolver
 	//    (including domains previously routed under DIRECT / default before rule edits).
@@ -1186,8 +1348,10 @@ func (c *ROSClient) syncBackfillAndSeedDomains(ctx context.Context, mgr *TunnelM
 		if !strings.HasPrefix(bf.Rule, "geosite:") {
 			extraSeedHosts = append(extraSeedHosts, bf.Domain)
 		}
-		c.ensureDynamicIPs(bf.Domain, bf.Rule, bf.IPs, pushLiveDuringBackfill)
-		backfilledIPs += len(bf.IPs)
+		_, _, target := pol.MatchDomainTarget(bf.Domain)
+		_ = pol.recordDNSRoutes(ctx, bf.Domain, ActionProxy, bf.Rule, target, bf.Addresses)
+		_ = c.ensureDNSObservations(ctx, bf.Domain, bf.Rule, bf.Addresses, false)
+		backfilledIPs += len(bf.Addresses)
 	}
 
 	// 2. Harvest any matching A / CNAME entries currently cached in RouterOS /ip/dns/cache.
@@ -1254,10 +1418,10 @@ func (c *ROSClient) syncBackfillAndSeedDomains(ctx context.Context, mgr *TunnelM
 		}
 	}
 
-	if resolveFn != nil && len(todo) > 0 {
+	if resolveDNS != nil && len(todo) > 0 {
 		type seedRes struct {
-			domain string
-			ips    []netip.Addr
+			domain    string
+			addresses []DNSAddress
 		}
 		ch := make(chan seedRes, len(todo))
 		sem := make(chan struct{}, 28)
@@ -1276,10 +1440,10 @@ func (c *ROSClient) syncBackfillAndSeedDomains(ctx context.Context, mgr *TunnelM
 					return
 				}
 				rCtx, rCancel := context.WithTimeout(ctx, 1800*time.Millisecond)
-				ips := resolveFn(rCtx, d)
+				addresses := resolveDNS(rCtx, d)
 				rCancel()
-				if len(ips) > 0 {
-					ch <- seedRes{domain: d, ips: ips}
+				if len(addresses) > 0 {
+					ch <- seedRes{domain: d, addresses: addresses}
 				}
 			}(dom)
 		}
@@ -1287,13 +1451,14 @@ func (c *ROSClient) syncBackfillAndSeedDomains(ctx context.Context, mgr *TunnelM
 		close(ch)
 
 		for res := range ch {
-			pol.RecordRecentDNS(res.domain, res.ips)
-			okROS, rule, filtered := pol.EvaluateForRouterOS(res.domain, res.ips, exclude...)
-			if !okROS || len(filtered) == 0 {
+			pol.recordRecentDNSObservations(res.domain, res.addresses)
+			action, rule, target := pol.MatchDomainTarget(res.domain)
+			if action != ActionProxy || rule == "default" {
 				continue
 			}
-			pol.RecordResolvedIPsForTarget(res.domain, ActionProxy, rule, "", filtered)
-			c.ensureDynamicIPs(res.domain, rule, filtered, pushLiveDuringBackfill)
+			_ = pol.recordDNSRoutes(ctx, res.domain, action, rule, target, res.addresses)
+			_, filtered := pol.routerOSDNSObservations(res.domain, res.addresses, time.Now(), exclude...)
+			_ = c.ensureDNSObservations(ctx, res.domain, rule, filtered, false)
 			if disc != nil {
 				disc.RecordLiveDiscovery(res.domain)
 			}

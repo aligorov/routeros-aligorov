@@ -472,6 +472,7 @@ func TestAddressListModeSyncLiveDNSRebootRecoveryAndManualPreserve(t *testing.T)
 	s.ROSAddressList = "AmneziaWGRoS"
 	s.ROSDynamicTimeout = "12:00:00"
 	s.ROSSyncPolicyCIDRs = true
+	s.ROSSyncDomains = false
 	_, _ = stStore.Update(SettingsUpdate{AppSettings: s})
 
 	ros := NewROSClient(tmp, logger)
@@ -746,7 +747,7 @@ func TestROSProvisionAddressListAndBGP(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/rest/interface/list/member/print":
 			_ = json.NewEncoder(rw).Encode(lanMembers)
 		case r.Method == http.MethodPost && r.URL.Path == "/rest/interface/list/print":
-			var out []map[string]any
+			out := make([]map[string]any, 0)
 			for k := range ifaceLists {
 				out = append(out, map[string]any{".id": k, "name": k})
 			}
@@ -756,7 +757,7 @@ func TestROSProvisionAddressListAndBGP(t *testing.T) {
 			rw.WriteHeader(http.StatusCreated)
 
 		case r.Method == http.MethodPost && r.URL.Path == "/rest/routing/table/print":
-			var out []map[string]any
+			out := make([]map[string]any, 0)
 			for _, v := range tables {
 				out = append(out, v)
 			}
@@ -768,7 +769,7 @@ func TestROSProvisionAddressListAndBGP(t *testing.T) {
 			rw.WriteHeader(http.StatusCreated)
 
 		case r.Method == http.MethodPost && r.URL.Path == "/rest/ip/route/print":
-			var out []map[string]any
+			out := make([]map[string]any, 0)
 			for _, v := range routes {
 				out = append(out, v)
 			}
@@ -780,7 +781,7 @@ func TestROSProvisionAddressListAndBGP(t *testing.T) {
 			rw.WriteHeader(http.StatusCreated)
 
 		case r.Method == http.MethodPost && r.URL.Path == "/rest/ip/firewall/filter/print":
-			var out []map[string]any
+			out := make([]map[string]any, 0)
 			for _, v := range filters {
 				out = append(out, v)
 			}
@@ -799,14 +800,24 @@ func TestROSProvisionAddressListAndBGP(t *testing.T) {
 		case r.Method == http.MethodPut && r.URL.Path == "/rest/ip/firewall/mangle":
 			id := allocID()
 			body[".id"] = id
-			mangles = append(mangles, body)
+			before := strField(body, "place-before")
+			insertAt := len(mangles)
+			for i, existing := range mangles {
+				if strField(existing, ".id") == before {
+					insertAt = i
+					break
+				}
+			}
+			mangles = append(mangles, nil)
+			copy(mangles[insertAt+1:], mangles[insertAt:])
+			mangles[insertAt] = body
 			rw.WriteHeader(http.StatusCreated)
 
 		case r.Method == http.MethodPost && r.URL.Path == "/rest/ip/firewall/address-list/print":
 			_ = json.NewEncoder(rw).Encode([]map[string]any{})
 
 		case r.Method == http.MethodPost && r.URL.Path == "/rest/routing/filter/rule/print":
-			var out []map[string]any
+			out := make([]map[string]any, 0)
 			for _, v := range bgpFilters {
 				out = append(out, v)
 			}
@@ -818,7 +829,7 @@ func TestROSProvisionAddressListAndBGP(t *testing.T) {
 			rw.WriteHeader(http.StatusCreated)
 
 		case r.Method == http.MethodPost && r.URL.Path == "/rest/routing/bgp/instance/print":
-			var out []map[string]any
+			out := make([]map[string]any, 0)
 			for _, v := range bgpInstances {
 				out = append(out, v)
 			}
@@ -838,7 +849,7 @@ func TestROSProvisionAddressListAndBGP(t *testing.T) {
 			rw.WriteHeader(http.StatusOK)
 
 		case r.Method == http.MethodPost && r.URL.Path == "/rest/routing/bgp/connection/print":
-			var out []map[string]any
+			out := make([]map[string]any, 0)
 			for _, v := range bgpConns {
 				out = append(out, v)
 			}
@@ -909,8 +920,8 @@ func TestROSProvisionAddressListAndBGP(t *testing.T) {
 	sBGP := s
 	sBGP.ROSMode = ROSModeBGP
 	provBGP := ros.ProvisionSchema(sBGP, ROSProvisionOptions{})
-	if !provBGP.OK || len(bgpConns) != 1 || len(bgpFilters) != 1 || len(bgpInstances) != 1 {
-		t.Fatalf("expected BGP provision OK with 1 conn, 1 filter & 1 instance, got ok=%v err=%q conns=%d filters=%d instances=%d",
+	if provBGP.OK || provBGP.Report.OK || len(bgpConns) != 1 || len(bgpFilters) != 1 || len(bgpInstances) != 1 {
+		t.Fatalf("expected pending BGP provision with 1 conn, 1 filter & 1 instance, got ok=%v err=%q conns=%d filters=%d instances=%d",
 			provBGP.OK, provBGP.Error, len(bgpConns), len(bgpFilters), len(bgpInstances))
 	}
 	for _, c := range bgpConns {
@@ -1315,8 +1326,8 @@ func TestROSDualStackIPv6Provisioning(t *testing.T) {
 		ROSRouteTable:  "testtable",
 	}
 	cli := BuildROSSchemaCLIScript(s, "172.19.0.99", "172.19.0.1")
-	if !strings.Contains(cli, "fd00:172:19:0::99") || !strings.Contains(cli, "/ipv6/route") || !strings.Contains(cli, "AWG_Container_IPv6_NAT") {
-		t.Fatalf("expected CLI script to contain dual-stack IPv6 rules, got:\n%s", cli)
+	if strings.Contains(cli, "fd00:172:19:0::99") || strings.Contains(cli, "/ipv6/route") || !strings.Contains(cli, "IPv6 и переключение с gateway: используйте Provision") {
+		t.Fatalf("expected script to defer IPv6 provisioning until the address is verified, got:\n%s", cli)
 	}
 }
 

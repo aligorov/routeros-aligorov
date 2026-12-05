@@ -228,7 +228,7 @@ func TestROSTestConnectionCleanupAndConcurrentSync(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/rest/system/identity":
 			_ = json.NewEncoder(rw).Encode(map[string]any{"name": "HomeCore"})
 		case r.Method == http.MethodPost && r.URL.Path == "/rest/ip/route/print":
-			var list []map[string]any
+			list := make([]map[string]any, 0)
 			for _, v := range routeStore {
 				list = append(list, v)
 			}
@@ -238,7 +238,7 @@ func TestROSTestConnectionCleanupAndConcurrentSync(t *testing.T) {
 			delete(routeStore, id)
 			rw.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodPost && r.URL.Path == "/rest/ip/dns/static/print":
-			var list []map[string]any
+			list := make([]map[string]any, 0)
 			for _, v := range dnsStore {
 				list = append(list, v)
 			}

@@ -1664,11 +1664,11 @@ async function refresh(manual = false, btn = null) {
               ${(() => {
                 const cfgKey = c ? c.name : (i.name + '.conf');
                 const sub = findSub(st.subscriptions, cfgKey);
-                const tokenDisplay = sub.token ? (sub.token.length > 22 ? sub.token.substring(0, 10) + '...' + sub.token.slice(-6) : sub.token) : (sub.url ? 'URL' : '');
+                const tokenDisplay = sub.configured ? 'настроена' : '';
                 const portDisplay = sub.api_port || 8443;
                 return `
                 <div class="row" style="margin-top:8px;padding:6px 10px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.07);border-radius:6px;gap:8px;align-items:center;flex-wrap:wrap">
-                  <span style="font-size:.82rem;font-weight:600">🔑 Токен:</span>
+                  <span style="font-size:.82rem;font-weight:600">🔑 Подписка:</span>
                   ${tokenDisplay ? `
                     <code style="font-size:.8rem;color:var(--ok)">${esc(tokenDisplay)}</code>
                     <span class="mut" style="font-size:.8rem">Порт API: <strong>${portDisplay}</strong></span>
@@ -1815,10 +1815,10 @@ async function refresh(manual = false, btn = null) {
             ${h ? stateBadge(h) : ''}
             ${c.table ? `<span class="badge dim">tbl ${esc(c.table)}</span>` : ''}
             <span class="mut">${esc(c.endpoint || c.address || '')}</span>
-            ${sub && (sub.token || sub.url) ? `<span class="badge ok" title="Токен: ${esc(sub.token || '')} (порт ${sub.api_port || 8443})">🔑 :${sub.api_port || 8443}</span>` : ''}
+            ${sub && sub.configured ? `<span class="badge ok" title="Подписка настроена">🔑 :${sub.api_port || 8443}</span>` : ''}
           </div>
           <div class="row" style="gap:4px">
-            ${sub && (sub.token || sub.url) ? `<button class="sm" title="Синхронизировать сейчас" onclick="syncSubscription('${esc(c.name)}', this)">↻</button>` : ''}
+            ${sub && sub.configured ? `<button class="sm" title="Синхронизировать сейчас" onclick="syncSubscription('${esc(c.name)}', this)">↻</button>` : ''}
             <button class="sm" title="Настроить токен и график ротации" onclick="openSubModal('${esc(c.name)}')">🔑 Токен</button>
             <button class="sm" data-plan-ctrl="1" title="Выше" ${idx === 0 ? 'disabled' : ''} onclick="moveConfigOrder(${idx}, -1, this)">↑</button>
             <button class="sm" data-plan-ctrl="1" title="Ниже" ${idx === cfgs.length-1 ? 'disabled' : ''} onclick="moveConfigOrder(${idx}, 1, this)">↓</button>
@@ -2540,10 +2540,11 @@ async function saveRules(btn) {
         let info = `Применено: ${(r.rules||[]).length} правил · статика CIDR: ${(r.stats||{}).static_routes||0}`;
         const ros = r.ros;
         if (ros && (ros.enabled || ros.mode === 'bgp')) {
-          if (ros.last_error) {
-            info += ` · ROS ошибка: ${ros.last_error}`;
+          if (r.ros_apply_error || ros.last_error) {
+            info += ` · ROS ошибка: ${r.ros_apply_error || ros.last_error}`;
           } else if (ros.mode === 'bgp') {
-            info += ` · BGP маршрутов: ${ros.bgp_routes||0} (статика ${ros.static_cidrs_synced||0}, DNS /32: ${ros.dynamic_ips_synced||0})`;
+            info += ` · BGP отправлено: ${ros.bgp_routes||0} из ${ros.bgp_desired_routes||0}`;
+            if (ros.bgp_path_error) info += ` · ${ros.bgp_path_error}`;
           } else if (ros.mode === 'address_list') {
             info += ` · ROS ${ros.address_list||'list'}: статика ${ros.static_cidrs_synced||0}` +
               (ros.static_manual_covered ? ` (+${ros.static_manual_covered} вручную)` : '') +
@@ -2551,11 +2552,11 @@ async function saveRules(btn) {
             if ((ros.skipped_rules || []).length) info += ` · ⚠ ${ros.skipped_rules.join(', ')}`;
           }
         }
-        msg.style.color = 'var(--ok)';
+        msg.style.color = r.ros_apply_error ? 'var(--warn)' : 'var(--ok)';
         msg.textContent = info;
       }
       renderRulesVisual();
-      toast(r.apply_error || 'Правила применены', r.apply_error ? 'bad' : 'ok');
+      toast(r.apply_error || (r.ros_apply_error ? 'Правила сохранены. Ошибка RouterOS: ' + r.ros_apply_error : 'Правила применены'), r.apply_error ? 'bad' : (r.ros_apply_error ? 'warn' : 'ok'));
       await refresh(true);
     } catch (e) { msg.style.color = 'var(--bad)'; msg.textContent = 'Ошибка: ' + e.message; toast(e.message, 'bad'); }
   });
@@ -2783,10 +2784,7 @@ function renderSettingsSubs(subs) {
   const sMap = subs || (lastStatus && lastStatus.subscriptions) || {};
   container.innerHTML = cfgs.map(c => {
     const sub = findSub(sMap, c.name);
-    const hasSub = !!(sub.token || sub.url);
-    const tokMask = sub.token
-      ? (sub.token.length > 20 ? sub.token.slice(0, 10) + '...' + sub.token.slice(-6) : sub.token)
-      : (sub.url ? sub.url : '');
+    const hasSub = sub.configured;
     return `
     <div class="prof-row" style="margin-bottom:0">
       <div style="display:grid;gap:4px;flex:1;min-width:240px">
@@ -2797,7 +2795,7 @@ function renderSettingsSubs(subs) {
           ${sub.last_status ? `<span class="badge ${sub.last_status === 'ok' || sub.last_status === 'not_modified' ? 'ok' : 'bad'}">${esc(sub.last_status)}</span>` : ''}
           ${sub.last_sync ? `<span class="mut" style="font-size:.78rem">${fmtTimeAgo(sub.last_sync)}</span>` : ''}
         </div>
-        ${hasSub ? `<div class="mut" style="font-size:.8rem"><code>${esc(tokMask)}</code>${sub.api_host ? ` · host: <code>${esc(sub.api_host)}</code>` : ''} · график: ${fmtSubInterval(sub.interval_min || 30)}${sub.auto_update === false ? ' (авто выкл)' : ''}${sub.last_etag ? ` · ETag ${esc(sub.last_etag)}` : ''}</div>` : `<div class="mut" style="font-size:.8rem">Endpoint профиля: ${esc(c.endpoint || '—')}</div>`}
+        ${hasSub ? `<div class="mut" style="font-size:.8rem">Подписка настроена${sub.api_host ? ` · host: <code>${esc(sub.api_host)}</code>` : ''} · график: ${fmtSubInterval(sub.interval_min || 30)}${sub.auto_update === false ? ' (авто выкл)' : ''}${sub.last_etag ? ` · ETag ${esc(sub.last_etag)}` : ''}</div>` : `<div class="mut" style="font-size:.8rem">Endpoint профиля: ${esc(c.endpoint || '—')}</div>`}
       </div>
       <div class="row" style="gap:6px">
         ${hasSub ? `<button class="sm" onclick="syncSubscription('${esc(c.name)}', this)">↻ Обновить сейчас</button>` : ''}
@@ -2811,10 +2809,10 @@ function openSubModal(cfgName) {
   const sub = findSub(lastStatus && lastStatus.subscriptions, cfgName);
   document.getElementById('subModalCfgName').value = cfgName;
   document.getElementById('subModalTitle').textContent = 'Ротация сервера: ' + cfgName;
-  document.getElementById('subModalToken').value = sub.token || '';
+  document.getElementById('subModalToken').value = '';
   document.getElementById('subModalPort').value = sub.api_port || 8443;
   document.getElementById('subModalHost').value = stripHostPortOnly(sub.api_host || '');
-  document.getElementById('subModalURL').value = sub.url || '';
+  document.getElementById('subModalURL').value = '';
   document.getElementById('subModalInterval').value = sub.interval_min || 30;
   document.getElementById('subModalAuto').checked = sub.auto_update !== false;
   document.getElementById('subModalOnFail').checked = sub.sync_on_failure !== false;
@@ -3136,8 +3134,11 @@ async function switchROSModeQuick(mode) {
     });
     const setSel = document.getElementById('setRosMode');
     if (setSel) { setSel.value = mode; onSettingsROSModeChange(); }
-    if (msg) { msg.style.color = 'var(--ok)'; msg.textContent = 'Режим: ' + mode; }
-    toast('Режим RouterOS переключён: ' + mode);
+    const applyError = r.apply_error || '';
+    const pending = r.ros?.routing_mode_pending;
+    const detail = applyError ? 'Режим сохранён. RouterOS: ' + applyError : (pending ? 'Режим сохранён. Ожидается проверка RouterOS' : 'Режим: ' + mode);
+    if (msg) { msg.style.color = applyError || pending ? 'var(--warn)' : 'var(--ok)'; msg.textContent = detail; }
+    toast(detail, applyError || pending ? 'warn' : 'ok');
     await refresh(true);
   } catch (e) {
     if (msg) { msg.style.color = 'var(--bad)'; msg.textContent = 'Ошибка: ' + e.message; }
@@ -3280,12 +3281,15 @@ async function syncROS(btn, msgId = 'domMsg') {
       if (ros.mode === 'address_list') {
         txt = `Синхронизировано (лист ${ros.address_list || 'AmneziaWGRoS'}: статика=${ros.static_cidrs_synced || 0}${exStr}, DNS=${ros.dynamic_ips_synced || 0}, ${ros.transport || 'api'})`;
       } else if (ros.mode === 'bgp') {
-        txt = `BGP маршруты обновлены (state=${ros.bgp_state || '—'}, routes=${ros.bgp_routes || 0}${exStr})`;
+        txt = `BGP ${ros.bgp_state || '—'} · отправлено ${ros.bgp_routes || 0} из ${ros.bgp_desired_routes || 0}${exStr}`;
+        if (ros.bgp_path_error) txt += ` · маршруты отозваны: ${ros.bgp_path_error}`;
       } else if (r.ros) {
         txt = `Синхронизировано (маршрутов: ${ros.routes_synced}, доменов: ${ros.domains_synced})`;
       }
-      if (msg) { msg.style.color = 'var(--ok)'; msg.textContent = txt; }
-      toast('RouterOS синхронизирован');
+      const pending = ros.bgp_pending || ros.bgp_path_error || ros.container_ip_sync_error || ros.routing_mode_pending;
+      if (ros.container_ip_sync_error) txt += ` · ${ros.container_ip_sync_error}`;
+      if (msg) { msg.style.color = pending ? 'var(--warn)' : 'var(--ok)'; msg.textContent = txt; }
+      toast(pending ? txt : 'RouterOS синхронизирован', pending ? 'warn' : 'ok');
       await refresh(true);
     } catch (e) {
       if (msg) { msg.style.color = 'var(--bad)'; msg.textContent = 'Ошибка: ' + e.message; }

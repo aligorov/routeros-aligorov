@@ -1663,7 +1663,9 @@ func (fm *VPSFleetManager) ImportClientToRouter(ctx context.Context, vpsID, clie
 		_, _ = fm.settings.SetSubscription(target, sub)
 	}
 	if activate {
-		_ = fm.mgr.ActivateConfig(target)
+		if err := fm.mgr.ApplySavedConfig(target); err != nil {
+			return target, fmt.Errorf("профиль сохранён, ошибка активации: %w", err)
+		}
 	}
 	return target, nil
 }

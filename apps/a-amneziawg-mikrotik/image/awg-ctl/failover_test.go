@@ -262,12 +262,12 @@ func TestDoHUpstreamNormalizationAndExchange(t *testing.T) {
 	dohTestTLSConfig = srv.TLS.Clone()
 	dohTestTLSConfig.InsecureSkipVerify = true
 	dohClientMu.Lock()
-	dohClients = map[int]*http.Client{}
+	dohClients = map[dohClientKey]*http.Client{}
 	dohClientMu.Unlock()
 	defer func() {
 		dohTestTLSConfig = nil
 		dohClientMu.Lock()
-		dohClients = map[int]*http.Client{}
+		dohClients = map[dohClientKey]*http.Client{}
 		dohClientMu.Unlock()
 	}()
 

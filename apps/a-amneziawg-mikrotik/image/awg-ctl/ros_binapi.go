@@ -14,7 +14,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -31,6 +30,23 @@ type rosBinConfig struct {
 type rosBinTrapError struct {
 	Category string
 	Message  string
+}
+
+// rosBinOutcomeUnknown means the request may have reached RouterOS without an acknowledgement.
+type rosBinOutcomeUnknown struct {
+	command string
+	cause   error
+}
+
+func (e *rosBinOutcomeUnknown) Error() string {
+	return fmt.Sprintf("binary API %s outcome unknown: %v", e.command, e.cause)
+}
+
+func (e *rosBinOutcomeUnknown) Unwrap() error { return e.cause }
+
+func isROSBinOutcomeUnknown(err error) bool {
+	var unknown *rosBinOutcomeUnknown
+	return errors.As(err, &unknown)
 }
 
 func (e *rosBinTrapError) Error() string {
@@ -66,7 +82,7 @@ func isROSAlreadyExistsErr(err error) bool {
 // ROSBinClient implements MikroTik RouterOS Binary API (:8728 / :8729 TLS)
 // with a persistent reconnecting TCP socket and pure-stdlib framing.
 type ROSBinClient struct {
-	mu   sync.Mutex
+	mu   rosOperationMutex
 	cfg  rosBinConfig
 	conn net.Conn
 	r    *bufio.Reader
@@ -141,7 +157,9 @@ func (c *ROSBinClient) Exec(ctx context.Context, cfg rosBinConfig, cmd string, a
 		return nil, errors.New("binary api address is empty")
 	}
 
-	c.mu.Lock()
+	if err := c.mu.LockContext(ctx); err != nil {
+		return nil, err
+	}
 	defer c.mu.Unlock()
 
 	if c.conn != nil && c.cfg != cfg {
@@ -151,6 +169,7 @@ func (c *ROSBinClient) Exec(ctx context.Context, cfg rosBinConfig, cmd string, a
 	words := make([]string, 0, 1+len(args))
 	words = append(words, cmd)
 	words = append(words, args...)
+	readOnly := strings.HasSuffix(cmd, "/print")
 
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
@@ -165,15 +184,13 @@ func (c *ROSBinClient) Exec(ctx context.Context, cfg rosBinConfig, cmd string, a
 			}
 		}
 
-		deadline, ok := ctx.Deadline()
-		if !ok {
-			deadline = time.Now().Add(8 * time.Second)
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		_ = c.conn.SetDeadline(deadline)
+		clearDeadline := setBinaryOperationDeadline(ctx, c.conn, 8*time.Second)
 		res, err := c.runSentenceLocked(words)
-		if c.conn != nil {
-			_ = c.conn.SetDeadline(time.Time{})
-		}
+		clearDeadline()
+		recordROSRequest(ctx, "Binary "+cmd, !readOnly, err == nil)
 		if err == nil {
 			return res, nil
 		}
@@ -185,12 +202,34 @@ func (c *ROSBinClient) Exec(ctx context.Context, cfg rosBinConfig, cmd string, a
 			return nil, err
 		}
 		c.closeLocked()
+		if !readOnly {
+			return nil, &rosBinOutcomeUnknown{command: cmd, cause: err}
+		}
 		if !hadConn {
 			return nil, err
 		}
 		// Existing persistent socket may have been closed remotely after idle timeout; retry once.
 	}
 	return nil, lastErr
+}
+
+func setBinaryOperationDeadline(ctx context.Context, conn net.Conn, timeout time.Duration) func() {
+	deadline := time.Now().Add(timeout)
+	if requested, ok := ctx.Deadline(); ok && requested.Before(deadline) {
+		deadline = requested
+	}
+	_ = conn.SetDeadline(deadline)
+	canceled := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+		close(canceled)
+	})
+	return func() {
+		if !stop() {
+			<-canceled
+		}
+		_ = conn.SetDeadline(time.Time{})
+	}
 }
 
 func (c *ROSBinClient) dialAndLoginLocked(ctx context.Context, cfg rosBinConfig) error {
@@ -208,7 +247,7 @@ func (c *ROSBinClient) dialAndLoginLocked(ctx context.Context, cfg rosBinConfig)
 			InsecureSkipVerify: cfg.InsecureTLS,
 			MinVersion:         tls.VersionTLS12,
 		}
-		rawConn, err = tls.DialWithDialer(dialer, "tcp", cfg.Addr, tlsCfg)
+		rawConn, err = (&tls.Dialer{NetDialer: dialer, Config: tlsCfg}).DialContext(ctx, "tcp", cfg.Addr)
 	} else {
 		rawConn, err = dialer.DialContext(ctx, "tcp", cfg.Addr)
 	}
@@ -225,16 +264,8 @@ func (c *ROSBinClient) dialAndLoginLocked(ctx context.Context, cfg rosBinConfig)
 	c.conn = rawConn
 	c.r = bufio.NewReaderSize(rawConn, 16*1024)
 
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		deadline = time.Now().Add(5 * time.Second)
-	}
-	_ = c.conn.SetDeadline(deadline)
-	defer func() {
-		if c.conn != nil {
-			_ = c.conn.SetDeadline(time.Time{})
-		}
-	}()
+	clearDeadline := setBinaryOperationDeadline(ctx, c.conn, 5*time.Second)
+	defer clearDeadline()
 
 	if err := c.loginLocked(cfg.User, cfg.Pass); err != nil {
 		return err
@@ -352,6 +383,9 @@ func writeAPISentence(w io.Writer, words []string) error {
 		if err != nil {
 			return err
 		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
 		buf = buf[n:]
 	}
 	return nil
@@ -414,6 +448,7 @@ func readAPISentence(r *bufio.Reader) (string, map[string]string, error) {
 func readAPIReply(r *bufio.Reader) ([]map[string]string, map[string]string, error) {
 	var rows []map[string]string
 	var trapErr *rosBinTrapError
+	var responseBytes int
 	for {
 		kind, attrs, err := readAPISentence(r)
 		if err != nil {
@@ -421,6 +456,13 @@ func readAPIReply(r *bufio.Reader) ([]map[string]string, map[string]string, erro
 		}
 		switch kind {
 		case "!re":
+			responseBytes += len(kind) + 1
+			for name, value := range attrs {
+				responseBytes += len(name) + len(value) + 3
+			}
+			if responseBytes > rosMaxResponseBytes {
+				return nil, nil, fmt.Errorf("binary API response exceeds %d bytes", rosMaxResponseBytes)
+			}
 			rows = append(rows, attrs)
 		case "!trap":
 			trapErr = &rosBinTrapError{

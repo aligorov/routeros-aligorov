@@ -334,8 +334,8 @@ func TestWebStatusIncludesSubscriptionsAndSaveNormalizesURL(t *testing.T) {
 		t.Fatalf("GET /api/status failed: %d %s", rw.Code, rw.Body.String())
 	}
 	var payload struct {
-		Version       string                        `json:"version"`
-		Subscriptions map[string]SubscriptionConfig `json:"subscriptions"`
+		Version       string                      `json:"version"`
+		Subscriptions map[string]SubscriptionView `json:"subscriptions"`
 	}
 	if err := json.Unmarshal(rw.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("unmarshal /api/status: %v", err)
@@ -344,7 +344,7 @@ func TestWebStatusIncludesSubscriptionsAndSaveNormalizesURL(t *testing.T) {
 		t.Errorf("expected version %q, got %q", AppVersion, payload.Version)
 	}
 	gotSub, ok := payload.Subscriptions["dom25.conf"]
-	if !ok || gotSub.Token != "awg_tok_980e538dba0a824da223d4a87f9d4c99" {
+	if !ok || !gotSub.Configured || strings.Contains(rw.Body.String(), "awg_tok_") {
 		t.Fatalf("expected dom25.conf subscription in /api/status, got %+v", payload.Subscriptions)
 	}
 

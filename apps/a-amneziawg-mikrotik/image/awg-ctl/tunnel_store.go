@@ -159,6 +159,9 @@ func deleteTunnelProfile(dir, name string) error {
 		if err := requireTunnelProfile(result, name); err != nil {
 			return err
 		}
+		if err := removeConfirmedProfile(tx, name); err != nil {
+			return err
+		}
 		if _, err := tx.Exec("UPDATE tunnel_state SET active='' WHERE id=1 AND active=?", name); err != nil {
 			return err
 		}

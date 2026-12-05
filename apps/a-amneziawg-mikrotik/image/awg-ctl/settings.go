@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -122,14 +123,46 @@ type SubscriptionConfig struct {
 	LastETag      string    `json:"last_etag,omitempty"`    // ETag ответа сервера
 }
 
+// SubscriptionView is returned on status and settings endpoints. Subscription
+// URLs may themselves contain bearer credentials or complete tunnel profiles.
+type SubscriptionView struct {
+	Configured    bool      `json:"configured"`
+	APIPort       int       `json:"api_port"`
+	APIHost       string    `json:"api_host,omitempty"`
+	AutoUpdate    bool      `json:"auto_update"`
+	IntervalMin   int       `json:"interval_min,omitempty"`
+	SyncOnFailure bool      `json:"sync_on_failure"`
+	LastSync      time.Time `json:"last_sync,omitempty"`
+	LastStatus    string    `json:"last_status,omitempty"`
+}
+
+func subscriptionView(s SubscriptionConfig) SubscriptionView {
+	status, _, _ := strings.Cut(s.LastStatus, ":")
+	switch status {
+	case "", "ok", "not_modified", "apply error", "save error", "invalid config":
+	default:
+		status = "error"
+	}
+	return SubscriptionView{Configured: s.Token != "" || s.URL != "", APIPort: s.APIPort, APIHost: s.APIHost, AutoUpdate: s.AutoUpdate, IntervalMin: s.IntervalMin, SyncOnFailure: s.SyncOnFailure, LastSync: s.LastSync, LastStatus: status}
+}
+
+func subscriptionViews(subs map[string]SubscriptionConfig) map[string]SubscriptionView {
+	views := make(map[string]SubscriptionView, len(subs))
+	for name, sub := range subs {
+		views[name] = subscriptionView(sub)
+	}
+	return views
+}
+
 type SettingsView struct {
 	AppSettings
-	ROSPassSet       bool   `json:"ros_pass_set"`
-	TGTokenSet       bool   `json:"tg_token_set"`
-	UIAuthConfigured bool   `json:"ui_auth_configured"`
-	UIAuthSource     string `json:"ui_auth_source,omitempty"`
-	UINeedsSetup     bool   `json:"ui_needs_setup"`
-	TermEnvDisabled  bool   `json:"term_env_disabled,omitempty"`
+	Subscriptions    map[string]SubscriptionView `json:"subscriptions,omitempty"`
+	ROSPassSet       bool                        `json:"ros_pass_set"`
+	TGTokenSet       bool                        `json:"tg_token_set"`
+	UIAuthConfigured bool                        `json:"ui_auth_configured"`
+	UIAuthSource     string                      `json:"ui_auth_source,omitempty"`
+	UINeedsSetup     bool                        `json:"ui_needs_setup"`
+	TermEnvDisabled  bool                        `json:"term_env_disabled,omitempty"`
 }
 
 type SettingsUpdate struct {
@@ -763,6 +796,7 @@ func (s *SettingsStore) View() SettingsView {
 	}
 	v := SettingsView{
 		AppSettings:      s.val,
+		Subscriptions:    subscriptionViews(s.val.Subscriptions),
 		ROSPassSet:       s.val.ROSPass != "",
 		TGTokenSet:       s.val.TGBotToken != "",
 		UIAuthConfigured: authSource != "",
@@ -770,6 +804,7 @@ func (s *SettingsStore) View() SettingsView {
 		UINeedsSetup:     authSource == "",
 		TermEnvDisabled:  terminalPolicy() == "off",
 	}
+	v.AppSettings.Subscriptions = nil
 	v.ROSPass = ""
 	v.TGBotToken = ""
 	v.UIPassHash = ""
@@ -843,6 +878,16 @@ func (s *SettingsStore) Update(upd SettingsUpdate) (AppSettings, error) {
 		upd.Subscriptions = subs
 	}
 
+	// A settings form can round-trip a redacted subscription view. Credential
+	// replacement/deletion is handled by the dedicated subscription endpoints.
+	upd.Subscriptions = maps.Clone(upd.Subscriptions)
+	for name, sub := range upd.Subscriptions {
+		if prev, ok := s.val.Subscriptions[name]; ok && sub.Token == "" && sub.URL == "" {
+			sub.Token, sub.URL, sub.LastETag, sub.LastStatus = prev.Token, prev.URL, prev.LastETag, prev.LastStatus
+			upd.Subscriptions[name] = sub
+		}
+	}
+
 	next := normalizeSettings(upd.AppSettings, defaultSettings())
 	// Auto-switch default RouterOS Binary API port 8728 <-> 8729 when TLS toggle changes.
 	if !s.val.ROSAPITLS && next.ROSAPITLS && next.ROSAPIPort == 8728 {
@@ -887,6 +932,7 @@ func (s *SettingsStore) SetSubscription(cfgName string, sub SubscriptionConfig) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := s.val
+	next.Subscriptions = maps.Clone(s.val.Subscriptions)
 	if next.Subscriptions == nil {
 		next.Subscriptions = make(map[string]SubscriptionConfig)
 	}
@@ -898,6 +944,7 @@ func (s *SettingsStore) DeleteSubscription(cfgName string) (AppSettings, error) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := s.val
+	next.Subscriptions = maps.Clone(s.val.Subscriptions)
 	if next.Subscriptions != nil {
 		delete(next.Subscriptions, cfgName)
 	}

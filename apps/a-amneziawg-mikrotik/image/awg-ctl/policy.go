@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -82,19 +83,20 @@ type learnedEntry struct {
 	Rule      string
 	Domain    string
 	Target    string // resolved route spec e.g. "dev:awg0" or "via:"+gw
+	ExpiresAt time.Time
 }
 
 const maxRecentDNSEntries = 1024
 
 type recentDNSEntry struct {
-	IPs       []netip.Addr
+	Addresses []DNSAddress
 	UpdatedAt time.Time
 }
 
 type BackfillDomainIPs struct {
-	Domain string
-	Rule   string
-	IPs    []netip.Addr
+	Domain    string
+	Rule      string
+	Addresses []DNSAddress
 }
 
 type PolicyEngine struct {
@@ -104,20 +106,26 @@ type PolicyEngine struct {
 	mgr       *TunnelManager
 	logger    *RingLogger
 
-	mu            sync.RWMutex
-	applyMu       sync.Mutex
-	rawText       string
-	rules         []PolicyRule
-	learned       map[netip.Addr]learnedEntry
-	learnedOrder  []netip.Addr
-	recentDNS     map[string]recentDNSEntry
-	recentOrder   []string
-	lastGateway   string
-	lastTunIface  string
-	staticCount   int
-	lastApplyErr  string
-	appliedValid  bool
-	appliedRoutes map[string]string
+	mu                 sync.RWMutex
+	applyMu            sync.Mutex
+	rawText            string
+	rules              []PolicyRule
+	learned            map[netip.Addr]learnedEntry
+	learnedOrder       []netip.Addr
+	learnedExpiry      *time.Timer
+	dnsRouteRevision   uint64
+	dnsAppliedRevision uint64
+	dnsApplyDone       chan struct{}
+	dnsApplyErr        error
+	dnsRetryTimer      *time.Timer
+	dnsRetryDelay      time.Duration
+	recentDNS          map[string]recentDNSEntry
+	recentOrder        []string
+
+	routing      [2]policyRoutingState
+	forwardGuard [2]bool
+	staticCount  int
+	lastApplyErr string
 
 	queriesTotal  atomic.Uint64
 	matchedProxy  atomic.Uint64
@@ -125,10 +133,14 @@ type PolicyEngine struct {
 	matchedDrop   atomic.Uint64
 
 	// Injectable hooks for tests
-	detectRouteFn func(lanIface string) (gw string, connected []netip.Prefix)
-	runBatchFn    func(script string) error
-	runCmdFn      func(name string, args ...string) error
-	activeTunFn   func() string
+	detectRouteFn  func(lanIface string) (gw string, connected []netip.Prefix)
+	detectRoute6Fn func(lanIface string) (gw string, connected []netip.Prefix)
+	listIPRulesFn  func(family string) (string, error)
+	runBatch6Fn    func(script string) error
+	ipv6PolicyFn   func() bool
+	runBatchFn     func(script string) error
+	runCmdFn       func(name string, args ...string) error
+	activeTunFn    func() string
 }
 
 const defaultRulesTemplate = `# Правила маршрутизации AmneziaWG (сверху вниз, первое совпадение побеждает)
@@ -144,7 +156,7 @@ const defaultRulesTemplate = `# Правила маршрутизации Amnezi
 #     full:sub.example.com       (точное имя домена)
 #     keyword:ads                (подстрока в домене)
 #     regexp:^(.+\.)?site\.com$  (регулярное выражение для домена)
-#     cidr:10.0.0.0/8            (IPv4-подсеть или IP)
+#     cidr:10.0.0.0/8            (IPv4/IPv6-подсеть или IP)
 `
 
 func NewPolicyEngine(cfgDir string, settings *SettingsStore, geo *GeoStore, mgr *TunnelManager, logger *RingLogger) *PolicyEngine {
@@ -158,6 +170,10 @@ func NewPolicyEngine(cfgDir string, settings *SettingsStore, geo *GeoStore, mgr 
 		recentDNS: make(map[string]recentDNSEntry),
 	}
 	pe.detectRouteFn = defaultDetectRoute
+	pe.detectRoute6Fn = defaultDetectRoute6
+	pe.listIPRulesFn = listPolicyIPRules
+	pe.runBatch6Fn = runIPv6Batch
+	pe.ipv6PolicyFn = isLinuxIPv6PolicyActive
 	pe.runBatchFn = runIPBatch
 	pe.runCmdFn = func(name string, args ...string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -239,6 +255,10 @@ func (p *PolicyEngine) SaveRules(raw string) ([]PolicyRule, error) {
 	p.rules = rules
 	p.learned = make(map[netip.Addr]learnedEntry)
 	p.learnedOrder = nil
+	if p.learnedExpiry != nil {
+		p.learnedExpiry.Stop()
+		p.learnedExpiry = nil
+	}
 	p.mu.Unlock()
 
 	needSites, needIPs := p.NeededGeoCategories()
@@ -609,7 +629,7 @@ func (p *PolicyEngine) TestQuery(raw string) MatchResult {
 		p.mu.RLock()
 		le, ok := p.learned[addr]
 		p.mu.RUnlock()
-		if ok {
+		if ok && (le.ExpiresAt.IsZero() || le.ExpiresAt.After(time.Now())) {
 			return MatchResult{Query: q, Action: le.Action, Target: le.TargetTun, MatchedBy: le.Rule + " (dns:" + le.Domain + ")", Kind: "ip"}
 		}
 		return MatchResult{Query: q, Action: p.DefaultAction(), MatchedBy: "default", Kind: "ip"}
@@ -651,108 +671,177 @@ func (p *PolicyEngine) Stats() PolicyStats {
 	}
 }
 
-// RecordResolvedIPs updates table 210 synchronously for newly resolved A records
-// matching domain rules (e.g. DIRECT or PROXY overrides via DNS).
+// RecordResolvedIPs keeps the existing caller interface for addresses without DNS TTLs.
 func (p *PolicyEngine) RecordResolvedIPs(domain string, action PolicyAction, matchedRule string, addrs []netip.Addr) {
 	p.RecordResolvedIPsForTarget(domain, action, matchedRule, "", addrs)
 }
 
 func (p *PolicyEngine) RecordResolvedIPsForTarget(domain string, action PolicyAction, matchedRule, targetTun string, addrs []netip.Addr) {
-	if len(addrs) == 0 || action == ActionDrop {
-		return
-	}
-	// Do not waste routes if matching default fallback unless an explicit opposite rule or default changed.
-	lanIface := ""
-	killSwitch := true
-	if p.mgr != nil {
-		lanIface = p.mgr.lanIface
-		killSwitch = p.mgr.killSwitch
-	}
-	tunIface := p.activeTunnelIface()
-	effectiveTun := tunIface
-	if action == ActionProxy && targetTun != "" {
-		upSet := p.activeIfaceSet()
-		if upSet[targetTun] {
-			effectiveTun = targetTun
-		}
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), dnsQueryBudget)
+	defer cancel()
+	_ = p.recordDNSRoutes(ctx, domain, action, matchedRule, targetTun, legacyDNSObservations(addrs))
+}
 
-	p.mu.Lock()
-	gw := p.lastGateway
-	target := ""
-	var routeTarget string
-	switch action {
-	case ActionDirect:
-		if gw != "" && lanIface != "" {
-			target = "via:" + gw
-			routeTarget = fmt.Sprintf("via %s dev %s", gw, lanIface)
-		}
-	case ActionProxy:
-		if effectiveTun != "" {
-			target = "dev:" + effectiveTun
-			routeTarget = fmt.Sprintf("dev %s", effectiveTun)
-		} else if killSwitch {
-			target = "blackhole"
-		}
-	}
-
-	var batchLines []string
-	var newAppliedEntries [][2]string
+func legacyDNSObservations(addrs []netip.Addr) []DNSAddress {
+	expires := time.Now().Add(12 * time.Hour)
+	observations := make([]DNSAddress, 0, len(addrs))
 	for _, addr := range addrs {
-		if !addr.Is4() || addr.IsLoopback() || addr.IsMulticast() || addr.IsUnspecified() {
+		observations = append(observations, DNSAddress{Addr: addr, ExpiresAt: expires})
+	}
+	return observations
+}
+
+func isDNSPolicyAddress(addr netip.Addr) bool {
+	return addr.IsGlobalUnicast() && !addr.Is4In6()
+}
+
+func (p *PolicyEngine) recordDNSRoutes(ctx context.Context, domain string, action PolicyAction, matchedRule, targetTun string, addresses []DNSAddress) error {
+	if action == ActionDrop || matchedRule == "default" || len(addresses) == 0 {
+		return nil
+	}
+	now := time.Now()
+	p.mu.Lock()
+	changed := p.pruneLearnedLocked(now)
+	if p.learned == nil {
+		p.learned = make(map[netip.Addr]learnedEntry)
+	}
+	for _, item := range addresses {
+		addr := item.Addr
+		if !isDNSPolicyAddress(addr) || !item.ExpiresAt.After(now) {
 			continue
 		}
 		if _, _, isStatic := p.matchStaticIPLocked(addr); isStatic {
 			continue
 		}
-		if cur, ok := p.learned[addr]; ok && cur.Action == action && cur.Target == target && cur.TargetTun == targetTun {
+		current, exists := p.learned[addr]
+		// A live explicit PROXY route takes precedence for a shared destination.
+		if exists && current.Domain != domain && current.Action == ActionProxy && action == ActionDirect {
 			continue
 		}
-		if _, exists := p.learned[addr]; !exists {
+		if !exists {
 			if len(p.learnedOrder) >= 4096 {
-				evict := p.learnedOrder[0]
+				delete(p.learned, p.learnedOrder[0])
 				p.learnedOrder = p.learnedOrder[1:]
-				delete(p.learned, evict)
 			}
 			p.learnedOrder = append(p.learnedOrder, addr)
 		}
-		p.learned[addr] = learnedEntry{
-			Action:    action,
-			TargetTun: targetTun,
-			Rule:      matchedRule,
-			Domain:    domain,
-			Target:    target,
-		}
-		if lanIface != "" {
-			if target == "blackhole" {
-				line := fmt.Sprintf("route replace blackhole %s/32 metric 254 table %s", addr.String(), PolicyTableID)
-				batchLines = append(batchLines, line)
-				newAppliedEntries = append(newAppliedEntries, [2]string{"blackhole " + addr.String() + "/32 metric 254", line})
-			} else if routeTarget != "" {
-				line := fmt.Sprintf("route replace %s/32 %s table %s", addr.String(), routeTarget, PolicyTableID)
-				batchLines = append(batchLines, line)
-				newAppliedEntries = append(newAppliedEntries, [2]string{addr.String() + "/32", line})
-			}
-		}
+		p.learned[addr] = learnedEntry{Action: action, TargetTun: targetTun, Rule: matchedRule, Domain: domain, ExpiresAt: item.ExpiresAt}
+		changed = changed || !exists || current.Action != action || current.TargetTun != targetTun
 	}
+	if changed || (p.lastApplyErr != "" && p.dnsAppliedRevision == p.dnsRouteRevision) {
+		p.dnsRouteRevision++
+	}
+	p.scheduleLearnedExpiryLocked(now)
+	revision := p.dnsRouteRevision
 	p.mu.Unlock()
 
-	if len(batchLines) > 0 && lanIface != "" {
-		p.applyMu.Lock()
-		err := p.runBatchFn(strings.Join(batchLines, "\n") + "\n")
-		p.applyMu.Unlock()
-		if err != nil {
-			p.logger.Logf("WARN policy dynamic /32 batch: %v", err)
-		} else {
-			p.mu.Lock()
-			if p.appliedValid && p.appliedRoutes != nil {
-				for _, kv := range newAppliedEntries {
-					p.appliedRoutes[kv[0]] = kv[1]
-				}
-			}
+	for {
+		p.mu.Lock()
+		if p.dnsAppliedRevision >= revision {
 			p.mu.Unlock()
+			return nil
+		}
+		done := p.startDNSRouteApplyLocked()
+		p.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-done:
+			p.mu.RLock()
+			err := p.dnsApplyErr
+			p.mu.RUnlock()
+			if err != nil {
+				return err
+			}
 		}
 	}
+}
+
+func (p *PolicyEngine) startDNSRouteApplyLocked() <-chan struct{} {
+	if p.dnsApplyDone != nil {
+		return p.dnsApplyDone
+	}
+	done := make(chan struct{})
+	p.dnsApplyDone = done
+	revision := p.dnsRouteRevision
+	go func() {
+		err := p.ApplyRouting()
+		p.mu.Lock()
+		if err == nil {
+			p.dnsAppliedRevision = revision
+			p.dnsRetryDelay = 0
+			if p.dnsRetryTimer != nil {
+				p.dnsRetryTimer.Stop()
+				p.dnsRetryTimer = nil
+			}
+		} else if p.dnsRetryTimer == nil {
+			p.dnsRetryDelay = min(30*time.Second, max(2*time.Second, p.dnsRetryDelay*2))
+			p.dnsRetryTimer = time.AfterFunc(p.dnsRetryDelay, p.retryDNSRouting)
+		}
+		p.dnsApplyErr = err
+		p.dnsApplyDone = nil
+		close(done)
+		if err == nil && p.dnsAppliedRevision < p.dnsRouteRevision {
+			p.startDNSRouteApplyLocked()
+		}
+		p.mu.Unlock()
+	}()
+	return done
+}
+
+func (p *PolicyEngine) retryDNSRouting() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.dnsRetryTimer = nil
+	if p.dnsAppliedRevision < p.dnsRouteRevision {
+		p.startDNSRouteApplyLocked()
+	}
+}
+
+func (p *PolicyEngine) pruneLearnedLocked(now time.Time) bool {
+	kept := p.learnedOrder[:0]
+	changed := false
+	for _, addr := range p.learnedOrder {
+		entry, ok := p.learned[addr]
+		if !ok {
+			continue
+		}
+		if !entry.ExpiresAt.IsZero() && !entry.ExpiresAt.After(now) {
+			delete(p.learned, addr)
+			changed = true
+			continue
+		}
+		kept = append(kept, addr)
+	}
+	p.learnedOrder = kept
+	return changed
+}
+
+func (p *PolicyEngine) scheduleLearnedExpiryLocked(now time.Time) {
+	var next time.Time
+	for _, entry := range p.learned {
+		next = earlierDNSExpiry(next, entry.ExpiresAt)
+	}
+	if p.learnedExpiry != nil {
+		p.learnedExpiry.Stop()
+		p.learnedExpiry = nil
+	}
+	if !next.IsZero() {
+		p.learnedExpiry = time.AfterFunc(next.Sub(now), p.expireLearnedDNS)
+	}
+}
+
+func (p *PolicyEngine) expireLearnedDNS() {
+	now := time.Now()
+	p.mu.Lock()
+	if p.pruneLearnedLocked(now) {
+		p.dnsRouteRevision++
+	}
+	p.scheduleLearnedExpiryLocked(now)
+	if p.dnsAppliedRevision < p.dnsRouteRevision {
+		p.startDNSRouteApplyLocked()
+	}
+	p.mu.Unlock()
 }
 
 func (p *PolicyEngine) matchStaticIPLocked(addr netip.Addr) (PolicyAction, string, bool) {
@@ -1196,94 +1285,98 @@ func (p *PolicyEngine) RevalidateDynamicHostIP(domain string, addr netip.Addr, e
 	return true, matchedBy
 }
 
-// RecordRecentDNS caches recent DNS IPv4 resolutions regardless of action so newly added
-// PROXY rules can immediately backfill RouterOS address-list without waiting for client TTL expiry.
 func (p *PolicyEngine) RecordRecentDNS(domain string, ips []netip.Addr) {
-	if p == nil {
-		return
-	}
-	host := normalizeDomain(domain)
-	if host == "" || len(ips) == 0 {
-		return
-	}
-	seen := make(map[netip.Addr]struct{}, len(ips))
-	kept := make([]netip.Addr, 0, len(ips))
-	for _, a := range ips {
-		if !isSyncableIPv4Addr(a) {
-			continue
-		}
-		if _, dup := seen[a]; dup {
-			continue
-		}
-		seen[a] = struct{}{}
-		kept = append(kept, a)
-	}
-	if len(kept) == 0 {
-		return
-	}
+	p.recordRecentDNSObservations(domain, legacyDNSObservations(ips))
+}
 
+// recordRecentDNSObservations keeps the original expiry for backfill after rule changes.
+func (p *PolicyEngine) recordRecentDNSObservations(domain string, observations []DNSAddress) {
+	host := normalizeDomain(domain)
+	if p == nil || host == "" || len(observations) == 0 {
+		return
+	}
+	now := time.Now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.recentDNS == nil {
 		p.recentDNS = make(map[string]recentDNSEntry)
 	}
-	if _, exists := p.recentDNS[host]; !exists {
+	previous, exists := p.recentDNS[host]
+	seen := make(map[netip.Addr]DNSAddress)
+	for _, list := range [][]DNSAddress{previous.Addresses, observations} {
+		for _, item := range list {
+			if isDNSPolicyAddress(item.Addr) && item.ExpiresAt.After(now) {
+				seen[item.Addr] = item
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return
+	}
+	kept := make([]DNSAddress, 0, len(seen))
+	for _, item := range seen {
+		kept = append(kept, item)
+	}
+	if len(kept) > 256 {
+		sort.Slice(kept, func(i, j int) bool {
+			if kept[i].ExpiresAt.Equal(kept[j].ExpiresAt) {
+				return kept[i].Addr.Less(kept[j].Addr)
+			}
+			return kept[i].ExpiresAt.After(kept[j].ExpiresAt)
+		})
+		kept = kept[:256]
+	}
+	if !exists {
 		if len(p.recentOrder) >= maxRecentDNSEntries {
-			evict := p.recentOrder[0]
+			delete(p.recentDNS, p.recentOrder[0])
 			p.recentOrder = p.recentOrder[1:]
-			delete(p.recentDNS, evict)
 		}
 		p.recentOrder = append(p.recentOrder, host)
 	}
-	p.recentDNS[host] = recentDNSEntry{
-		IPs:       kept,
-		UpdatedAt: time.Now(),
-	}
+	p.recentDNS[host] = recentDNSEntry{Addresses: kept, UpdatedAt: now}
 }
 
-// ReevaluateRecentDNSForRouterOS re-evaluates recently resolved DNS answers against current
-// rules and returns those that now qualify for dynamic RouterOS PROXY injection.
+// ReevaluateRecentDNSForRouterOS re-evaluates still-live answers against current rules.
 func (p *PolicyEngine) ReevaluateRecentDNSForRouterOS(maxAge time.Duration, exclude ...netip.Addr) []BackfillDomainIPs {
 	if p == nil {
 		return nil
 	}
-	if maxAge <= 0 {
-		maxAge = 2 * time.Hour
-	}
-	cutoff := time.Now().Add(-maxAge)
-
-	type snapItem struct {
-		domain string
-		ips    []netip.Addr
-	}
+	now := time.Now()
+	cutoff := now.Add(-maxAge)
 	p.mu.RLock()
-	items := make([]snapItem, 0, len(p.recentDNS))
-	for dom, ent := range p.recentDNS {
-		if ent.UpdatedAt.Before(cutoff) || len(ent.IPs) == 0 {
-			continue
+	items := make(map[string][]DNSAddress)
+	for domain, entry := range p.recentDNS {
+		if !entry.UpdatedAt.Before(cutoff) {
+			items[domain] = entry.Addresses
 		}
-		ipsCopy := make([]netip.Addr, len(ent.IPs))
-		copy(ipsCopy, ent.IPs)
-		items = append(items, snapItem{domain: dom, ips: ipsCopy})
 	}
 	p.mu.RUnlock()
 
-	sort.Slice(items, func(i, j int) bool { return items[i].domain < items[j].domain })
-
 	var out []BackfillDomainIPs
-	for _, it := range items {
-		ok, matchedBy, kept := p.EvaluateForRouterOS(it.domain, it.ips, exclude...)
-		if !ok || len(kept) == 0 {
-			continue
+	for _, domain := range keysSorted(items) {
+		rule, addresses := p.routerOSDNSObservations(domain, items[domain], now, exclude...)
+		if len(addresses) > 0 {
+			out = append(out, BackfillDomainIPs{Domain: domain, Rule: rule, Addresses: addresses})
 		}
-		p.RecordResolvedIPsForTarget(it.domain, ActionProxy, matchedBy, "", kept)
-		out = append(out, BackfillDomainIPs{
-			Domain: it.domain,
-			Rule:   matchedBy,
-			IPs:    kept,
-		})
 	}
 	return out
+}
+
+func (p *PolicyEngine) routerOSDNSObservations(domain string, addresses []DNSAddress, now time.Time, exclude ...netip.Addr) (string, []DNSAddress) {
+	ips := make([]netip.Addr, 0, len(addresses))
+	byAddr := make(map[netip.Addr]DNSAddress, len(addresses))
+	for _, item := range addresses {
+		if item.ExpiresAt.After(now) {
+			ips = append(ips, item.Addr)
+			byAddr[item.Addr] = item
+		}
+	}
+	_, rule, eligible := p.EvaluateForRouterOS(domain, ips, exclude...)
+	filtered := make([]DNSAddress, 0, len(eligible))
+	for _, addr := range eligible {
+		filtered = append(filtered, byAddr[addr])
+	}
+	return rule, filtered
 }
 
 // RouterOSSeedDomains collects a bounded set of explicit PROXY domains and representative
@@ -1598,247 +1691,29 @@ func (p *PolicyEngine) activeTunnelIface() string {
 	if p.mgr == nil {
 		return ""
 	}
-	if pifc := p.mgr.PrimaryInterface(); pifc != "" {
-		return pifc
-	}
-	ifaces, err := p.mgr.ShowInterfaces()
-	if err != nil || len(ifaces) == 0 {
-		return ""
-	}
-	return ifaces[0].Name
+	return p.mgr.PrimaryInterface()
 }
 
 func (p *PolicyEngine) activeIfaceSet() map[string]bool {
-	set := map[string]bool{}
+	active := map[string]bool{}
 	if p.mgr == nil {
-		return set
+		return active
 	}
+	p.mgr.mu.Lock()
+	managed := make(map[string]bool, len(p.mgr.started))
+	for _, path := range p.mgr.started {
+		managed[strings.TrimSuffix(filepath.Base(path), ".conf")] = true
+	}
+	p.mgr.mu.Unlock()
+
 	if ifaces, err := p.mgr.ShowInterfaces(); err == nil {
-		for _, i := range ifaces {
-			set[i.Name] = true
-		}
-	}
-	return set
-}
-
-func (p *PolicyEngine) ApplyRouting() error {
-	if p.mgr == nil || p.mgr.lanIface == "" {
-		return nil
-	}
-	p.applyMu.Lock()
-	defer p.applyMu.Unlock()
-
-	lanIface := p.mgr.lanIface
-	killSwitch := p.mgr.killSwitch
-	defAction := p.DefaultAction()
-	tunIface := p.activeTunnelIface()
-	gw, connected := p.detectRouteFn(lanIface)
-
-	p.mu.RLock()
-	rules := append([]PolicyRule(nil), p.rules...)
-	learnedSnap := make(map[netip.Addr]learnedEntry, len(p.learned))
-	for k, v := range p.learned {
-		learnedSnap[k] = v
-	}
-	prevValid := p.appliedValid
-	prevRoutes := make(map[string]string, len(p.appliedRoutes))
-	for k, v := range p.appliedRoutes {
-		prevRoutes[k] = v
-	}
-	prevTun := p.lastTunIface
-	p.mu.RUnlock()
-
-	script, staticCount := p.BuildBatchScript(lanIface, gw, tunIface, defAction, killSwitch, connected, rules, learnedSnap)
-	desiredOrder, desiredRoutes := parseBatchRouteMap(script)
-
-	// Install table 210 routes (use incremental diff when table is already populated to avoid 13k+ flushes)
-	var applyErr error
-	usedDiff := false
-	if prevValid && len(prevRoutes) > 0 {
-		diffLines := buildDiffBatchLines(prevRoutes, desiredOrder, desiredRoutes, prevTun, tunIface, PolicyTableID)
-		usedDiff = true
-		if len(diffLines) > 0 {
-			if err := p.runBatchFn(strings.Join(diffLines, "\n") + "\n"); err != nil {
-				// Fallback to full table reset if incremental diff fails
-				usedDiff = false
-				prevValid = false
+		for _, iface := range ifaces {
+			if managed[iface.Name] {
+				active[iface.Name] = true
 			}
 		}
 	}
-	if !usedDiff {
-		if err := p.runBatchFn(script); err != nil {
-			applyErr = err
-			p.logger.Logf("WARN policy batch error: %v", err)
-		}
-	}
-
-	// Ensure ip rule priority 250 (iif <lanIface> lookup 210)
-	_ = p.runCmdFn("ip", "rule", "del", "priority", PolicyRulePriority)
-	if err := p.runCmdFn("ip", "rule", "add", "priority", PolicyRulePriority, "from", "all", "iif", lanIface, "lookup", PolicyTableID); err != nil && applyErr == nil {
-		applyErr = err
-	}
-
-	// Ensure fwmark rule for Proxy DNS binding to table awg when active (IPv4 + IPv6)
-	_ = p.runCmdFn("ip", "rule", "del", "priority", FwmarkRulePriority)
-	_ = p.runCmdFn("ip", "-6", "rule", "del", "priority", FwmarkRulePriority)
-	if tunIface != "" {
-		markHex := fmt.Sprintf("0x%x", ProxyDNSFwmark)
-		_ = p.runCmdFn("ip", "rule", "add", "priority", FwmarkRulePriority, "from", "all", "fwmark", markHex, "lookup", "awg")
-		if isRuntimeIPv6Active() {
-			_ = p.runCmdFn("ip", "-6", "rule", "add", "priority", FwmarkRulePriority, "from", "all", "fwmark", markHex, "lookup", "awg")
-		}
-	}
-
-	// Ensure MASQUERADE on lanIface for DIRECT hairpin traffic back to MikroTik
-	if err := p.runCmdFn("iptables", "-t", "nat", "-C", "POSTROUTING", "-o", lanIface, "-j", "MASQUERADE"); err != nil {
-		if err2 := p.runCmdFn("iptables", "-t", "nat", "-A", "POSTROUTING", "-o", lanIface, "-j", "MASQUERADE"); err2 != nil && applyErr == nil {
-			applyErr = err2
-		}
-	}
-
-	// Remove legacy catch-all FORWARD DROP if present (table 210 blackhole enforces kill-switch safely)
-	if tunIface != "" {
-		_ = p.runCmdFn("iptables", "-D", "FORWARD", "-i", lanIface, "!", "-o", tunIface, "-j", "DROP")
-	}
-
-	// Defense-in-depth IPv6 leak guard: unless AWG_ENABLE_IPV6=on (or an IPv6 tunnel is configured),
-	// keep IPv6 forwarding disabled and default-drop IPv6 FORWARD chain. Best-effort on kernels without IPv6.
-	if configValue("AWG_ENABLE_IPV6", "on") != "on" && !p.hasIPv6Config() {
-		_ = p.runCmdFn("sysctl", "-w", "net.ipv6.conf.all.forwarding=0")
-		_ = p.runCmdFn("ip6tables", "-P", "FORWARD", "DROP")
-	}
-
-	p.mu.Lock()
-	p.lastGateway = gw
-	p.lastTunIface = tunIface
-	p.staticCount = staticCount
-	if applyErr != nil {
-		p.lastApplyErr = applyErr.Error()
-		p.appliedValid = false
-		p.appliedRoutes = nil
-	} else {
-		p.lastApplyErr = ""
-		p.appliedValid = true
-		p.appliedRoutes = desiredRoutes
-	}
-	p.mu.Unlock()
-
-	if applyErr == nil {
-		p.logger.Logf("Policy applied (default=%s, tun=%s, gw=%s, static_cidrs=%d)", defAction, tunIface, gw, staticCount)
-	}
-	return applyErr
-}
-
-func (p *PolicyEngine) BuildBatchScript(
-	lanIface, gw, tunIface string,
-	defAction PolicyAction,
-	killSwitch bool,
-	connected []netip.Prefix,
-	rules []PolicyRule,
-	learned map[netip.Addr]learnedEntry,
-) (string, int) {
-	var b strings.Builder
-	fmt.Fprintf(&b, "route flush table %s\n", PolicyTableID)
-
-	for _, c := range connected {
-		if c.Addr().Is4() && c.Bits() > 0 {
-			fmt.Fprintf(&b, "route replace throw %s table %s\n", c.String(), PolicyTableID)
-		}
-	}
-
-	upIfaces := p.activeIfaceSet()
-	if tunIface != "" {
-		upIfaces[tunIface] = true
-	}
-	resolveProxyIface := func(reqTarget string) string {
-		if reqTarget != "" && upIfaces[reqTarget] {
-			return reqTarget
-		}
-		return tunIface
-	}
-
-	seen := make(map[netip.Prefix]bool)
-	staticCount := 0
-	addPrefix := func(pfx netip.Prefix, act PolicyAction, reqTarget string) {
-		if !pfx.Addr().Is4() || pfx.Bits() == 0 {
-			return
-		}
-		pfx = pfx.Masked()
-		if seen[pfx] {
-			return
-		}
-		seen[pfx] = true
-		switch act {
-		case ActionDrop:
-			fmt.Fprintf(&b, "route replace blackhole %s table %s\n", pfx.String(), PolicyTableID)
-			staticCount++
-		case ActionDirect:
-			if gw != "" && lanIface != "" {
-				fmt.Fprintf(&b, "route replace %s via %s dev %s table %s\n", pfx.String(), gw, lanIface, PolicyTableID)
-				staticCount++
-			}
-		case ActionProxy:
-			if ifc := resolveProxyIface(reqTarget); ifc != "" {
-				fmt.Fprintf(&b, "route replace %s dev %s table %s\n", pfx.String(), ifc, PolicyTableID)
-				staticCount++
-			} else if killSwitch {
-				fmt.Fprintf(&b, "route replace blackhole %s metric 254 table %s\n", pfx.String(), PolicyTableID)
-				staticCount++
-			}
-		}
-	}
-
-	for _, r := range rules {
-		switch r.Kind {
-		case RuleCIDR:
-			addPrefix(r.Prefix, r.Action, r.Target)
-		case RuleGeoIP:
-			if p.geo != nil {
-				if cat := p.geo.CategoryIPs(r.Value); cat != nil && !cat.InverseMatch {
-					for _, pfx := range cat.Prefixes {
-						addPrefix(pfx, r.Action, r.Target)
-					}
-				}
-			}
-		}
-	}
-
-	for addr, le := range learned {
-		if !addr.Is4() {
-			continue
-		}
-		pfx := netip.PrefixFrom(addr, 32)
-		if seen[pfx] {
-			continue
-		}
-		switch le.Action {
-		case ActionDirect:
-			if gw != "" && lanIface != "" {
-				fmt.Fprintf(&b, "route replace %s/32 via %s dev %s table %s\n", addr.String(), gw, lanIface, PolicyTableID)
-			}
-		case ActionProxy:
-			if ifc := resolveProxyIface(le.TargetTun); ifc != "" {
-				fmt.Fprintf(&b, "route replace %s/32 dev %s table %s\n", addr.String(), ifc, PolicyTableID)
-			} else if killSwitch {
-				fmt.Fprintf(&b, "route replace blackhole %s/32 metric 254 table %s\n", addr.String(), PolicyTableID)
-			}
-		}
-	}
-
-	if defAction == ActionDirect {
-		if gw != "" && lanIface != "" {
-			fmt.Fprintf(&b, "route replace default via %s dev %s metric 10 table %s\n", gw, lanIface, PolicyTableID)
-		}
-	} else {
-		if tunIface != "" {
-			fmt.Fprintf(&b, "route replace default dev %s metric 10 table %s\n", tunIface, PolicyTableID)
-		}
-		if killSwitch {
-			fmt.Fprintf(&b, "route replace blackhole default metric 254 table %s\n", PolicyTableID)
-		}
-	}
-
-	return b.String(), staticCount
+	return active
 }
 
 const (
@@ -1902,7 +1777,7 @@ func parseBatchRouteMap(script string) ([]string, map[string]string) {
 	return order, routes
 }
 
-func buildDiffBatchLines(prevRoutes map[string]string, desiredOrder []string, desiredRoutes map[string]string, prevTun, tunIface, tableID string) []string {
+func buildDiffBatchLines(prevRoutes map[string]string, desiredOrder []string, desiredRoutes map[string]string, tableID string) []string {
 	var dels []string
 	for k := range prevRoutes {
 		if _, ok := desiredRoutes[k]; !ok {
@@ -1915,11 +1790,9 @@ func buildDiffBatchLines(prevRoutes map[string]string, desiredOrder []string, de
 	for _, k := range desiredOrder {
 		line := desiredRoutes[k]
 		prevLine, existed := prevRoutes[k]
-		// Always refresh default routes and routes bound to a tunnel device (kernel auto-deletes them if tun bounced)
-		isTunBound := (tunIface != "" && strings.Contains(line, " dev "+tunIface+" ")) ||
-			(prevTun != "" && prevTun != tunIface && strings.Contains(prevLine, " dev "+prevTun+" ")) ||
-			strings.Contains(k, "default")
-		if !existed || prevLine != line || isTunBound {
+		// Linux removes device routes when any tunnel (including a secondary) goes down.
+		isDeviceRoute := strings.Contains(line, " dev ") && !strings.Contains(line, " via ")
+		if !existed || prevLine != line || isDeviceRoute || strings.Contains(k, "default") {
 			adds = append(adds, line)
 		}
 	}
@@ -2045,9 +1918,13 @@ func runIPBatchWithHooks(script string, showFn func(string) (string, error), chu
 }
 
 func defaultShowTableRoutes(tableID string) (string, error) {
+	return showPolicyTableRoutes("-4", tableID)
+}
+
+func showPolicyTableRoutes(family, tableID string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "ip", "-4", "-o", "route", "show", "table", tableID).CombinedOutput()
+	out, err := exec.CommandContext(ctx, "ip", family, "-o", "route", "show", "table", tableID).CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("ip route show table %s: %s (%w)", tableID, strings.TrimSpace(string(out)), err)
 	}
@@ -2074,20 +1951,24 @@ func isOnlyNotFoundDelOutput(out string) bool {
 }
 
 func runIPBatchChunk(script string, force bool) error {
+	return runPolicyBatchChunk("-4", script, force)
+}
+
+func runPolicyBatchChunk(family, script string, force bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	var args []string
 	if force {
-		args = []string{"-force", "-batch", "-"}
+		args = []string{family, "-force", "-batch", "-"}
 	} else {
-		args = []string{"-batch", "-"}
+		args = []string{family, "-batch", "-"}
 	}
 	cmd := exec.CommandContext(ctx, "ip", args...)
 	cmd.Stdin = strings.NewReader(script)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		rawOut := string(out)
-		if force && isOnlyNotFoundDelOutput(rawOut) {
+		if (force && isOnlyNotFoundDelOutput(rawOut)) || (strings.HasPrefix(script, "route flush table ") && strings.Contains(rawOut, "FIB table does not exist")) {
 			return nil
 		}
 		msg := strings.TrimSpace(rawOut)

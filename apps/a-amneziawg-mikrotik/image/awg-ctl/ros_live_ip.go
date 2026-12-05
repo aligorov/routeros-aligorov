@@ -8,6 +8,16 @@ import (
 	"strings"
 )
 
+type rosUnmanagedGatewayError struct {
+	table   string
+	gateway string
+	want    string
+}
+
+func (e *rosUnmanagedGatewayError) Error() string {
+	return fmt.Sprintf("unmanaged RouterOS default in table %s uses %s; live container IPv4 is %s", e.table, e.gateway, e.want)
+}
+
 // reconcileManagedContainerIP only repairs already-existing RouterOS objects owned
 // by this integration. liveIP must be obtained from the container's LAN interface;
 // a configured override or default placeholder is not sufficient evidence.
@@ -64,11 +74,16 @@ func (c *ROSClient) reconcileCoreManagedContainerIP(ctx context.Context, conn ro
 	}
 
 	guardPath, routePath := "/ip/firewall/mangle", "/ip/route"
+	table := firstNonEmpty(conn.routeTable, "AmneziaWGRoS")
+	if table == "main" {
+		table = "AmneziaWGRoS"
+	}
 	guards, err := c.rosPrint(ctx, conn, guardPath, []string{".id", "chain", "action", "src-address", "dst-address-list", "new-connection-mark", "new-routing-mark", "disabled", "comment"})
 	if err != nil {
 		return fmt.Errorf("read container loop guard: %w", err)
 	}
-	routes, err := c.rosPrint(ctx, conn, routePath, []string{".id", "dst-address", "gateway", "routing-table", "blackhole", "disabled", "comment"}, "comment=AmneziaWGRoS_default")
+	routeFields := []string{".id", "dst-address", "gateway", "routing-table", "blackhole", "disabled", "comment"}
+	routes, err := c.rosPrint(ctx, conn, routePath, routeFields, "comment=AmneziaWGRoS_default", "routing-table="+table)
 	if err != nil {
 		return fmt.Errorf("read container route: %w", err)
 	}
@@ -87,10 +102,6 @@ func (c *ROSClient) reconcileCoreManagedContainerIP(ctx context.Context, conn ro
 		guard = row
 		guardIndex = index
 	}
-	table := firstNonEmpty(conn.routeTable, "AmneziaWGRoS")
-	if table == "main" {
-		table = "AmneziaWGRoS"
-	}
 	markIndex := -1
 	listName := firstNonEmpty(conn.addrList, "AmneziaWGRoS")
 	for index, row := range guards {
@@ -100,13 +111,31 @@ func (c *ROSClient) reconcileCoreManagedContainerIP(ctx context.Context, conn ro
 		}
 	}
 	for _, row := range routes {
-		if strField(row, "comment") != "AmneziaWGRoS_default" {
+		if strField(row, "comment") != "AmneziaWGRoS_default" || !routeTableMatches(strField(row, "routing-table"), table) {
 			continue
 		}
 		if route != nil {
 			return fmt.Errorf("multiple AmneziaWGRoS_default routes")
 		}
 		route = row
+	}
+	var unmanagedGatewayErr error
+	if route == nil && markIndex >= 0 && (conn.mode == ROSModeAddressList || conn.mode == ROSModeGateway) {
+		manual, err := c.rosPrint(ctx, conn, routePath, routeFields, "dst-address=0.0.0.0/0", "routing-table="+table)
+		if err != nil {
+			return fmt.Errorf("read default route for marked traffic: %w", err)
+		}
+		for _, row := range manual {
+			if strField(row, "dst-address") != "0.0.0.0/0" || !routeTableMatches(strField(row, "routing-table"), table) ||
+				isTruthyROS(row["blackhole"]) || isTruthyROS(row["disabled"]) {
+				continue
+			}
+			gateway := stripIfaceScope(strField(row, "gateway"))
+			if gateway != current.String() {
+				unmanagedGatewayErr = &rosUnmanagedGatewayError{table: table, gateway: gateway, want: current.String()}
+				break
+			}
+		}
 	}
 	var guardIP netip.Addr
 	if guard != nil {
@@ -155,7 +184,7 @@ func (c *ROSClient) reconcileCoreManagedContainerIP(ctx context.Context, conn ro
 			return fmt.Errorf("update container route: %w", err)
 		}
 	}
-	return nil
+	return unmanagedGatewayErr
 }
 
 // reconcileManagedDNSIP repairs policy-owned FWD destinations independently of route and guard synchronization.

@@ -200,7 +200,7 @@ func TestReconcileIPFailuresDoNotBlockOtherObjects(t *testing.T) {
 			_, _ = w.Write([]byte(`{}`))
 			return
 		}
-		var rows []map[string]any
+		rows := make([]map[string]any, 0)
 		switch {
 		case strings.Contains(r.URL.Path, "/tool/netwatch"), strings.Contains(r.URL.Path, "/ip/dns/static"):
 			http.Error(w, "unavailable", http.StatusInternalServerError)

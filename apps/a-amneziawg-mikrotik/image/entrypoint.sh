@@ -50,6 +50,30 @@ fix_ip_rules() {
     ip -6 rule show 2>/dev/null | grep -q 'from all lookup default' || ip -6 rule add lookup default priority 32767 2>/dev/null || true
 }
 
+guard_boot_forwarding() {
+    [ -n "$2" ] && [ "$2" != "none" ] || return 1
+    # The controller uses the same selector until the initial policy is ready.
+    if ip "$1" -o rule show 2>/dev/null | awk -v iface="$2" '
+        $1 == "248:" && $NF == "unreachable" {
+            for (i=2; i<NF; i++) {
+                if ($i == "iif" && $(i+1) == iface) found=1
+            }
+        }
+        END { exit !found }
+    '; then
+        return 0
+    fi
+    ip "$1" rule add priority 248 iif "$2" unreachable 2>/dev/null
+}
+
+set_forwarding() {
+    if [ "$(sysctl -n "$1" 2>/dev/null || true)" = "$2" ]; then
+        return 0
+    fi
+    sysctl -w "$1=$2" >/dev/null 2>&1 ||
+        printf '[entrypoint] WARN: could not set %s=%s\n' "$1" "$2" >&2
+}
+
 detect_lan_iface() {
     iface=$(ip -o -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
     if [ -z "$iface" ]; then
@@ -76,7 +100,12 @@ if [ -z "$lan_iface" ]; then
 fi
 printf '[entrypoint] Detected veth interface: %s\n' "${lan_iface:-none}"
 
-sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || printf '[entrypoint] WARN: could not set net.ipv4.ip_forward=1\n'
+if guard_boot_forwarding -4 "$lan_iface"; then
+    set_forwarding net.ipv4.ip_forward 1
+else
+    printf '[entrypoint] WARN: could not guard IPv4 forwarding on %s\n' "${lan_iface:-none}" >&2
+    set_forwarding net.ipv4.ip_forward 0
+fi
 if [ "$ipv6" = "on" ]; then
     # Set disable_ipv6=0 and accept_ra=2 BEFORE enabling forwarding=1 so Linux does not flush existing RA routes.
     sysctl -w net.ipv6.conf.all.disable_ipv6=0 >/dev/null 2>&1 || true
@@ -89,10 +118,19 @@ if [ "$ipv6" = "on" ]; then
         sysctl -w "net.ipv6.conf.${lan_iface}.accept_ra_defrtr=1" >/dev/null 2>&1 || true
         sysctl -w "net.ipv6.conf.${lan_iface}.accept_ra_rt_info_max_plen=64" >/dev/null 2>&1 || true
     fi
-    sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true
-    sysctl -w net.ipv6.conf.default.forwarding=1 >/dev/null 2>&1 || true
+    if guard_boot_forwarding -6 "$lan_iface"; then
+        set_forwarding net.ipv6.conf.all.forwarding 1
+        set_forwarding net.ipv6.conf.default.forwarding 1
+    else
+        printf '[entrypoint] WARN: could not guard IPv6 forwarding on %s\n' "${lan_iface:-none}" >&2
+        set_forwarding net.ipv6.conf.all.forwarding 0
+        set_forwarding net.ipv6.conf.default.forwarding 0
+    fi
 else
-    sysctl -w net.ipv6.conf.all.forwarding=0 >/dev/null 2>&1 || true
+    # A read-only sysctl can retain forwarding enabled from the host defaults.
+    guard_boot_forwarding -6 "$lan_iface" || true
+    set_forwarding net.ipv6.conf.all.forwarding 0
+    set_forwarding net.ipv6.conf.default.forwarding 0
     sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null 2>&1 || true
     sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true
 fi

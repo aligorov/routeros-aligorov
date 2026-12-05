@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -264,7 +266,7 @@ func (sm *SubscriptionManager) FetchSubscription(ctx context.Context, rawURL, cu
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return "", "", false, fmt.Errorf("ошибка создания запроса: %w", err)
+		return "", "", false, errors.New("неверный адрес сервера подписки")
 	}
 	req.Header.Set("User-Agent", "AmneziaWG-Mikrotik-Client/"+AppVersion)
 	req.Header.Set("Accept", "text/plain, application/json, */*")
@@ -276,6 +278,10 @@ func (sm *SubscriptionManager) FetchSubscription(ctx context.Context, rawURL, cu
 
 	resp, err := sm.client.Do(req)
 	if err != nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
 		return "", "", false, fmt.Errorf("ошибка сети при обращении к серверу подписки: %w", err)
 	}
 	defer resp.Body.Close()
@@ -285,8 +291,7 @@ func (sm *SubscriptionManager) FetchSubscription(ctx context.Context, rawURL, cu
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		bodySnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return "", "", false, fmt.Errorf("сервер подписки вернул HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(bodySnippet)))
+		return "", "", false, fmt.Errorf("сервер подписки вернул HTTP %d", resp.StatusCode)
 	}
 
 	newETag := strings.Trim(strings.TrimSpace(resp.Header.Get("ETag")), "\"")
@@ -367,7 +372,8 @@ func (sm *SubscriptionManager) syncInternal(ctx context.Context, cfgName string,
 	}
 
 	sendETag := sub.LastETag
-	if force {
+	retryApply := strings.HasPrefix(sub.LastStatus, "apply error")
+	if force || retryApply {
 		sendETag = ""
 	}
 	content, newETag, notModified, err := sm.FetchSubscription(ctx, targetURL, sendETag)
@@ -396,7 +402,7 @@ func (sm *SubscriptionManager) syncInternal(ctx context.Context, cfgName string,
 		return fmt.Errorf("полученный конфиг не прошёл валидацию: %w", err)
 	}
 
-	if sm.mgr != nil {
+	if sm.mgr != nil && !retryApply {
 		if curContent, readErr := sm.mgr.ReadConfig(cfgName); readErr == nil &&
 			strings.TrimSpace(normalizeLF(curContent)) == strings.TrimSpace(normalizeLF(content)) {
 			sub.LastSync = time.Now()
@@ -411,7 +417,8 @@ func (sm *SubscriptionManager) syncInternal(ctx context.Context, cfgName string,
 		}
 	}
 
-	if err := sm.mgr.SaveConfig(cfgName, content); err != nil {
+	saveErr, applyErr := sm.mgr.saveAndApplyConfig(cfgName, content, true, true)
+	if err := saveErr; err != nil {
 		sub.LastSync = time.Now()
 		sub.LastStatus = "save error: " + err.Error()
 		_, _ = sm.settings.SetSubscription(cfgName, sub)
@@ -420,7 +427,7 @@ func (sm *SubscriptionManager) syncInternal(ctx context.Context, cfgName string,
 	}
 
 	// Apply updated config without hijacking Primary in Multi-Tunnel mode
-	if err := sm.mgr.ApplySyncedConfig(cfgName); err != nil {
+	if err := applyErr; err != nil {
 		sub.LastSync = time.Now()
 		sub.LastStatus = "apply error: " + err.Error()
 		_, _ = sm.settings.SetSubscription(cfgName, sub)
@@ -553,12 +560,12 @@ func (sm *SubscriptionManager) ImportSubscription(ctx context.Context, rawInput,
 	_, _ = sm.settings.SetSubscription(targetName, sub)
 
 	if activate {
-		if err := sm.mgr.ActivateConfig(targetName); err != nil {
-			sm.logger.Logf("WARN: ошибка активации импортированного профиля %s: %v", targetName, err)
+		if err := sm.mgr.ApplySavedConfig(targetName); err != nil {
+			return targetName, fmt.Errorf("профиль сохранён, ошибка активации %s: %w", targetName, err)
 		}
 	}
 
-	sm.logger.Logf("[subscription] Импортирован новый профиль %s из %s (ETag: %s)", targetName, targetURL, newETag)
+	sm.logger.Logf("[subscription] Импортирован профиль %s", targetName)
 	return targetName, nil
 }
 

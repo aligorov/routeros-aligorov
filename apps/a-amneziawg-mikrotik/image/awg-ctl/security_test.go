@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -502,10 +504,15 @@ func TestPolicyIPv6LeakGuard(t *testing.T) {
 		return "192.168.253.1", []netip.Prefix{netip.MustParsePrefix("192.168.253.0/30")}
 	}
 	pol.runBatchFn = func(script string) error { return nil }
+	pol.listIPRulesFn = func(string) (string, error) { return "", nil }
+	pol.ipv6PolicyFn = func() bool { return false }
 
 	var cmds []string
 	pol.runCmdFn = func(name string, args ...string) error {
 		cmds = append(cmds, name+" "+strings.Join(args, " "))
+		if name == "ip6tables" && args[0] == "-C" {
+			return fmt.Errorf("guard not installed")
+		}
 		return nil
 	}
 
@@ -514,7 +521,7 @@ func TestPolicyIPv6LeakGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	joined := strings.Join(cmds, "\n")
-	if !strings.Contains(joined, "ip6tables -P FORWARD DROP") {
+	if !strings.Contains(joined, "ip6tables -I FORWARD -i eth0 -m comment --comment awg-ctl:ipv4-only -j DROP") {
 		t.Fatalf("expected ip6tables FORWARD DROP leak guard, got:\n%s", joined)
 	}
 
@@ -525,7 +532,7 @@ func TestPolicyIPv6LeakGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	joined = strings.Join(cmds, "\n")
-	if strings.Contains(joined, "ip6tables -P FORWARD DROP") {
+	if strings.Contains(joined, "ip6tables -I FORWARD -i eth0 -m comment --comment awg-ctl:ipv4-only -j DROP") {
 		t.Fatalf("expected no ip6tables drop when AWG_ENABLE_IPV6=on, got:\n%s", joined)
 	}
 }
