@@ -1,0 +1,20 @@
+name: A-amneziawg-mikrotik
+descr: "AmneziaWG 3.1 (v1.7.14) — Dynamic Dual-Stack IPv6, VPS Fleet & Client Manager, Full Backup Export/Import, Stateful Telegram Monitoring & Delivery, Multi-Tunnel, Failover, DoH, GeoSite/GeoIP, Wildcard/CT Discovery, RouterOS (Address-List/BGP/Binary API)"
+page: https://github.com/aligorov/routeros-aligorov/tree/main/apps/a-amneziawg-mikrotik
+category: networking
+icon: icon.png
+auto-update: true
+
+services:
+  a-amneziawg-mikrotik:
+    image: ghcr.io/aligorov/routeros-aligorov/amneziawg-mikrotik:stable
+    hostname: amneziawg
+    ports:
+      - 8092:8080/tcp:web
+      - 51821:51820/udp
+    volumes:
+      - awg-config:/etc/amnezia/amneziawg
+    restart: unless-stopped
+
+volumes:
+  awg-config: {}

@@ -286,6 +286,9 @@ func (s *mockROSBinServer) handleConn(c net.Conn) {
 			_ = writeAPISentence(c, []string{"!re", "=name=MockBinROS"})
 			_ = writeAPISentence(c, []string{"!done"})
 
+		case "/ip/firewall/mangle/print", "/ip/firewall/nat/print", "/ip/route/print", "/tool/netwatch/print":
+			_ = writeAPISentence(c, []string{"!done"})
+
 		case "/ip/firewall/address-list/print":
 			if !authed {
 				return
@@ -542,6 +545,8 @@ func TestAddressListModeSyncLiveDNSRebootRecoveryAndManualPreserve(t *testing.T)
 	var restAdds int
 	restSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodPost && (r.URL.Path == "/rest/ip/firewall/mangle/print" || r.URL.Path == "/rest/ip/route/print" || r.URL.Path == "/rest/ip/firewall/nat/print" || r.URL.Path == "/rest/tool/netwatch/print"):
+			_ = json.NewEncoder(rw).Encode([]map[string]any{})
 		case r.Method == http.MethodPost && r.URL.Path == "/rest/ip/firewall/address-list/print":
 			_ = json.NewEncoder(rw).Encode([]map[string]any{})
 		case r.Method == http.MethodPut && r.URL.Path == "/rest/ip/firewall/address-list":

@@ -92,7 +92,7 @@ func (c *ROSClient) rosPrint(ctx context.Context, conn rosConnConfig, path strin
 	if conn.baseURL == "" {
 		return nil, errors.New("RouterOS REST URL is not configured")
 	}
-	return c.listResources(conn, path, proplist, query)
+	return c.listResourcesWithContext(ctx, conn, path, proplist, query)
 }
 
 func (c *ROSClient) rosAdd(ctx context.Context, conn rosConnConfig, path string, fields map[string]string) error {
@@ -113,7 +113,7 @@ func (c *ROSClient) rosAdd(ctx context.Context, conn rosConnConfig, path string,
 	for k, v := range fields {
 		payload[k] = v
 	}
-	_, _, err := c.doWithConn(conn, http.MethodPut, path, payload)
+	_, _, err := c.doWithConnContext(ctx, conn, http.MethodPut, path, payload)
 	return err
 }
 
@@ -139,10 +139,10 @@ func (c *ROSClient) rosSet(ctx context.Context, conn rosConnConfig, path, id str
 		payload[k] = v
 	}
 	if id == "" {
-		_, _, err := c.doWithConn(conn, http.MethodPost, path+"/set", payload)
+		_, _, err := c.doWithConnContext(ctx, conn, http.MethodPost, path+"/set", payload)
 		return err
 	}
-	_, _, err := c.doWithConn(conn, http.MethodPatch, path+"/"+id, payload)
+	_, _, err := c.doWithConnContext(ctx, conn, http.MethodPatch, path+"/"+id, payload)
 	return err
 }
 
@@ -159,7 +159,7 @@ func (c *ROSClient) rosRemove(ctx context.Context, conn rosConnConfig, path, id 
 	if conn.baseURL == "" {
 		return errors.New("RouterOS REST URL is not configured")
 	}
-	_, _, err := c.doWithConn(conn, http.MethodDelete, path+"/"+id, nil)
+	_, _, err := c.doWithConnContext(ctx, conn, http.MethodDelete, path+"/"+id, nil)
 	return err
 }
 
@@ -176,7 +176,7 @@ func (c *ROSClient) rosMoveBefore(ctx context.Context, conn rosConnConfig, path,
 	if conn.baseURL == "" {
 		return errors.New("RouterOS REST URL is not configured")
 	}
-	_, _, err := c.doWithConn(conn, http.MethodPost, path+"/move", map[string]any{
+	_, _, err := c.doWithConnContext(ctx, conn, http.MethodPost, path+"/move", map[string]any{
 		"numbers":     id,
 		"destination": destID,
 	})
@@ -347,7 +347,7 @@ func BuildROSSchemaCLIScript(s AppSettings, containerIP, peerIP string) string {
 }
 :do { /ip/firewall/filter set [find where action=fasttrack-connection] connection-mark=no-mark } on-error={}
 /ip/firewall/mangle
-:if ([:len [find comment="AWG_Accept_Container"]] = 0) do={ add action=accept chain=prerouting src-address=%s comment="AWG_Accept_Container" }
+:if ([:len [find comment="AWG_Accept_Container"]] = 0) do={ add action=accept chain=prerouting src-address=%s comment="AWG_Accept_Container" } else={ set [find comment="AWG_Accept_Container"] src-address=%s }
 :if ([:len [find comment="AWG_GW_Bypass_10"]] = 0) do={ add action=accept chain=prerouting in-interface-list=LAN dst-address=10.0.0.0/8 comment="AWG_GW_Bypass_10" }
 :if ([:len [find comment="AWG_GW_Bypass_172"]] = 0) do={ add action=accept chain=prerouting in-interface-list=LAN dst-address=172.16.0.0/12 comment="AWG_GW_Bypass_172" }
 :if ([:len [find comment="AWG_GW_Bypass_192"]] = 0) do={ add action=accept chain=prerouting in-interface-list=LAN dst-address=192.168.0.0/16 comment="AWG_GW_Bypass_192" }
@@ -357,7 +357,7 @@ func BuildROSSchemaCLIScript(s AppSettings, containerIP, peerIP string) string {
 # Для полной прозрачности укажите DNS роутера/клиентов -> %s (или настройте DHCP DNS = %s)`,
 			containerIP, tableName, tableName,
 			containerIP, tableName, containerIP, tableName, tableName,
-			containerIP,
+			containerIP, containerIP,
 			tableName, tableName,
 			tableName,
 			tableName, tableName,

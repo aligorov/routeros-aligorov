@@ -607,7 +607,7 @@
         <div><label class="mut" id="setRosURLLbl">ROS_URL (REST API)</label><input id="setRosURL" placeholder="http://172.18.0.1"></div>
         <div><label class="mut">ROS_USER (policy=read,write,api,rest-api)</label><input id="setRosUser" placeholder="awg-api"></div>
         <div><label class="mut" id="setRosPassLbl">ROS_PASS</label><input id="setRosPass" type="password" placeholder="оставьте пустым, чтобы не менять"></div>
-        <div><label class="mut" id="setRosGWLbl">ROS_CONTAINER_IP (пусто = авто)</label><input id="setRosGW" placeholder="auto" oninput="updateRosGWWarning()"></div>
+        <div><label class="mut" id="setRosGWLbl">ROS_CONTAINER_IP (резерв при недоступном автоопределении)</label><input id="setRosGW" placeholder="auto" oninput="updateRosGWWarning()"></div>
         <div><label class="mut">Binary API порт (:8728 / :8729 TLS)</label><input id="setRosAPIPort" type="number" min="1" max="65535" placeholder="8728"></div>
       </div>
 
@@ -1618,11 +1618,12 @@ async function refresh(manual = false, btn = null) {
         ? `${rHead} · шлюз контейнера: ${ros.gateway_ip || '—'} · маршрутов: ${ros.routes_synced} · доменов: ${ros.domains_synced}${ros.last_error ? ' · ОШИБКА: ' + ros.last_error : ''}`
         : (ros.last_error ? 'RouterOS REST ошибка конфигурации: ' + ros.last_error : 'RouterOS REST не настроен (укажите параметры во вкладке «Настройки»).');
     }
+    if (ros.container_ip_sync_error) rosText += ` · Ошибка обновления IP: ${ros.container_ip_sync_error}`;
     document.getElementById('rosInfo').textContent = rosText;
     const rosSetInfo = document.getElementById('rosSetInfo');
     if (rosSetInfo) {
       rosSetInfo.textContent = rosText + (ros.next_retry_at ? ` · повтор: ${ros.next_retry_at}` : '');
-      rosSetInfo.style.color = (ros.last_error || ros.bgp_last_error) ? 'var(--warn)' : '';
+      rosSetInfo.style.color = (ros.last_error || ros.bgp_last_error || ros.container_ip_sync_error) ? 'var(--warn)' : '';
     }
 
     // 1. Interfaces cards
@@ -2714,7 +2715,7 @@ async function loadSettings() {
     document.getElementById('setRosPass').value = '';
     document.getElementById('setRosPassLbl').textContent = s.ros_pass_set ? 'ROS_PASS (задан)' : 'ROS_PASS (не задан)';
     const autoRosIP = (lastStatus && lastStatus.ros && lastStatus.ros.auto_gateway_ip) || (lastStatus && lastStatus.container_ip ? String(lastStatus.container_ip).split('/')[0] : '');
-    document.getElementById('setRosGWLbl').textContent = autoRosIP ? `ROS_CONTAINER_IP (пусто = авто: ${autoRosIP})` : 'ROS_CONTAINER_IP (пусто = авто)';
+    document.getElementById('setRosGWLbl').textContent = autoRosIP ? `ROS_CONTAINER_IP (фактический: ${autoRosIP}, заданный — резерв)` : 'ROS_CONTAINER_IP (резерв при недоступном автоопределении)';
     document.getElementById('setRosGW').placeholder = autoRosIP ? `auto (${autoRosIP})` : 'auto';
     document.getElementById('setRosGW').value = s.ros_container_ip || '';
     document.getElementById('setRosAPIPort').value = s.ros_api_port || 8728;
@@ -3080,7 +3081,7 @@ function updateRosGWWarning(autoIP) {
   const val = document.getElementById('setRosGW').value.trim();
   if (val && effAuto && val !== effAuto) {
     el.classList.remove('hide');
-    el.innerHTML = `Внимание: реальный IP контейнера <b>${esc(effAuto)}</b>, а указан <b>${esc(val)}</b> — маршруты и DNS в RouterOS укажут на неверный IP. <button class="sm" onclick="clearRosContainerIP()" style="margin-left:6px">Очистить (использовать авто)</button>`;
+    el.innerHTML = `Используется текущий IP контейнера <b>${esc(effAuto)}</b>. Сохранённый адрес <b>${esc(val)}</b> будет использован только при недоступном автоопределении. <button class="sm" onclick="clearRosContainerIP()" style="margin-left:6px">Очистить резервный адрес</button>`;
   } else {
     el.classList.add('hide');
     el.textContent = '';

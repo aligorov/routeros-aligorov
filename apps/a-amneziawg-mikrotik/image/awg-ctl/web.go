@@ -697,7 +697,7 @@ func (w *WebServer) applyBackupAndHotReload(raw []byte, opts BackupImportOptions
 		w.mgr.SetTunnelPlan(nextSt.TunnelOrder, nextSt.DisabledConfigs)
 		w.mgr.invalidateEndpointsCache()
 		if curGW := normalizeROSContainerIP(detectInterfaceIPv4(w.mgr.LanIface())); curGW != "" && nextSt.ROSContainerIP != "" && nextSt.ROSContainerIP != curGW {
-			sum.Warnings = append(sum.Warnings, fmt.Sprintf("В бэкапе зафиксирован ROS_CONTAINER_IP=%s, а текущий IP контейнера %s — проверьте или очистите ROS_CONTAINER_IP в Настройках", nextSt.ROSContainerIP, curGW))
+			sum.Warnings = append(sum.Warnings, fmt.Sprintf("В бэкапе указан резервный ROS_CONTAINER_IP=%s; будет использован текущий IP контейнера %s", nextSt.ROSContainerIP, curGW))
 		}
 	}
 	if w.dns != nil {

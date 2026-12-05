@@ -39,37 +39,38 @@ var (
 
 // ROSSyncStatus describes the current state of RouterOS integration.
 type ROSSyncStatus struct {
-	Enabled             bool     `json:"enabled"`
-	Mode                string   `json:"mode,omitempty"`
-	Transport           string   `json:"transport,omitempty"`
-	URL                 string   `json:"url,omitempty"`
-	GatewayIP           string   `json:"gateway_ip,omitempty"`
-	AutoGatewayIP       string   `json:"auto_gateway_ip,omitempty"`
-	RouteTable          string   `json:"route_table,omitempty"`
-	AddressList         string   `json:"address_list,omitempty"`
-	RouterName          string   `json:"router_name,omitempty"`
-	RouterOSVer         string   `json:"routeros_version,omitempty"`
-	LastSync            string   `json:"last_sync,omitempty"`
-	LastError           string   `json:"last_error,omitempty"`
-	Routes              int      `json:"routes_synced"`
-	Domains             int      `json:"domains_synced"`
-	StaticSynced        int                                    `json:"static_cidrs_synced"`
-	StaticDNSSynced     int                                    `json:"static_dns_synced,omitempty"`
-	StaticManualCovered int                                    `json:"static_manual_covered,omitempty"`
-	StaticExcluded      int                                    `json:"static_excluded,omitempty"`
-	StaticDeduped       int                                    `json:"static_deduped,omitempty"`
-	DisabledConflicts   int                                    `json:"disabled_conflicts,omitempty"`
-	SkippedRules        []string                               `json:"skipped_rules,omitempty"`
-	DynSynced           int                                    `json:"dynamic_ips_synced"`
-	DroppedByLimit      int                                    `json:"dropped_by_limit,omitempty"`
-	WildcardStats       map[string]WildcardRuleDiscoveryStat   `json:"wildcard_stats,omitempty"`
-	BGPState            string   `json:"bgp_state,omitempty"`
-	BGPRoutes           int      `json:"bgp_routes"`
-	BGPPeer             string   `json:"bgp_peer,omitempty"`
-	BGPLastError        string   `json:"bgp_last_error,omitempty"`
-	BGPNextHop          string   `json:"bgp_next_hop,omitempty"`
-	ConsecFailures      int      `json:"consecutive_failures,omitempty"`
-	NextRetryAt         string   `json:"next_retry_at,omitempty"`
+	Enabled             bool                                 `json:"enabled"`
+	Mode                string                               `json:"mode,omitempty"`
+	Transport           string                               `json:"transport,omitempty"`
+	URL                 string                               `json:"url,omitempty"`
+	GatewayIP           string                               `json:"gateway_ip,omitempty"`
+	AutoGatewayIP       string                               `json:"auto_gateway_ip,omitempty"`
+	RouteTable          string                               `json:"route_table,omitempty"`
+	AddressList         string                               `json:"address_list,omitempty"`
+	RouterName          string                               `json:"router_name,omitempty"`
+	RouterOSVer         string                               `json:"routeros_version,omitempty"`
+	LastSync            string                               `json:"last_sync,omitempty"`
+	LastError           string                               `json:"last_error,omitempty"`
+	IPSyncError         string                               `json:"container_ip_sync_error,omitempty"`
+	Routes              int                                  `json:"routes_synced"`
+	Domains             int                                  `json:"domains_synced"`
+	StaticSynced        int                                  `json:"static_cidrs_synced"`
+	StaticDNSSynced     int                                  `json:"static_dns_synced,omitempty"`
+	StaticManualCovered int                                  `json:"static_manual_covered,omitempty"`
+	StaticExcluded      int                                  `json:"static_excluded,omitempty"`
+	StaticDeduped       int                                  `json:"static_deduped,omitempty"`
+	DisabledConflicts   int                                  `json:"disabled_conflicts,omitempty"`
+	SkippedRules        []string                             `json:"skipped_rules,omitempty"`
+	DynSynced           int                                  `json:"dynamic_ips_synced"`
+	DroppedByLimit      int                                  `json:"dropped_by_limit,omitempty"`
+	WildcardStats       map[string]WildcardRuleDiscoveryStat `json:"wildcard_stats,omitempty"`
+	BGPState            string                               `json:"bgp_state,omitempty"`
+	BGPRoutes           int                                  `json:"bgp_routes"`
+	BGPPeer             string                               `json:"bgp_peer,omitempty"`
+	BGPLastError        string                               `json:"bgp_last_error,omitempty"`
+	BGPNextHop          string                               `json:"bgp_next_hop,omitempty"`
+	ConsecFailures      int                                  `json:"consecutive_failures,omitempty"`
+	NextRetryAt         string                               `json:"next_retry_at,omitempty"`
 }
 
 // ROSTestResult is returned by POST /api/ros/test with RouterOS diagnostics.
@@ -188,12 +189,12 @@ type ROSClient struct {
 	lastFingerprint       string
 	lastFullSyncAt        time.Time
 	lastWildcardRefreshAt time.Time
-	consecutiveFailures int
-	bgpDownStreak       int
-	nextRetryAt         time.Time
-	lastLoggedErr       string
-	lastLoggedErrAt     time.Time
-	hadSuccess          bool
+	consecutiveFailures   int
+	bgpDownStreak         int
+	nextRetryAt           time.Time
+	lastLoggedErr         string
+	lastLoggedErrAt       time.Time
+	hadSuccess            bool
 }
 
 func (c *ROSClient) SetTGNotifier(tg *TGNotifier) {
@@ -595,7 +596,6 @@ func (c *ROSClient) refreshStatusLocked() {
 // Status returns a snapshot of the current RouterOS integration status.
 func (c *ROSClient) Status() ROSSyncStatus {
 	c.mu.Lock()
-	fn := c.autoGatewayFn
 	override := c.gatewayOverride
 	st := c.status
 	bgp := c.bgpSpeaker
@@ -608,15 +608,12 @@ func (c *ROSClient) Status() ROSSyncStatus {
 		st.WildcardStats = disc.RuleStats()
 	}
 
-	autoIP := ""
-	if fn != nil {
-		autoIP = normalizeROSContainerIP(fn())
-	}
+	autoIP := c.liveContainerIPv4()
 	st.AutoGatewayIP = autoIP
-	if override != "" {
-		st.GatewayIP = override
-	} else if autoIP != "" {
+	if autoIP != "" {
 		st.GatewayIP = autoIP
+	} else if override != "" {
+		st.GatewayIP = override
 	} else {
 		st.GatewayIP = defaultROSContainerIP
 	}
@@ -638,15 +635,23 @@ func (c *ROSClient) Status() ROSSyncStatus {
 }
 
 func (c *ROSClient) autoOrDefaultGatewayIP() string {
+	if ip := c.liveContainerIPv4(); ip != "" {
+		return ip
+	}
+	return defaultROSContainerIP
+}
+
+// liveContainerIPv4 never returns a configured or hardcoded fallback.
+func (c *ROSClient) liveContainerIPv4() string {
 	c.mu.Lock()
 	fn := c.autoGatewayFn
 	c.mu.Unlock()
 	if fn != nil {
-		if ip := normalizeROSContainerIP(fn()); ip != "" {
-			return ip
+		if ip, err := netip.ParseAddr(normalizeROSContainerIP(fn())); err == nil && ip.Is4() && ip.IsGlobalUnicast() {
+			return ip.String()
 		}
 	}
-	return defaultROSContainerIP
+	return ""
 }
 
 func (c *ROSClient) connSnapshot() rosConnConfig {
@@ -685,8 +690,10 @@ func (c *ROSClient) connSnapshot() rosConnConfig {
 	}
 	c.mu.Unlock()
 
-	if conn.gatewayIP == "" {
-		conn.gatewayIP = c.autoOrDefaultGatewayIP()
+	if liveIP := c.liveContainerIPv4(); liveIP != "" {
+		conn.gatewayIP = liveIP
+	} else if conn.gatewayIP == "" {
+		conn.gatewayIP = defaultROSContainerIP
 	}
 	return conn
 }
@@ -742,6 +749,10 @@ func (c *ROSClient) do(method, path string, body any) ([]byte, int, error) {
 }
 
 func (c *ROSClient) doWithConn(conn rosConnConfig, method, path string, body any) ([]byte, int, error) {
+	return c.doWithConnContext(context.Background(), conn, method, path, body)
+}
+
+func (c *ROSClient) doWithConnContext(ctx context.Context, conn rosConnConfig, method, path string, body any) ([]byte, int, error) {
 	if conn.urlErr != "" {
 		return nil, 0, errors.New(conn.urlErr)
 	}
@@ -758,7 +769,7 @@ func (c *ROSClient) doWithConn(conn rosConnConfig, method, path string, body any
 		r = bytes.NewReader(b)
 	}
 	endpoint := conn.baseURL + "/rest" + path
-	req, err := http.NewRequest(method, endpoint, r)
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, r)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -780,6 +791,10 @@ func (c *ROSClient) doWithConn(conn rosConnConfig, method, path string, body any
 }
 
 func (c *ROSClient) listResources(conn rosConnConfig, path string, proplist, query []string) ([]map[string]any, error) {
+	return c.listResourcesWithContext(context.Background(), conn, path, proplist, query)
+}
+
+func (c *ROSClient) listResourcesWithContext(ctx context.Context, conn rosConnConfig, path string, proplist, query []string) ([]map[string]any, error) {
 	reqBody := map[string]any{}
 	if len(proplist) > 0 {
 		reqBody[".proplist"] = proplist
@@ -787,10 +802,10 @@ func (c *ROSClient) listResources(conn rosConnConfig, path string, proplist, que
 	if len(query) > 0 {
 		reqBody[".query"] = query
 	}
-	raw, status, err := c.doWithConn(conn, http.MethodPost, path+"/print", reqBody)
+	raw, status, err := c.doWithConnContext(ctx, conn, http.MethodPost, path+"/print", reqBody)
 	if err != nil {
 		if status == http.StatusBadRequest || status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented {
-			raw, _, err = c.doWithConn(conn, http.MethodGet, path, nil)
+			raw, _, err = c.doWithConnContext(ctx, conn, http.MethodGet, path, nil)
 		}
 		if err != nil {
 			return nil, err
@@ -837,19 +852,45 @@ func (c *ROSClient) syncLocked(mgr *TunnelManager, isPeriodic bool) error {
 	lastErr := c.status.LastError
 	lastFP := c.lastFingerprint
 	lastFull := c.lastFullSyncAt
+	hasAutoIP := c.autoGatewayFn != nil
 	c.mu.Unlock()
 
 	conn := c.connSnapshot()
+	if enabled && hasAutoIP {
+		liveIP := c.liveContainerIPv4()
+		if liveIP == "" {
+			err := errors.New("RouterOS: не удалось определить текущий IPv4 контейнера; синхронизация отложена")
+			c.recordFailure(err.Error(), true, isPeriodic)
+			return err
+		}
+		conn.gatewayIP = liveIP
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		coreErr := c.reconcileCoreManagedContainerIP(ctx, conn, liveIP)
+		auxErr := c.reconcileManagedAuxiliaryIP(ctx, conn, netip.MustParseAddr(liveIP))
+		auxErr = errors.Join(auxErr, c.reconcileManagedDNSIP(ctx, conn, liveIP))
+		if mgr != nil && (mode == ROSModeGateway || mode == ROSModeAddressList) {
+			auxErr = errors.Join(auxErr, c.reconcileManagedContainerIPv6(ctx, conn, liveIP, mgr.LanIface()))
+		}
+		cancel()
+		c.setContainerIPSyncError(auxErr)
+		if coreErr != nil {
+			c.recordFailure(coreErr.Error(), true, isPeriodic)
+			return coreErr
+		}
+	}
 
 	if mode == ROSModeGateway {
 		c.configureBGPFromState()
-		if !isPeriodic {
+		if enabled {
 			c.recordModeSuccess(conn, "", 0, 0, 0, 0, 0, "", isPeriodic)
 		}
 		return nil
 	}
 
 	if mode == ROSModeBGP {
+		if isPeriodic && !nextRetry.IsZero() && time.Now().Before(nextRetry) {
+			return nil
+		}
 		c.configureBGPFromState()
 		c.mu.Lock()
 		pol := c.policy
@@ -1037,6 +1078,20 @@ func (c *ROSClient) syncLocked(mgr *TunnelManager, isPeriodic bool) error {
 	return nil
 }
 
+func (c *ROSClient) setContainerIPSyncError(err error) {
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	c.mu.Lock()
+	changed := c.status.IPSyncError != msg
+	c.status.IPSyncError = msg
+	c.mu.Unlock()
+	if changed && c.logger != nil && msg != "" {
+		c.logger.Logf("ROS container IP reconciliation error: %s", msg)
+	}
+}
+
 func (c *ROSClient) recordFailure(errText string, applyBackoff, isPeriodic bool) {
 	now := time.Now()
 	shouldLog := false
@@ -1174,8 +1229,10 @@ func (c *ROSClient) TestConnection(override *AppSettings) ROSTestResult {
 			pass = conn.pass
 		}
 		gw := normalizeROSContainerIP(override.ROSContainerIP)
-		if gw == "" {
-			gw = c.autoOrDefaultGatewayIP()
+		if liveIP := c.liveContainerIPv4(); liveIP != "" {
+			gw = liveIP
+		} else if gw == "" {
+			gw = defaultROSContainerIP
 		}
 		ovCopy := *override
 		ovCopy.ROSURL = baseURL
@@ -1830,14 +1887,30 @@ func detectInterfaceIPv4(ifaceName string) string {
 	if err != nil {
 		return ""
 	}
+	return uniqueInterfaceIPv4(addrs)
+}
+
+// Refuse to guess when an interface has more than one usable IPv4 address.
+func uniqueInterfaceIPv4(addrs []net.Addr) string {
+	var selected netip.Addr
 	for _, a := range addrs {
-		if ipn, ok := a.(*net.IPNet); ok && ipn.IP != nil {
-			if ip4 := ipn.IP.To4(); ip4 != nil {
-				return ip4.String()
-			}
+		ipn, ok := a.(*net.IPNet)
+		if !ok || ipn.IP.To4() == nil {
+			continue
 		}
+		ip, ok := netip.AddrFromSlice(ipn.IP.To4())
+		if !ok || !ip.IsGlobalUnicast() || ip.IsLinkLocalUnicast() {
+			continue
+		}
+		if selected.IsValid() && selected != ip {
+			return ""
+		}
+		selected = ip
 	}
-	return ""
+	if !selected.IsValid() {
+		return ""
+	}
+	return selected.String()
 }
 
 func detectInterfaceIPv6(ifaceName string) string {
