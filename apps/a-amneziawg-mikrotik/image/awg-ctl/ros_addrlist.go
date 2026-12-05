@@ -14,15 +14,16 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
-	rosStaticComment      = "awg-ctl:static"
-	rosDynCommentPrefix   = "awg-ctl:dyn:"
-	rosStaticAddrTimeout  = "1d 00:00:00"
-	maxDynStoreEntries    = 4096
-	livePushTimeout       = 1500 * time.Millisecond
-	liveBreakerCooldown   = 15 * time.Second
+	rosStaticComment     = "awg-ctl:static"
+	rosDynCommentPrefix  = "awg-ctl:dyn:"
+	rosStaticAddrTimeout = "1d 00:00:00"
+	maxDynStoreEntries   = 4096
+	livePushTimeout      = 1500 * time.Millisecond
+	liveBreakerCooldown  = 15 * time.Second
 )
 
 // DynEntry represents one DNS-learned IPv4 host persisted in ros-dynamic.json.
@@ -355,17 +356,29 @@ func isManagedROSComment(comment string) bool {
 	return c == "awg-ctl" || c == rosStaticComment || strings.HasPrefix(c, "awg-ctl:")
 }
 
-func formatDynComment(domain string) string {
+func formatCommentRule(rule string) string {
+	r := strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "").Replace(rule))
+	if r == "" {
+		r = "unknown"
+	}
+	if len(r) > 128 {
+		end := 128
+		for end > 0 && !utf8.RuneStart(r[end]) {
+			end--
+		}
+		r = r[:end] + "..."
+	}
+	return r
+}
+
+func formatDynComment(domain, rule string) string {
 	d := normalizeDomain(domain)
 	d = strings.ReplaceAll(d, "\r", "")
 	d = strings.ReplaceAll(d, "\n", "")
 	if len(d) > 64 {
 		d = d[:64]
 	}
-	if d == "" {
-		return "awg-ctl:dyn"
-	}
-	return rosDynCommentPrefix + d
+	return rosDynCommentPrefix + d + " | rule=" + formatCommentRule(rule)
 }
 
 // normalizeAddrListKey converts prefixes to RouterOS canonical form:
@@ -762,7 +775,7 @@ func (c *ROSClient) buildDesiredAddressList(conn rosConnConfig, mgr *TunnelManag
 			}
 			planOut.desired[key] = addrListDesired{
 				Key:     key,
-				Comment: rosStaticComment,
+				Comment: rosStaticComment + " | rule=" + formatCommentRule(plan.PrefixRules[pfx]),
 				Timeout: rosStaticAddrTimeout,
 				TTL:     staticTTL,
 			}
@@ -790,7 +803,7 @@ func (c *ROSClient) buildDesiredAddressList(conn rosConnConfig, mgr *TunnelManag
 			}
 			planOut.desired[key] = addrListDesired{
 				Key:     key,
-				Comment: formatDynComment(entry.Domain),
+				Comment: formatDynComment(entry.Domain, entry.Rule),
 				Timeout: dynTimeoutStr,
 				TTL:     dynTTL,
 				IsDyn:   true,
@@ -976,7 +989,7 @@ func (c *ROSClient) ensureDynamicIPs(domain, matchedRule string, ips []netip.Add
 		return
 	}
 
-	comment := formatDynComment(domain)
+	comment := formatDynComment(domain, matchedRule)
 	usedTransport := ""
 	for _, addr := range toPush {
 		ctx, cancel := context.WithTimeout(context.Background(), livePushTimeout)

@@ -789,7 +789,11 @@ type PolicyRouterOSRuleStat struct {
 // safe to synchronize to RouterOS (address-list or BGP) without overriding higher
 // DIRECT/DROP rules or excluded host/management IPs.
 type PolicyRouterOSPlan struct {
-	Prefixes        []netip.Prefix           `json:"-"`
+	Prefixes []netip.Prefix `json:"-"`
+	// PrefixRules records the first PROXY rule that emitted each prefix, including
+	// prefixes carved around an earlier exclusion. Deduplicated candidates do not
+	// replace the rule that originally emitted the prefix.
+	PrefixRules     map[netip.Prefix]string  `json:"-"`
 	TotalCandidates int                      `json:"total_candidates"`
 	ExcludedCount   int                      `json:"excluded_count,omitempty"`
 	DedupedCount    int                      `json:"deduped_count,omitempty"`
@@ -966,7 +970,7 @@ func (p *PolicyEngine) ComputeRouterOSPrefixes(limit int, exclude ...netip.Addr)
 	geo := p.geo
 	p.mu.RUnlock()
 
-	plan := PolicyRouterOSPlan{Limit: limit}
+	plan := PolicyRouterOSPlan{Limit: limit, PrefixRules: make(map[netip.Prefix]string)}
 
 	blockTrie := newIPv4PrefixTrie()
 	proxyTrie := newIPv4PrefixTrie()
@@ -1000,6 +1004,7 @@ func (p *PolicyEngine) ComputeRouterOSPrefixes(limit int, exclude ...netip.Addr)
 		if !blockTrie.hasOverlap(m) {
 			proxyTrie.insert(m)
 			plan.Prefixes = append(plan.Prefixes, m)
+			plan.PrefixRules[m] = stat.Matcher
 			stat.Emitted++
 			return
 		}
@@ -1041,6 +1046,7 @@ func (p *PolicyEngine) ComputeRouterOSPrefixes(limit int, exclude ...netip.Addr)
 			}
 			proxyTrie.insert(sub)
 			plan.Prefixes = append(plan.Prefixes, sub)
+			plan.PrefixRules[sub] = stat.Matcher
 			stat.Emitted++
 		}
 	}

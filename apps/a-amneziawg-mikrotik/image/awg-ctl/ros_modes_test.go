@@ -439,6 +439,10 @@ func TestAddressListModeSyncLiveDNSRebootRecoveryAndManualPreserve(t *testing.T)
 		Comment:  "lan",
 		Disabled: "false",
 	}
+	binSrv.addrs["*903"] = mockBinAddrEntry{
+		ID: "*903", List: "AmneziaWGRoS", Address: "203.0.113.0/24",
+		Comment: rosStaticComment, Timeout: "01:00:00", Disabled: "false",
+	}
 	binSrv.mu.Unlock()
 
 	httpSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
@@ -486,7 +490,17 @@ func TestAddressListModeSyncLiveDNSRebootRecoveryAndManualPreserve(t *testing.T)
 		t.Fatalf("expected cached DNS IP not to rewrite ROS, addCalls=%d", binSrv.addCalls)
 	}
 
-	// 2. Full SyncAll reconciles static CIDR, keeps live dynamic IP, removes stale awg-ctl *901, preserves *900 and *902
+	// Simulate an existing entry created by an older version; reconciliation must update it.
+	binSrv.mu.Lock()
+	for id, entry := range binSrv.addrs {
+		if entry.Address == "142.250.74.14" {
+			entry.Comment = "awg-ctl:dyn:www.youtube.com"
+			binSrv.addrs[id] = entry
+		}
+	}
+	binSrv.mu.Unlock()
+
+	// 2. Full SyncAll reconciles static CIDR, updates the old comment and preserves manual entries.
 	if err := ros.SyncAll(mgr); err != nil {
 		t.Fatalf("SyncAll failed: %v", err)
 	}
@@ -496,10 +510,10 @@ func TestAddressListModeSyncLiveDNSRebootRecoveryAndManualPreserve(t *testing.T)
 	_, deletedStale := binSrv.addrs["*901"]
 	var foundStatic, foundDyn bool
 	for _, e := range binSrv.addrs {
-		if e.Address == "203.0.113.0/24" && e.Comment == rosStaticComment && e.Timeout != "" {
+		if e.Address == "203.0.113.0/24" && e.Comment == "awg-ctl:static | rule=cidr:203.0.113.0/24" && e.Timeout != "" {
 			foundStatic = true
 		}
-		if e.Address == "142.250.74.14" && e.Comment == "awg-ctl:dyn:www.youtube.com" {
+		if e.Address == "142.250.74.14" && e.Comment == "awg-ctl:dyn:www.youtube.com | rule=domain:youtube.com" {
 			foundDyn = true
 		}
 	}
@@ -563,7 +577,7 @@ func TestBGPWireAndLiveSessionAnnounceWithdraw(t *testing.T) {
 	peerPort := ln.Addr().(*net.TCPAddr).Port
 
 	type peerEvent struct {
-		msgType  byte
+		msgType   byte
 		withdrawn []netip.Prefix
 		nlri      []netip.Prefix
 	}
@@ -842,15 +856,15 @@ func TestROSProvisionAddressListAndBGP(t *testing.T) {
 	ros.SetAutoGatewayFn(func() string { return "172.18.0.99" })
 
 	s := AppSettings{
-		ROSURL:          srv.URL,
-		ROSUser:         "admin",
-		ROSPass:         "pass",
-		ROSMode:         ROSModeAddressList,
-		ROSUseBinaryAPI: false,
-		ROSAddressList:  "AmneziaWGRoS",
-		ROSRouteTable:   "AmneziaWGRoS",
-		ROSBGPLocalAS:   65511,
-		ROSBGPRemoteAS:  65510,
+		ROSURL:           srv.URL,
+		ROSUser:          "admin",
+		ROSPass:          "pass",
+		ROSMode:          ROSModeAddressList,
+		ROSUseBinaryAPI:  false,
+		ROSAddressList:   "AmneziaWGRoS",
+		ROSRouteTable:    "AmneziaWGRoS",
+		ROSBGPLocalAS:    65511,
+		ROSBGPRemoteAS:   65510,
 		ROSBGPRouteTable: "main",
 	}
 	ros.Configure(s)
@@ -1508,13 +1522,13 @@ func TestGeoIPCarvingCanonicalSeedingAndManualSync(t *testing.T) {
 	binSrv.mu.Lock()
 	var hasMeta, hasYT, hasCFCarved, hasRULeak bool
 	for _, e := range binSrv.addrs {
-		if e.Address == "157.240.22.35" && e.Comment == "awg-ctl:dyn:meta.com" {
+		if e.Address == "157.240.22.35" && e.Comment == "awg-ctl:dyn:meta.com | rule=geosite:meta" {
 			hasMeta = true
 		}
-		if e.Address == "142.250.74.14" && e.Comment == "awg-ctl:dyn:youtube.com" {
+		if e.Address == "142.250.74.14" && e.Comment == "awg-ctl:dyn:youtube.com | rule=geosite:youtube" {
 			hasYT = true
 		}
-		if strings.HasPrefix(e.Address, "104.16.") && e.Comment == rosStaticComment {
+		if strings.HasPrefix(e.Address, "104.16.") && e.Comment == "awg-ctl:static | rule=geoip:cloudflare" {
 			hasCFCarved = true
 			if p, err := netip.ParsePrefix(e.Address); err == nil && p.Overlaps(netip.MustParsePrefix("104.16.5.0/24")) {
 				hasRULeak = true

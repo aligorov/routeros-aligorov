@@ -318,16 +318,16 @@ func TestDomainDiscovererFullPipelineWithROSStaticDNSAndCache(t *testing.T) {
 	ros.Configure(st.Get())
 	ros.resolveSeedFn = func(_ context.Context, domain string) []netip.Addr {
 		ipMap := map[string]string{
-			"pionex.com":        "104.18.10.1",
-			"www.pionex.com":    "104.18.10.2",
-			"ws.pionex.com":     "104.18.10.3",
+			"pionex.com":         "104.18.10.1",
+			"www.pionex.com":     "104.18.10.2",
+			"ws.pionex.com":      "104.18.10.3",
 			"futures.pionex.com": "104.18.10.4",
-			"pay.pionex.com":    "104.18.10.5",
-			"static.pionex.com": "104.18.10.6",
-			"cdn-h5.pionex.com": "104.18.10.7",
-			"socket.pionex.com": "104.18.10.8",
-			"api.pionex.com":    "104.18.10.9",
-			"auth.pionex.com":   "104.18.10.99", // Must be blocked by DIRECT,full:auth.pionex.com
+			"pay.pionex.com":     "104.18.10.5",
+			"static.pionex.com":  "104.18.10.6",
+			"cdn-h5.pionex.com":  "104.18.10.7",
+			"socket.pionex.com":  "104.18.10.8",
+			"api.pionex.com":     "104.18.10.9",
+			"auth.pionex.com":    "104.18.10.99", // Must be blocked by DIRECT,full:auth.pionex.com
 		}
 		if s, ok := ipMap[domain]; ok {
 			return []netip.Addr{netip.MustParseAddr(s)}
@@ -372,16 +372,16 @@ func TestDomainDiscovererFullPipelineWithROSStaticDNSAndCache(t *testing.T) {
 	rosMu.Unlock()
 
 	expectedHosts := map[string]string{
-		"104.18.10.1":   "awg-ctl:dyn:pionex.com",
-		"104.18.10.2":   "awg-ctl:dyn:www.pionex.com",
-		"104.18.10.3":   "awg-ctl:dyn:ws.pionex.com",
-		"104.18.10.4":   "awg-ctl:dyn:futures.pionex.com",
-		"104.18.10.5":   "awg-ctl:dyn:pay.pionex.com",
-		"104.18.10.6":   "awg-ctl:dyn:static.pionex.com",
-		"104.18.10.7":   "awg-ctl:dyn:cdn-h5.pionex.com",
-		"104.18.10.8":   "awg-ctl:dyn:socket.pionex.com",
-		"104.18.10.9":   "awg-ctl:dyn:api.pionex.com",
-		"198.51.100.77": "awg-ctl:dyn:cached.pionex.com",
+		"104.18.10.1":   "awg-ctl:dyn:pionex.com | rule=wildcard:*.pionex.com",
+		"104.18.10.2":   "awg-ctl:dyn:www.pionex.com | rule=wildcard:*.pionex.com",
+		"104.18.10.3":   "awg-ctl:dyn:ws.pionex.com | rule=wildcard:*.pionex.com",
+		"104.18.10.4":   "awg-ctl:dyn:futures.pionex.com | rule=wildcard:*.pionex.com",
+		"104.18.10.5":   "awg-ctl:dyn:pay.pionex.com | rule=wildcard:*.pionex.com",
+		"104.18.10.6":   "awg-ctl:dyn:static.pionex.com | rule=wildcard:*.pionex.com",
+		"104.18.10.7":   "awg-ctl:dyn:cdn-h5.pionex.com | rule=wildcard:*.pionex.com",
+		"104.18.10.8":   "awg-ctl:dyn:socket.pionex.com | rule=wildcard:*.pionex.com",
+		"104.18.10.9":   "awg-ctl:dyn:api.pionex.com | rule=wildcard:*.pionex.com",
+		"198.51.100.77": "awg-ctl:dyn:cached.pionex.com | rule=wildcard:*.pionex.com",
 	}
 	for ip, wantComment := range expectedHosts {
 		if got := pushedByIP[ip]; got != wantComment {
