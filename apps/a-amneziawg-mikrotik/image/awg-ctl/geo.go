@@ -101,6 +101,7 @@ type GeoStatus struct {
 	GeoIPUpdated      string         `json:"geoip_updated,omitempty"`
 	GeoIPCategories   []string       `json:"geoip_categories"`
 	GeoIPCounts       map[string]int `json:"geoip_counts,omitempty"`
+	GeoIPIPv4Counts   map[string]int `json:"geoip_ipv4_counts,omitempty"`
 	LastError         string         `json:"last_error,omitempty"`
 }
 
@@ -193,8 +194,16 @@ func (g *GeoStore) Status() GeoStatus {
 		activeSiteCounts[k] = v.Count
 	}
 	activeIPCounts := map[string]int{}
+	activeIPv4Counts := map[string]int{}
 	for k, v := range g.ips {
 		activeIPCounts[k] = len(v.Prefixes)
+		v4 := 0
+		for _, pfx := range v.Prefixes {
+			if isSyncableIPv4Prefix(pfx) {
+				v4++
+			}
+		}
+		activeIPv4Counts[k] = v4
 	}
 
 	return GeoStatus{
@@ -208,6 +217,7 @@ func (g *GeoStore) Status() GeoStatus {
 		GeoIPUpdated:      g.meta.GeoIPUpdated,
 		GeoIPCategories:   ipCats,
 		GeoIPCounts:       activeIPCounts,
+		GeoIPIPv4Counts:   activeIPv4Counts,
 		LastError:         g.lastErr,
 	}
 }
@@ -371,13 +381,88 @@ func (g *GeoStore) CategoryIPs(cat string) *GeoIPCategory {
 	return g.ips[strings.ToLower(cat)]
 }
 
+func seedCategoryTokens(cat string) []string {
+	var out []string
+	for _, tok := range strings.FieldsFunc(strings.ToLower(cat), func(r rune) bool {
+		return r == '-' || r == '_' || r == '!'
+	}) {
+		if tok == "" || tok == "category" || tok == "cn" || tok == "non" || tok == "all" || tok == "tld" || len(tok) < 2 {
+			continue
+		}
+		out = append(out, tok)
+	}
+	return out
+}
+
+func isNoisySeedPrefix(d string) bool {
+	for _, pfx := range []string{"ad.", "ads.", "analytics.", "metrics.", "telemetry.", "tracking.", "pixel.", "stats.", "log."} {
+		if strings.HasPrefix(d, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func sortSeedCandidates(cat string, list []string) {
+	tokens := seedCategoryTokens(cat)
+	score := func(d string) (noisy int, labelDiff int, kwRank int, length int) {
+		if isNoisySeedPrefix(d) {
+			noisy = 1
+		}
+		dots := strings.Count(d, ".")
+		if dots > 1 {
+			labelDiff = dots - 1
+		}
+		// Match SLD/host label against category keywords (e.g. youtube.com before ads.youtube.com, roblox.com before goblox.com).
+		kwRank = 2
+		parts := strings.Split(d, ".")
+		sld := ""
+		if len(parts) >= 2 {
+			sld = parts[len(parts)-2]
+		}
+		for _, tok := range tokens {
+			if sld == tok || (len(parts) >= 1 && parts[0] == tok) {
+				kwRank = 0
+				break
+			}
+			if strings.Contains(d, tok) && kwRank > 1 {
+				kwRank = 1
+			}
+		}
+		return noisy, labelDiff, kwRank, len(d)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		a, b := list[i], list[j]
+		na, la, ka, lena := score(a)
+		nb, lb, kb, lenb := score(b)
+		if na != nb {
+			return na < nb
+		}
+		// Brand/category match ranks highest when dot-depth is shallow (e.g. gemini.google.com vs unrelated subdomains).
+		if ka != kb && la <= 2 && lb <= 2 {
+			return ka < kb
+		}
+		if la != lb {
+			return la < lb
+		}
+		if ka != kb {
+			return ka < kb
+		}
+		if lena != lenb {
+			return lena < lenb
+		}
+		return a < b
+	})
+}
+
 // SiteSeedDomains returns a deterministic bounded sample of concrete domains from a GeoSite category.
 func (g *GeoStore) SiteSeedDomains(cat string, limit int) []string {
 	if g == nil || limit <= 0 {
 		return nil
 	}
+	normCat := strings.ToLower(strings.TrimSpace(cat))
 	g.mu.RLock()
-	c := g.sites[strings.ToLower(strings.TrimSpace(cat))]
+	c := g.sites[normCat]
 	if c == nil {
 		g.mu.RUnlock()
 		return nil
@@ -396,20 +481,32 @@ func (g *GeoStore) SiteSeedDomains(cat string, limit int) []string {
 	}
 	g.mu.RUnlock()
 
-	sort.Strings(roots)
-	sort.Strings(fulls)
+	sortSeedCandidates(normCat, roots)
+	sortSeedCandidates(normCat, fulls)
 
 	seen := make(map[string]struct{}, limit)
 	out := make([]string, 0, limit)
-	for _, list := range [][]string{roots, fulls} {
-		for _, d := range list {
-			if _, dup := seen[d]; dup {
-				continue
+	// Interleave roots and fulls so categories rich in Root domains still include canonical Full entries (e.g. gemini.google.com).
+	maxLen := len(roots)
+	if len(fulls) > maxLen {
+		maxLen = len(fulls)
+	}
+	for i := 0; i < maxLen && len(out) < limit; i++ {
+		if i < len(roots) {
+			d := roots[i]
+			if _, dup := seen[d]; !dup {
+				seen[d] = struct{}{}
+				out = append(out, d)
 			}
-			seen[d] = struct{}{}
-			out = append(out, d)
-			if len(out) >= limit {
-				return out
+		}
+		if len(out) >= limit {
+			break
+		}
+		if i < len(fulls) {
+			d := fulls[i]
+			if _, dup := seen[d]; !dup {
+				seen[d] = struct{}{}
+				out = append(out, d)
 			}
 		}
 	}
@@ -496,9 +593,21 @@ func parseGeoSiteBlob(data []byte, needed map[string]bool) (map[string]int, map[
 			return nil, nil, err
 		}
 		if code != "" {
-			counts[code] = domCount
+			counts[code] += domCount
 			if cat != nil {
-				out[code] = cat
+				if prev := out[code]; prev != nil {
+					for k := range cat.Full {
+						prev.Full[k] = struct{}{}
+					}
+					for k := range cat.Root {
+						prev.Root[k] = struct{}{}
+					}
+					prev.Plains = append(prev.Plains, cat.Plains...)
+					prev.Regexes = append(prev.Regexes, cat.Regexes...)
+					prev.Count += cat.Count
+				} else {
+					out[code] = cat
+				}
 			}
 		}
 	}
@@ -609,9 +718,14 @@ func parseGeoIPBlob(data []byte, needed map[string]bool) (map[string]int, map[st
 			return nil, nil, err
 		}
 		if code != "" {
-			counts[code] = cidrCount
+			counts[code] += cidrCount
 			if cat != nil {
-				out[code] = cat
+				if prev := out[code]; prev != nil {
+					prev.Prefixes = append(prev.Prefixes, cat.Prefixes...)
+					prev.InverseMatch = prev.InverseMatch || cat.InverseMatch
+				} else {
+					out[code] = cat
+				}
 			}
 		}
 	}

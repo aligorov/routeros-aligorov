@@ -1300,3 +1300,230 @@ func TestROSDualStackIPv6Provisioning(t *testing.T) {
 		t.Fatalf("expected CLI script to contain dual-stack IPv6 rules, got:\n%s", cli)
 	}
 }
+
+func TestGeoIPCarvingCanonicalSeedingAndManualSync(t *testing.T) {
+	dir := t.TempDir()
+	logger := NewRingLogger(100)
+	st, err := NewSettingsStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	geoDir := filepath.Join(dir, "geo")
+	if err := os.MkdirAll(geoDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	dom := func(kind uint64, val string) []byte {
+		var b []byte
+		b = append(b, pbTagVarint(1, kind)...)
+		b = append(b, pbTagBytes(2, []byte(val))...)
+		return b
+	}
+	cidr := func(ip []byte, prefix uint64) []byte {
+		var b []byte
+		b = append(b, pbTagBytes(1, ip)...)
+		b = append(b, pbTagVarint(2, prefix)...)
+		return b
+	}
+
+	// Build geosite.dat with noisy alphabetical domains alongside canonical ones + 18 categories.
+	var siteBlob []byte
+	addSite := func(name string, doms ...string) {
+		entry := pbTagBytes(1, []byte(name))
+		for _, d := range doms {
+			entry = append(entry, pbTagBytes(2, dom(2, d))...)
+		}
+		siteBlob = append(siteBlob, pbTagBytes(1, entry)...)
+	}
+	addSite("youtube", "ads.youtube.com", "analytics.youtube.com", "youtube.com", "youtu.be")
+	addSite("instagram", "achetardesfollowersinstagram.com", "instagram.com")
+	addSite("roblox", "goblox.com", "roblox.com")
+	for i := 1; i <= 16; i++ {
+		n := strconv.Itoa(i)
+		addSite("cat"+n, "svc"+n+"a.example", "svc"+n+"b.example", "svc"+n+"c.example")
+	}
+	addSite("meta", "ads.meta.com", "meta.com", "facebook.com")
+	if err := writeTestFile(filepath.Join(geoDir, "geosite.dat"), string(siteBlob)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build geoip.dat: ru overlaps 104.16.5.0/24 inside cloudflare 104.16.0.0/20 + 172.64.0.0/16.
+	ruEntry := append(pbTagBytes(1, []byte("RU")), pbTagBytes(2, cidr([]byte{104, 16, 5, 0}, 24))...)
+	cfEntry := append(pbTagBytes(1, []byte("CLOUDFLARE")), pbTagBytes(2, cidr([]byte{104, 16, 0, 0}, 20))...)
+	cfEntry = append(cfEntry, pbTagBytes(2, cidr([]byte{172, 64, 0, 0}, 16))...)
+	ipBlob := append(pbTagBytes(1, ruEntry), pbTagBytes(1, cfEntry)...)
+	if err := writeTestFile(filepath.Join(geoDir, "geoip.dat"), string(ipBlob)); err != nil {
+		t.Fatal(err)
+	}
+
+	binSrv := startMockROSBinServer(t, "user1", "pass", false)
+	binSrv.mu.Lock()
+	// Active manual entry covering 172.64.0.0/16 (should be preserved and reported as static_manual_covered)
+	binSrv.addrs["*50"] = mockBinAddrEntry{
+		ID:       "*50",
+		List:     "zapresenka",
+		Address:  "172.64.0.0/16",
+		Comment:  "manual cf",
+		Disabled: "false",
+	}
+	// Disabled manual entry covering 203.0.113.0/24 (should NOT falsely count as active synced)
+	binSrv.addrs["*51"] = mockBinAddrEntry{
+		ID:       "*51",
+		List:     "zapresenka",
+		Address:  "203.0.113.0/24",
+		Comment:  "manual disabled",
+		Disabled: "true",
+	}
+	binSrv.mu.Unlock()
+
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		http.NotFound(rw, r)
+	}))
+	defer httpSrv.Close()
+
+	_, err = st.Update(SettingsUpdate{AppSettings: AppSettings{
+		DefaultPolicy:        "direct",
+		ROSURL:               httpSrv.URL,
+		ROSUser:              "user1",
+		ROSPass:              "pass",
+		ROSMode:              ROSModeAddressList,
+		ROSUseBinaryAPI:      true,
+		ROSAPIPort:           binSrv.Port(),
+		ROSAddressList:       "zapresenka",
+		ROSDynamicTimeout:    "12:00:00",
+		ROSSyncPolicyCIDRs:   true,
+		ROSStaticPrefixLimit: 25000,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	geo := NewGeoStore(dir, logger)
+	pol := NewPolicyEngine(dir, st, geo, nil, logger)
+
+	var rb strings.Builder
+	rb.WriteString("DIRECT,geoip:ru\n")
+	rb.WriteString("PROXY,geosite:youtube\n")
+	rb.WriteString("PROXY,geosite:instagram\n")
+	rb.WriteString("PROXY,geosite:roblox\n")
+	rb.WriteString("PROXY,geoip:cloudflare\n")
+	rb.WriteString("PROXY,cidr:203.0.113.0/24\n")
+	rb.WriteString("PROXY,geoip:nonexistent\n")
+	for i := 1; i <= 16; i++ {
+		rb.WriteString("PROXY,geosite:cat" + strconv.Itoa(i) + "\n")
+	}
+	rb.WriteString("PROXY,geosite:meta\n")
+	if _, err := pol.SaveRules(rb.String()); err != nil && !strings.Contains(err.Error(), "netlink") {
+		// ApplyRouting may be a no-op because mgr is nil
+		t.Fatalf("SaveRules unexpected err: %v", err)
+	}
+
+	// 1. Canonical SiteSeedDomains ranking
+	ytSeeds := geo.SiteSeedDomains("youtube", 2)
+	if len(ytSeeds) < 2 || ytSeeds[0] == "ads.youtube.com" || ytSeeds[1] == "ads.youtube.com" {
+		t.Fatalf("expected youtube.com & youtu.be before ads.youtube.com, got %v", ytSeeds)
+	}
+	igSeeds := geo.SiteSeedDomains("instagram", 1)
+	if len(igSeeds) != 1 || igSeeds[0] != "instagram.com" {
+		t.Fatalf("expected instagram.com first, got %v", igSeeds)
+	}
+	rbSeeds := geo.SiteSeedDomains("roblox", 1)
+	if len(rbSeeds) != 1 || rbSeeds[0] != "roblox.com" {
+		t.Fatalf("expected roblox.com before goblox.com, got %v", rbSeeds)
+	}
+
+	// 2. GeoIP carving around DIRECT geoip:ru overlap
+	plan := pol.ComputeRouterOSPrefixes(25000)
+	if len(plan.SkippedRules) != 1 || !strings.Contains(plan.SkippedRules[0], "geoip:nonexistent") {
+		t.Fatalf("expected skipped geoip:nonexistent, got %+v", plan.SkippedRules)
+	}
+	coveredClean := false
+	leakedRU := false
+	for _, pfx := range plan.Prefixes {
+		if pfx.Contains(netip.MustParseAddr("104.16.0.10")) {
+			coveredClean = true
+		}
+		if pfx.Overlaps(netip.MustParsePrefix("104.16.5.0/24")) {
+			leakedRU = true
+		}
+	}
+	if !coveredClean || leakedRU {
+		t.Fatalf("expected carved cloudflare keeping 104.16.0.10 without 104.16.5.0/24: covered=%v leakedRU=%v prefixes=%v",
+			coveredClean, leakedRU, plan.Prefixes)
+	}
+
+	// 3. Manual POST /api/ros/sync runs domain seeding even at #20 (meta.com) + syncs carved GeoIPs
+	ros := NewROSClient(dir, logger)
+	defer ros.Close()
+	ros.SetPolicy(pol)
+	ros.Configure(st.Get())
+	ros.resolveSeedFn = func(_ context.Context, domain string) []netip.Addr {
+		switch domain {
+		case "youtube.com":
+			return []netip.Addr{netip.MustParseAddr("142.250.74.14")}
+		case "instagram.com":
+			return []netip.Addr{netip.MustParseAddr("157.240.1.174")}
+		case "roblox.com":
+			return []netip.Addr{netip.MustParseAddr("128.116.114.3")}
+		case "meta.com":
+			return []netip.Addr{netip.MustParseAddr("157.240.22.35")}
+		default:
+			return nil
+		}
+	}
+
+	ws := &WebServer{
+		settings: st,
+		policy:   pol,
+		geo:      geo,
+		ros:      ros,
+		logger:   logger,
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/ros/sync", nil)
+	rec := httptest.NewRecorder()
+	ws.handleROSSync(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/ros/sync failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var syncResp struct {
+		OK  bool          `json:"ok"`
+		ROS ROSSyncStatus `json:"ros"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &syncResp); err != nil {
+		t.Fatal(err)
+	}
+	if !syncResp.OK || syncResp.ROS.DynSynced != 4 {
+		t.Fatalf("expected 4 dynamically seeded IPs (incl. #20 meta.com), got %+v", syncResp.ROS)
+	}
+	if syncResp.ROS.StaticManualCovered != 1 || syncResp.ROS.DisabledConflicts != 1 {
+		t.Fatalf("expected StaticManualCovered=1 & DisabledConflicts=1, got %+v", syncResp.ROS)
+	}
+	if len(syncResp.ROS.SkippedRules) != 1 || !strings.Contains(syncResp.ROS.SkippedRules[0], "geoip:nonexistent") {
+		t.Fatalf("expected skipped rule reported in ROSSyncStatus, got %+v", syncResp.ROS.SkippedRules)
+	}
+
+	// Verify meta.com & youtube.com & carved cloudflare CIDRs actually exist on RouterOS
+	binSrv.mu.Lock()
+	var hasMeta, hasYT, hasCFCarved, hasRULeak bool
+	for _, e := range binSrv.addrs {
+		if e.Address == "157.240.22.35" && e.Comment == "awg-ctl:dyn:meta.com" {
+			hasMeta = true
+		}
+		if e.Address == "142.250.74.14" && e.Comment == "awg-ctl:dyn:youtube.com" {
+			hasYT = true
+		}
+		if strings.HasPrefix(e.Address, "104.16.") && e.Comment == rosStaticComment {
+			hasCFCarved = true
+			if p, err := netip.ParsePrefix(e.Address); err == nil && p.Overlaps(netip.MustParsePrefix("104.16.5.0/24")) {
+				hasRULeak = true
+			}
+		}
+	}
+	binSrv.mu.Unlock()
+	if !hasMeta || !hasYT || !hasCFCarved || hasRULeak {
+		t.Fatalf("unexpected RouterOS address-list entries: meta=%v yt=%v cfCarved=%v ruLeak=%v",
+			hasMeta, hasYT, hasCFCarved, hasRULeak)
+	}
+}

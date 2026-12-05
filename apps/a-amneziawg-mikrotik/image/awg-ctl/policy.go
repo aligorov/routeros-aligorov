@@ -629,16 +629,32 @@ func (p *PolicyEngine) matchStaticIPLocked(addr netip.Addr) (PolicyAction, strin
 	return "", "", false
 }
 
+// PolicyRouterOSRuleStat reports static IPv4 prefix computation results for one CIDR/GeoIP rule.
+type PolicyRouterOSRuleStat struct {
+	Line       int          `json:"line"`
+	Matcher    string       `json:"matcher"`
+	Action     PolicyAction `json:"action"`
+	Candidates int          `json:"candidates"`
+	IPv6Count  int          `json:"ipv6_count,omitempty"`
+	Emitted    int          `json:"emitted"`
+	Excluded   int          `json:"excluded,omitempty"`
+	Deduped    int          `json:"deduped,omitempty"`
+	Dropped    int          `json:"dropped,omitempty"`
+	Note       string       `json:"note,omitempty"`
+}
+
 // PolicyRouterOSPlan describes the static IPv4 prefixes from explicit PROXY rules
 // safe to synchronize to RouterOS (address-list or BGP) without overriding higher
 // DIRECT/DROP rules or excluded host/management IPs.
 type PolicyRouterOSPlan struct {
-	Prefixes        []netip.Prefix
-	TotalCandidates int
-	ExcludedCount   int
-	DroppedByLimit  int
-	Limit           int
-	SkippedRules    []string
+	Prefixes        []netip.Prefix           `json:"-"`
+	TotalCandidates int                      `json:"total_candidates"`
+	ExcludedCount   int                      `json:"excluded_count,omitempty"`
+	DedupedCount    int                      `json:"deduped_count,omitempty"`
+	DroppedByLimit  int                      `json:"dropped_by_limit,omitempty"`
+	Limit           int                      `json:"limit"`
+	SkippedRules    []string                 `json:"skipped_rules,omitempty"`
+	RuleStats       []PolicyRouterOSRuleStat `json:"rule_stats,omitempty"`
 }
 
 type ipv4TrieNode struct {
@@ -764,64 +780,40 @@ func prefixCoveredBy(a, b netip.Prefix) bool {
 	return bm.Bits() <= am.Bits() && bm.Contains(am.Addr())
 }
 
-// subtractPrefix returns the sub-prefixes of p that do not overlap cut.
-func subtractPrefix(p, cut netip.Prefix) []netip.Prefix {
+// subtractBlockTrie carves p into maximal disjoint sub-prefixes that do not overlap
+// any prefix recorded in blockTrie, stopping cleanly before maxCarveBits or maxPieces.
+// Safety invariant: every returned prefix is guaranteed to have !blockTrie.hasOverlap(sub).
+func subtractBlockTrie(p netip.Prefix, blockTrie *ipv4PrefixTrie, maxCarveBits, maxPieces int) (clean []netip.Prefix, excluded int) {
 	pm := p.Masked()
-	cm := cut.Masked()
-	if !pm.Overlaps(cm) {
-		return []netip.Prefix{pm}
+	if maxPieces <= 0 {
+		maxPieces = 1024
 	}
-	if cm.Bits() <= pm.Bits() {
-		return nil
-	}
-	var out []netip.Prefix
-	cur := pm
-	cutIP := prefixToUint32(cm)
-	for bitIdx := pm.Bits(); bitIdx < cm.Bits(); bitIdx++ {
-		base := prefixToUint32(cur)
-		maskBit := uint32(1) << uint(31-bitIdx)
-		cutGoesRight := (cutIP & maskBit) != 0
-		if cutGoesRight {
-			// Sibling with bit=0 is disjoint from cut
-			out = append(out, netip.PrefixFrom(uint32ToAddr4(base), bitIdx+1))
-			cur = netip.PrefixFrom(uint32ToAddr4(base|maskBit), bitIdx+1)
-		} else {
-			// Sibling with bit=1 is disjoint from cut
-			out = append(out, netip.PrefixFrom(uint32ToAddr4(base|maskBit), bitIdx+1))
-			cur = netip.PrefixFrom(uint32ToAddr4(base), bitIdx+1)
-		}
-	}
-	return out
-}
-
-func subtractCuts(p netip.Prefix, cuts []netip.Prefix) ([]netip.Prefix, int) {
-	rem := []netip.Prefix{p.Masked()}
-	excluded := 0
-	for _, cut := range cuts {
-		var next []netip.Prefix
-		changed := false
-		for _, item := range rem {
-			if !item.Overlaps(cut) {
-				next = append(next, item)
-				continue
-			}
-			changed = true
-			// Avoid exploding super-broad prefixes (e.g. /1.. /7) around tiny cuts.
-			if item.Bits() < 8 && cut.Bits()-item.Bits() > 12 {
-				continue
-			}
-			subs := subtractPrefix(item, cut)
-			next = append(next, subs...)
-		}
-		if changed {
+	var walk func(cur netip.Prefix)
+	walk = func(cur netip.Prefix) {
+		if blockTrie.isCovered(cur) {
 			excluded++
+			return
 		}
-		rem = next
-		if len(rem) == 0 {
-			break
+		if !blockTrie.hasOverlap(cur) {
+			if len(clean) >= maxPieces {
+				return
+			}
+			clean = append(clean, cur)
+			return
 		}
+		if cur.Bits() >= maxCarveBits || cur.Bits() >= 32 || len(clean) >= maxPieces {
+			// Cannot carve deeper without risking explosion or exceeding budget; exclude safely.
+			excluded++
+			return
+		}
+		base := prefixToUint32(cur)
+		nextBits := cur.Bits() + 1
+		maskBit := uint32(1) << uint(32-nextBits)
+		walk(netip.PrefixFrom(uint32ToAddr4(base), nextBits))
+		walk(netip.PrefixFrom(uint32ToAddr4(base|maskBit), nextBits))
 	}
-	return rem, excluded
+	walk(pm)
+	return clean, excluded
 }
 
 // ComputeRouterOSPrefixes builds the ordered deduplicated list of static IPv4 prefixes
@@ -834,15 +826,82 @@ func (p *PolicyEngine) ComputeRouterOSPrefixes(limit int, exclude ...netip.Addr)
 
 	plan := PolicyRouterOSPlan{Limit: limit}
 
-	var cuts []netip.Prefix
+	blockTrie := newIPv4PrefixTrie()
+	proxyTrie := newIPv4PrefixTrie()
+
 	for _, ex := range exclude {
 		if isSyncableIPv4Addr(ex) {
-			cuts = append(cuts, netip.PrefixFrom(ex, 32))
+			blockTrie.insert(netip.PrefixFrom(ex, 32))
 		}
 	}
 
-	blockTrie := newIPv4PrefixTrie()
-	proxyTrie := newIPv4PrefixTrie()
+	emitCandidate := func(pfx netip.Prefix, stat *PolicyRouterOSRuleStat) {
+		m := pfx.Masked()
+		plan.TotalCandidates++
+		stat.Candidates++
+
+		if limit > 0 && len(plan.Prefixes) >= limit {
+			plan.DroppedByLimit++
+			stat.Dropped++
+			return
+		}
+		if blockTrie.isCovered(m) {
+			plan.ExcludedCount++
+			stat.Excluded++
+			return
+		}
+		if proxyTrie.isCovered(m) {
+			plan.DedupedCount++
+			stat.Deduped++
+			return
+		}
+		if !blockTrie.hasOverlap(m) {
+			proxyTrie.insert(m)
+			plan.Prefixes = append(plan.Prefixes, m)
+			stat.Emitted++
+			return
+		}
+
+		maxBits := 32
+		if m.Bits() < 8 {
+			maxBits = m.Bits() + 12
+		}
+		maxPieces := 1024
+		if limit > 0 {
+			rem := limit - len(plan.Prefixes)
+			if rem < maxPieces {
+				maxPieces = rem
+			}
+		}
+		if maxPieces <= 0 {
+			plan.DroppedByLimit++
+			stat.Dropped++
+			return
+		}
+		pieces, excl := subtractBlockTrie(m, blockTrie, maxBits, maxPieces)
+		if excl > 0 {
+			plan.ExcludedCount += excl
+			stat.Excluded += excl
+		} else if len(pieces) == 0 {
+			plan.ExcludedCount++
+			stat.Excluded++
+		}
+		for _, sub := range pieces {
+			if proxyTrie.isCovered(sub) {
+				plan.DedupedCount++
+				stat.Deduped++
+				continue
+			}
+			if limit > 0 && len(plan.Prefixes) >= limit {
+				plan.DroppedByLimit++
+				stat.Dropped++
+				continue
+			}
+			proxyTrie.insert(sub)
+			plan.Prefixes = append(plan.Prefixes, sub)
+			stat.Emitted++
+		}
+	}
 
 	for _, r := range rules {
 		switch r.Kind {
@@ -850,46 +909,30 @@ func (p *PolicyEngine) ComputeRouterOSPrefixes(limit int, exclude ...netip.Addr)
 			if !isSyncableIPv4Prefix(r.Prefix) {
 				if r.Action == ActionProxy && r.Prefix.IsValid() && r.Prefix.Addr().Is4() {
 					plan.SkippedRules = append(plan.SkippedRules, fmt.Sprintf("cidr:%s (non-routable or /0)", r.Value))
+					plan.RuleStats = append(plan.RuleStats, PolicyRouterOSRuleStat{
+						Line:    r.LineNo,
+						Matcher: "cidr:" + r.Value,
+						Action:  r.Action,
+						Note:    "non-routable or /0",
+					})
 				}
 				continue
 			}
 			m := r.Prefix.Masked()
 			if r.Action == ActionDirect || r.Action == ActionDrop {
-				if len(cuts) < 128 {
-					cuts = append(cuts, m)
-				} else {
-					blockTrie.insert(m)
-				}
+				blockTrie.insert(m)
 				continue
 			}
 			if r.Action != ActionProxy {
 				continue
 			}
-			plan.TotalCandidates++
-			if blockTrie.hasOverlap(m) {
-				plan.ExcludedCount++
-				continue
+			stat := PolicyRouterOSRuleStat{
+				Line:    r.LineNo,
+				Matcher: "cidr:" + r.Value,
+				Action:  r.Action,
 			}
-			pieces, _ := subtractCuts(m, cuts)
-			if len(pieces) == 0 {
-				plan.ExcludedCount++
-				continue
-			}
-			for _, sub := range pieces {
-				if blockTrie.hasOverlap(sub) {
-					plan.ExcludedCount++
-					continue
-				}
-				if proxyTrie.isCovered(sub) {
-					continue
-				}
-				if limit > 0 && len(plan.Prefixes) >= limit {
-					plan.DroppedByLimit++
-					continue
-				}
-				proxyTrie.insert(sub)
-				plan.Prefixes = append(plan.Prefixes, sub)
-			}
+			emitCandidate(m, &stat)
+			plan.RuleStats = append(plan.RuleStats, stat)
 
 		case RuleGeoIP:
 			var cat *GeoIPCategory
@@ -899,12 +942,24 @@ func (p *PolicyEngine) ComputeRouterOSPrefixes(limit int, exclude ...netip.Addr)
 			if cat == nil {
 				if r.Action == ActionProxy {
 					plan.SkippedRules = append(plan.SkippedRules, fmt.Sprintf("geoip:%s (not loaded)", r.Value))
+					plan.RuleStats = append(plan.RuleStats, PolicyRouterOSRuleStat{
+						Line:    r.LineNo,
+						Matcher: "geoip:" + r.Value,
+						Action:  r.Action,
+						Note:    "not loaded",
+					})
 				}
 				continue
 			}
 			if cat.InverseMatch {
 				if r.Action == ActionProxy {
 					plan.SkippedRules = append(plan.SkippedRules, fmt.Sprintf("geoip:%s (inverse unsupported)", r.Value))
+					plan.RuleStats = append(plan.RuleStats, PolicyRouterOSRuleStat{
+						Line:    r.LineNo,
+						Matcher: "geoip:" + r.Value,
+						Action:  r.Action,
+						Note:    "inverse unsupported",
+					})
 				}
 				continue
 			}
@@ -919,37 +974,22 @@ func (p *PolicyEngine) ComputeRouterOSPrefixes(limit int, exclude ...netip.Addr)
 			if r.Action != ActionProxy {
 				continue
 			}
+			stat := PolicyRouterOSRuleStat{
+				Line:    r.LineNo,
+				Matcher: "geoip:" + r.Value,
+				Action:  r.Action,
+			}
 			for _, pfx := range cat.Prefixes {
+				if pfx.IsValid() && pfx.Addr().Is6() {
+					stat.IPv6Count++
+					continue
+				}
 				if !isSyncableIPv4Prefix(pfx) {
 					continue
 				}
-				m := pfx.Masked()
-				plan.TotalCandidates++
-				if blockTrie.hasOverlap(m) {
-					plan.ExcludedCount++
-					continue
-				}
-				pieces, _ := subtractCuts(m, cuts)
-				if len(pieces) == 0 {
-					plan.ExcludedCount++
-					continue
-				}
-				for _, sub := range pieces {
-					if blockTrie.hasOverlap(sub) {
-						plan.ExcludedCount++
-						continue
-					}
-					if proxyTrie.isCovered(sub) {
-						continue
-					}
-					if limit > 0 && len(plan.Prefixes) >= limit {
-						plan.DroppedByLimit++
-						continue
-					}
-					proxyTrie.insert(sub)
-					plan.Prefixes = append(plan.Prefixes, sub)
-				}
+				emitCandidate(pfx, &stat)
 			}
+			plan.RuleStats = append(plan.RuleStats, stat)
 		}
 	}
 
@@ -1100,12 +1140,22 @@ func (p *PolicyEngine) ReevaluateRecentDNSForRouterOS(maxAge time.Duration, excl
 
 // RouterOSSeedDomains collects a bounded set of explicit PROXY domains and representative
 // domains from PROXY geosite categories for proactive DNS seeding after rule changes.
-func (p *PolicyEngine) RouterOSSeedDomains(maxTotal int) []string {
+// Optional skipSets let callers exclude already-cached domains so newly added rules aren't starved.
+func (p *PolicyEngine) RouterOSSeedDomains(maxTotal int, skipSets ...map[string]struct{}) []string {
 	if p == nil {
 		return nil
 	}
 	if maxTotal <= 0 {
-		maxTotal = 40
+		maxTotal = 160
+	}
+
+	skip := make(map[string]struct{})
+	for _, s := range skipSets {
+		for dom := range s {
+			if nd := normalizeDomain(dom); nd != "" {
+				skip[nd] = struct{}{}
+			}
+		}
 	}
 
 	p.mu.RLock()
@@ -1124,6 +1174,9 @@ func (p *PolicyEngine) RouterOSSeedDomains(maxTotal int) []string {
 			return false
 		}
 		if _, err := netip.ParseAddr(dom); err == nil {
+			return false
+		}
+		if _, isSkipped := skip[dom]; isSkipped {
 			return false
 		}
 		if _, dup := seen[dom]; dup {
@@ -1161,16 +1214,30 @@ func (p *PolicyEngine) RouterOSSeedDomains(maxTotal int) []string {
 	}
 
 	perCatLimit := (maxTotal - len(out) + len(geoCats) - 1) / len(geoCats)
-	if perCatLimit < 4 {
-		perCatLimit = 4
+	if perCatLimit < 6 {
+		perCatLimit = 6
 	}
-	if perCatLimit > 12 {
-		perCatLimit = 12
+	if perCatLimit > 16 {
+		perCatLimit = 16
 	}
 
+	// Fetch a few extra candidates per category so skipped/already-cached domains don't starve fresh ones.
+	fetchPerCat := perCatLimit + min(len(skip), 8)
 	catSamples := make([][]string, len(geoCats))
 	for i, cat := range geoCats {
-		catSamples[i] = p.geo.SiteSeedDomains(cat, perCatLimit)
+		rawSample := p.geo.SiteSeedDomains(cat, fetchPerCat)
+		filtered := make([]string, 0, perCatLimit)
+		for _, dom := range rawSample {
+			nd := normalizeDomain(dom)
+			if _, isSkipped := skip[nd]; isSkipped {
+				continue
+			}
+			filtered = append(filtered, dom)
+			if len(filtered) >= perCatLimit {
+				break
+			}
+		}
+		catSamples[i] = filtered
 	}
 
 	// Round-robin across categories so newly appended geosite rules also get seeded.

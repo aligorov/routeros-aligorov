@@ -15,6 +15,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -1490,12 +1491,45 @@ func (w *WebServer) handleSaveDomains(rw http.ResponseWriter, r *http.Request) {
 	writeJSON(rw, http.StatusOK, map[string]any{"ok": syncErr == "", "sync_error": syncErr})
 }
 
+func (w *WebServer) syncROSNow() error {
+	if w.ros == nil {
+		return nil
+	}
+	st := w.ros.Status()
+	if !st.Enabled {
+		return nil
+	}
+	if st.Mode == ROSModeAddressList || st.Mode == ROSModeBGP {
+		return w.ros.OnPolicyChangedSync(w.mgr)
+	}
+	return w.ros.SyncAll(w.mgr)
+}
+
+func (w *WebServer) rosPrefixPlanPayload() *PolicyRouterOSPlan {
+	if w.policy == nil {
+		return nil
+	}
+	limit := 2500
+	var exclude []netip.Addr
+	if w.settings != nil {
+		limit = w.settings.Get().ROSStaticPrefixLimit
+		if limit <= 0 {
+			limit = 2500
+		}
+	}
+	if w.ros != nil {
+		exclude = rosExcludedHostAddrs(w.ros.connSnapshot(), w.mgr)
+	}
+	plan := w.policy.ComputeRouterOSPrefixes(limit, exclude...)
+	return &plan
+}
+
 func (w *WebServer) handleROSSync(rw http.ResponseWriter, _ *http.Request) {
 	if !w.ros.Status().Enabled {
 		writeJSON(rw, http.StatusBadRequest, map[string]string{"error": "ROS_URL and ROS_USER are not configured"})
 		return
 	}
-	if err := w.ros.SyncAll(w.mgr); err != nil {
+	if err := w.syncROSNow(); err != nil {
 		writeJSON(rw, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -1601,7 +1635,7 @@ func (w *WebServer) handleROSProvision(rw http.ResponseWriter, r *http.Request) 
 	res := w.ros.ProvisionSchema(s, opts)
 	if res.OK {
 		go func() {
-			_ = w.ros.SyncAll(w.mgr)
+			_ = w.syncROSNow()
 		}()
 	}
 	writeJSON(rw, http.StatusOK, res)
@@ -1661,7 +1695,7 @@ func (w *WebServer) handleROSMode(rw http.ResponseWriter, r *http.Request) {
 	w.ros.Configure(next)
 	if w.ros.Status().Enabled {
 		go func() {
-			_ = w.ros.SyncAll(w.mgr)
+			_ = w.syncROSNow()
 		}()
 	}
 	st := w.ros.Status()
@@ -1751,7 +1785,7 @@ func (w *WebServer) handleSaveSettings(rw http.ResponseWriter, r *http.Request) 
 		w.ros.Configure(next)
 		if w.ros.Status().Enabled {
 			go func() {
-				_ = w.ros.SyncAll(w.mgr)
+				_ = w.syncROSNow()
 			}()
 		}
 	}
@@ -1788,12 +1822,16 @@ func (w *WebServer) handleGetRules(rw http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	raw, rules := w.policy.RawAndRules()
-	writeJSON(rw, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"raw":   raw,
 		"rules": rules,
 		"stats": w.policy.Stats(),
 		"geo":   w.geo.Status(),
-	})
+	}
+	if plan := w.rosPrefixPlanPayload(); plan != nil {
+		resp["ros_prefix_plan"] = plan
+	}
+	writeJSON(rw, http.StatusOK, resp)
 }
 
 func (w *WebServer) handleSaveRules(rw http.ResponseWriter, r *http.Request) {
@@ -1833,7 +1871,7 @@ func (w *WebServer) handleSaveRules(rw http.ResponseWriter, r *http.Request) {
 		}()
 		select {
 		case <-done:
-		case <-time.After(3800 * time.Millisecond):
+		case <-time.After(12 * time.Second):
 		}
 		rosStatus = w.ros.Status()
 	}
@@ -1842,6 +1880,9 @@ func (w *WebServer) handleSaveRules(rw http.ResponseWriter, r *http.Request) {
 		"rules": rules,
 		"stats": w.policy.Stats(),
 		"geo":   w.geo.Status(),
+	}
+	if plan := w.rosPrefixPlanPayload(); plan != nil {
+		resp["ros_prefix_plan"] = plan
 	}
 	if rosStatus != nil {
 		resp["ros"] = rosStatus

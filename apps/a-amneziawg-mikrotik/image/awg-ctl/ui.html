@@ -1030,9 +1030,11 @@
 const esc = s => String(s ?? '').replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
 let editingNew = false;
 let cfgDirty = false;
+let rulesDirty = false;
 let refreshInFlight = false;
 let lastStatus = null;
 let lastGeoData = { geosite_categories: [], geoip_categories: [] };
+let lastROSPlan = null;
 const snap = { ifaces: '', failover: '', net: '', policy: '', profs: '', cfgOpts: '', conflicts: '', ruleTargets: '', logs: '', geoHints: '' };
 
 function toast(msg, kind = 'ok') {
@@ -1388,12 +1390,18 @@ async function refresh(manual = false, btn = null) {
 
     let rosText = '';
     const rHead = (ros.router_name ? ros.router_name + (ros.routeros_version ? ' (ROS ' + ros.routeros_version + ')' : '') + ' · ' : '') + (ros.url || '');
+    const rosExtras = [];
+    if (ros.static_manual_covered) rosExtras.push(`+${ros.static_manual_covered} вручную`);
+    if (ros.static_excluded) rosExtras.push(`исключено DIRECT: ${ros.static_excluded}`);
+    if (ros.dropped_by_limit) rosExtras.push(`лимит: -${ros.dropped_by_limit}`);
+    if (ros.disabled_conflicts) rosExtras.push(`⚠ откл. конфликт: ${ros.disabled_conflicts}`);
+    if ((ros.skipped_rules || []).length) rosExtras.push(`пропущено: ${ros.skipped_rules.join(', ')}`);
+    const extraStr = rosExtras.length ? ` (${rosExtras.join(', ')})` : '';
     if (rosMode === 'gateway') {
       rosText = `Режим Шлюза · контейнер ${ros.gateway_ip || '—'} обрабатывает правила внутри table 210 (синхронизация address-list на ROS не требуется)` + (rHead ? ' · ' + rHead : '');
     } else if (rosMode === 'address_list') {
       if (ros.enabled) {
-        rosText = `${rHead} · лист ${ros.address_list || 'AmneziaWGRoS'} · статика CIDR: ${ros.static_cidrs_synced || 0} · DNS /32: ${ros.dynamic_ips_synced || 0}` +
-          (ros.dropped_by_limit ? ` (лимит: -${ros.dropped_by_limit})` : '') +
+        rosText = `${rHead} · лист ${ros.address_list || 'AmneziaWGRoS'} · статика CIDR: ${ros.static_cidrs_synced || 0}${extraStr} · DNS /32: ${ros.dynamic_ips_synced || 0}` +
           (ros.transport ? ` · ${ros.transport}` : '') +
           ` · шлюз: ${ros.gateway_ip || '—'}` +
           (ros.last_error ? ` · ОШИБКА: ${ros.last_error}` : '');
@@ -1404,7 +1412,7 @@ async function refresh(manual = false, btn = null) {
       const bSt = ros.bgp_state || 'disabled';
       rosText = `BGP [${bSt}]` +
         (ros.bgp_peer ? ` · peer ${ros.bgp_peer}` : '') +
-        ` · анонсировано маршрутов: ${ros.bgp_routes || 0} (статика: ${ros.static_cidrs_synced || 0}, DNS: ${ros.dynamic_ips_synced || 0})` +
+        ` · анонсировано маршрутов: ${ros.bgp_routes || 0} (статика: ${ros.static_cidrs_synced || 0}${extraStr}, DNS: ${ros.dynamic_ips_synced || 0})` +
         ` · next-hop: ${ros.bgp_next_hop || ros.gateway_ip || '—'}` +
         (ros.bgp_last_error ? ` · ОШИБКА: ${ros.bgp_last_error}` : '');
     } else {
@@ -2106,6 +2114,49 @@ function parseRulesClient(raw) {
   return out;
 }
 
+function ruleInfoBadge(r) {
+  const m = (r.matcher || '').trim().toLowerCase();
+  const geo = lastGeoData || {};
+  const planByLine = {};
+  if (!rulesDirty && lastROSPlan && Array.isArray(lastROSPlan.rule_stats)) {
+    lastROSPlan.rule_stats.forEach(s => { if (s && s.line) planByLine[s.line] = s; });
+  }
+  const stat = planByLine[r.idx + 1];
+  if (m.startsWith('geoip:')) {
+    const cat = m.slice(6).trim();
+    if (geo.geoip_loaded && Array.isArray(geo.geoip_categories) && !geo.geoip_categories.includes(cat)) {
+      return `<span class="badge warn" title="Категория не найдена в geoip.dat">нет в geoip.dat</span>`;
+    }
+    if (stat) {
+      if (stat.note) return `<span class="badge warn">${esc(stat.note)}</span>`;
+      const parts = [`${stat.emitted} IPv4`];
+      if (stat.ipv6_count) parts.push(`${stat.ipv6_count} IPv6`);
+      if (stat.excluded) parts.push(`-${stat.excluded} DIRECT`);
+      if (stat.dropped) parts.push(`-${stat.dropped} лимит`);
+      return `<span class="mut" style="font-size:.76rem">(${esc(parts.join(', '))})</span>`;
+    }
+    const v4 = geo.geoip_ipv4_counts && geo.geoip_ipv4_counts[cat];
+    const tot = geo.geoip_counts && geo.geoip_counts[cat];
+    if (typeof v4 === 'number') return `<span class="mut" style="font-size:.76rem">(${v4} IPv4)</span>`;
+    if (typeof tot === 'number') return `<span class="mut" style="font-size:.76rem">(${tot} CIDR)</span>`;
+  } else if (m.startsWith('geosite:')) {
+    const cat = m.slice(8).trim();
+    if (geo.geosite_loaded && Array.isArray(geo.geosite_categories) && !geo.geosite_categories.includes(cat)) {
+      return `<span class="badge warn" title="Категория не найдена в geosite.dat">нет в geosite.dat</span>`;
+    }
+    const cnt = geo.geosite_counts && geo.geosite_counts[cat];
+    if (typeof cnt === 'number') return `<span class="mut" style="font-size:.76rem">(${cnt} дом.)</span>`;
+  } else if (stat && (stat.excluded || stat.dropped || stat.note)) {
+    const parts = [];
+    if (stat.note) parts.push(stat.note);
+    else parts.push(`${stat.emitted} IPv4`);
+    if (stat.excluded) parts.push(`-${stat.excluded} DIRECT`);
+    if (stat.dropped) parts.push(`-${stat.dropped} лимит`);
+    return `<span class="mut" style="font-size:.76rem">(${esc(parts.join(', '))})</span>`;
+  }
+  return '';
+}
+
 function renderRulesVisual() {
   const box = document.getElementById('rulesVisual');
   const list = parseRulesClient(document.getElementById('rulesText').value);
@@ -2123,10 +2174,11 @@ function renderRulesVisual() {
   box.innerHTML = `<div style="border:1px solid var(--bd);border-radius:8px;overflow:hidden">` +
     list.map((r, pos) => `
       <div class="row" style="justify-content:space-between;padding:6px 10px;background:var(--sub);border-bottom:1px solid var(--bd)">
-        <div class="row" style="gap:8px">
+        <div class="row" style="gap:8px;flex-wrap:wrap">
           <span class="mut" style="min-width:22px">#${pos+1}</span>
           <span class="badge ${cls(r.act)}">${esc(r.act.toUpperCase())}</span>
           <code>${esc(r.matcher)}</code>
+          ${ruleInfoBadge(r)}
           ${r.comment ? `<span class="mut">— ${esc(r.comment)}</span>` : ''}
         </div>
         <div class="row" style="gap:4px">
@@ -2138,8 +2190,11 @@ function renderRulesVisual() {
 }
 
 function syncVisualFromText() {
+  rulesDirty = true;
   renderRulesVisual();
-  document.getElementById('rulesMsg').textContent = 'Есть несохранённые изменения';
+  const msg = document.getElementById('rulesMsg');
+  msg.style.color = 'var(--warn)';
+  msg.textContent = 'Есть несохранённые изменения — нажмите «Сохранить и применить»';
 }
 
 function moveRule(lineIdx, dir) {
@@ -2164,18 +2219,30 @@ function delRule(lineIdx) {
 async function loadRules() {
   try {
     const d = await api('/api/rules');
-    document.getElementById('rulesText').value = d.raw || '';
-    renderRulesVisual();
-    if (d.stats && d.stats.default_policy) document.getElementById('defPolSelect').value = d.stats.default_policy;
-    document.getElementById('defPolDirty')?.classList.add('hide');
+    lastROSPlan = d.ros_prefix_plan || null;
     if (d.geo) renderGeoStatus(d.geo);
+    if (!rulesDirty) {
+      document.getElementById('rulesText').value = d.raw || '';
+      if (d.stats && d.stats.default_policy) document.getElementById('defPolSelect').value = d.stats.default_policy;
+      document.getElementById('defPolDirty')?.classList.add('hide');
+      const msg = document.getElementById('rulesMsg');
+      if (msg && msg.textContent.includes('Есть несохранённые')) {
+        msg.textContent = '';
+        msg.style.color = '';
+      }
+    }
+    renderRulesVisual();
   } catch (e) { document.getElementById('rulesMsg').textContent = 'Ошибка: ' + e.message; }
 }
 
 function onDefPolQuickChange() {
+  rulesDirty = true;
   document.getElementById('defPolDirty')?.classList.remove('hide');
   const msg = document.getElementById('rulesMsg');
-  if (msg) msg.textContent = 'Политика по умолчанию изменена — нажмите «Сохранить и применить».';
+  if (msg) {
+    msg.style.color = 'var(--warn)';
+    msg.textContent = 'Политика по умолчанию изменена — нажмите «Сохранить и применить».';
+  }
 }
 
 async function loadSettingsIntoGeo() {
@@ -2183,7 +2250,7 @@ async function loadSettingsIntoGeo() {
     const s = await api('/api/settings');
     document.getElementById('geoSiteURLInput').value = s.geosite_url || '';
     document.getElementById('geoIPURLInput').value = s.geoip_url || '';
-    document.getElementById('defPolSelect').value = s.default_policy || 'proxy';
+    if (!rulesDirty) document.getElementById('defPolSelect').value = s.default_policy || 'proxy';
   } catch (_) {}
 }
 
@@ -2200,8 +2267,13 @@ function addRuleLine(line) {
 function addPreset(items) {
   let added = 0;
   items.forEach(it => { if (addRuleLine(it.l)) added++; });
-  renderRulesVisual();
-  document.getElementById('rulesMsg').textContent = added ? `Добавлено: ${added}. Нажмите «Сохранить и применить».` : 'Уже есть в списке.';
+  if (added) {
+    syncVisualFromText();
+    document.getElementById('rulesMsg').textContent = `Добавлено: ${added}. Нажмите «Сохранить и применить».`;
+  } else {
+    renderRulesVisual();
+    document.getElementById('rulesMsg').textContent = 'Уже есть в списке.';
+  }
 }
 
 function addRuleFromBar() {
@@ -2219,7 +2291,8 @@ function addRuleFromBar() {
 
 async function saveRules(btn) {
   const msg = document.getElementById('rulesMsg');
-  msg.textContent = 'Применение...';
+  msg.style.color = '';
+  msg.textContent = 'Применение и синхронизация...';
   await withBusy(btn, async () => {
     try {
       const r = await api('/api/rules', {
@@ -2228,13 +2301,16 @@ async function saveRules(btn) {
           raw: document.getElementById('rulesText').value,
           default_policy: document.getElementById('defPolSelect').value
         }),
-        timeoutMs: 30000
+        timeoutMs: 60000
       });
-      document.getElementById('defPolDirty')?.classList.add('hide');
+      lastROSPlan = r.ros_prefix_plan || null;
       if (r.geo) renderGeoStatus(r.geo);
       if (r.apply_error) {
+        msg.style.color = 'var(--bad)';
         msg.textContent = 'Ошибка применения: ' + r.apply_error;
       } else {
+        rulesDirty = false;
+        document.getElementById('defPolDirty')?.classList.add('hide');
         let info = `Применено: ${(r.rules||[]).length} правил · статика CIDR: ${(r.stats||{}).static_routes||0}`;
         const ros = r.ros;
         if (ros && (ros.enabled || ros.mode === 'bgp')) {
@@ -2243,14 +2319,19 @@ async function saveRules(btn) {
           } else if (ros.mode === 'bgp') {
             info += ` · BGP маршрутов: ${ros.bgp_routes||0} (статика ${ros.static_cidrs_synced||0}, DNS /32: ${ros.dynamic_ips_synced||0})`;
           } else if (ros.mode === 'address_list') {
-            info += ` · ROS ${ros.address_list||'list'}: статика ${ros.static_cidrs_synced||0}, DNS /32: ${ros.dynamic_ips_synced||0}`;
+            info += ` · ROS ${ros.address_list||'list'}: статика ${ros.static_cidrs_synced||0}` +
+              (ros.static_manual_covered ? ` (+${ros.static_manual_covered} вручную)` : '') +
+              `, DNS /32: ${ros.dynamic_ips_synced||0}`;
+            if ((ros.skipped_rules || []).length) info += ` · ⚠ ${ros.skipped_rules.join(', ')}`;
           }
         }
+        msg.style.color = 'var(--ok)';
         msg.textContent = info;
       }
+      renderRulesVisual();
       toast(r.apply_error || 'Правила применены', r.apply_error ? 'bad' : 'ok');
       await refresh(true);
-    } catch (e) { msg.textContent = 'Ошибка: ' + e.message; toast(e.message, 'bad'); }
+    } catch (e) { msg.style.color = 'var(--bad)'; msg.textContent = 'Ошибка: ' + e.message; toast(e.message, 'bad'); }
   });
 }
 
@@ -2935,17 +3016,37 @@ async function testROS(btn) {
   });
 }
 async function syncROS(btn, msgId = 'domMsg') {
+  if (rulesDirty) {
+    if (confirm('Есть несохранённые изменения в правилах маршрутизации. Сохранить и применить их перед синхронизацией RouterOS?')) {
+      await saveRules(btn);
+      if (rulesDirty) return;
+      const m = document.getElementById(msgId);
+      const r = lastStatus && lastStatus.ros;
+      if (m && r) {
+        m.style.color = r.last_error ? 'var(--bad)' : 'var(--ok)';
+        m.textContent = r.last_error ? ('Ошибка: ' + r.last_error) : `Правила сохранены, лист ${r.address_list || 'AmneziaWGRoS'}: статика=${r.static_cidrs_synced || 0}, DNS=${r.dynamic_ips_synced || 0}`;
+      }
+      return;
+    }
+    toast('Внимание: несохранённые правила не участвуют в синхронизации', 'warn');
+  }
   const msg = document.getElementById(msgId);
-  if (msg) { msg.textContent = 'Синхронизация...'; msg.style.color = ''; }
+  if (msg) { msg.textContent = 'Синхронизация (GeoIP/CIDR + DNS seed)...'; msg.style.color = ''; }
   await withBusy(btn, async () => {
     try {
-      const r = await api('/api/ros/sync', { method: 'POST', timeoutMs: 45000 });
+      const r = await api('/api/ros/sync', { method: 'POST', timeoutMs: 180000 });
       const ros = r.ros || {};
       let txt = 'Синхронизировано';
+      const extras = [];
+      if (ros.static_manual_covered) extras.push(`+${ros.static_manual_covered} вручную`);
+      if (ros.static_excluded) extras.push(`исключено DIRECT: ${ros.static_excluded}`);
+      if (ros.dropped_by_limit) extras.push(`лимит: -${ros.dropped_by_limit}`);
+      if ((ros.skipped_rules || []).length) extras.push(`пропущено: ${ros.skipped_rules.join(', ')}`);
+      const exStr = extras.length ? `, ${extras.join(', ')}` : '';
       if (ros.mode === 'address_list') {
-        txt = `Синхронизировано (лист ${ros.address_list || 'AmneziaWGRoS'}: статика=${ros.static_cidrs_synced || 0}, DNS=${ros.dynamic_ips_synced || 0}, ${ros.transport || 'api'})`;
+        txt = `Синхронизировано (лист ${ros.address_list || 'AmneziaWGRoS'}: статика=${ros.static_cidrs_synced || 0}${exStr}, DNS=${ros.dynamic_ips_synced || 0}, ${ros.transport || 'api'})`;
       } else if (ros.mode === 'bgp') {
-        txt = `BGP маршруты обновлены (state=${ros.bgp_state || '—'}, routes=${ros.bgp_routes || 0})`;
+        txt = `BGP маршруты обновлены (state=${ros.bgp_state || '—'}, routes=${ros.bgp_routes || 0}${exStr})`;
       } else if (r.ros) {
         txt = `Синхронизировано (маршрутов: ${ros.routes_synced}, доменов: ${ros.domains_synced})`;
       }

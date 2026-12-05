@@ -39,30 +39,35 @@ var (
 
 // ROSSyncStatus describes the current state of RouterOS integration.
 type ROSSyncStatus struct {
-	Enabled        bool   `json:"enabled"`
-	Mode           string `json:"mode,omitempty"`
-	Transport      string `json:"transport,omitempty"`
-	URL            string `json:"url,omitempty"`
-	GatewayIP      string `json:"gateway_ip,omitempty"`
-	AutoGatewayIP  string `json:"auto_gateway_ip,omitempty"`
-	RouteTable     string `json:"route_table,omitempty"`
-	AddressList    string `json:"address_list,omitempty"`
-	RouterName     string `json:"router_name,omitempty"`
-	RouterOSVer    string `json:"routeros_version,omitempty"`
-	LastSync       string `json:"last_sync,omitempty"`
-	LastError      string `json:"last_error,omitempty"`
-	Routes         int    `json:"routes_synced"`
-	Domains        int    `json:"domains_synced"`
-	StaticSynced   int    `json:"static_cidrs_synced"`
-	DynSynced      int    `json:"dynamic_ips_synced"`
-	DroppedByLimit int    `json:"dropped_by_limit,omitempty"`
-	BGPState       string `json:"bgp_state,omitempty"`
-	BGPRoutes      int    `json:"bgp_routes"`
-	BGPPeer        string `json:"bgp_peer,omitempty"`
-	BGPLastError   string `json:"bgp_last_error,omitempty"`
-	BGPNextHop     string `json:"bgp_next_hop,omitempty"`
-	ConsecFailures int    `json:"consecutive_failures,omitempty"`
-	NextRetryAt    string `json:"next_retry_at,omitempty"`
+	Enabled             bool     `json:"enabled"`
+	Mode                string   `json:"mode,omitempty"`
+	Transport           string   `json:"transport,omitempty"`
+	URL                 string   `json:"url,omitempty"`
+	GatewayIP           string   `json:"gateway_ip,omitempty"`
+	AutoGatewayIP       string   `json:"auto_gateway_ip,omitempty"`
+	RouteTable          string   `json:"route_table,omitempty"`
+	AddressList         string   `json:"address_list,omitempty"`
+	RouterName          string   `json:"router_name,omitempty"`
+	RouterOSVer         string   `json:"routeros_version,omitempty"`
+	LastSync            string   `json:"last_sync,omitempty"`
+	LastError           string   `json:"last_error,omitempty"`
+	Routes              int      `json:"routes_synced"`
+	Domains             int      `json:"domains_synced"`
+	StaticSynced        int      `json:"static_cidrs_synced"`
+	StaticManualCovered int      `json:"static_manual_covered,omitempty"`
+	StaticExcluded      int      `json:"static_excluded,omitempty"`
+	StaticDeduped       int      `json:"static_deduped,omitempty"`
+	DisabledConflicts   int      `json:"disabled_conflicts,omitempty"`
+	SkippedRules        []string `json:"skipped_rules,omitempty"`
+	DynSynced           int      `json:"dynamic_ips_synced"`
+	DroppedByLimit      int      `json:"dropped_by_limit,omitempty"`
+	BGPState            string   `json:"bgp_state,omitempty"`
+	BGPRoutes           int      `json:"bgp_routes"`
+	BGPPeer             string   `json:"bgp_peer,omitempty"`
+	BGPLastError        string   `json:"bgp_last_error,omitempty"`
+	BGPNextHop          string   `json:"bgp_next_hop,omitempty"`
+	ConsecFailures      int      `json:"consecutive_failures,omitempty"`
+	NextRetryAt         string   `json:"next_retry_at,omitempty"`
 }
 
 // ROSTestResult is returned by POST /api/ros/test with RouterOS diagnostics.
@@ -334,7 +339,7 @@ func (c *ROSClient) OnPolicyChangedSync(mgr *TunnelManager) error {
 	c.mu.Unlock()
 
 	if mode == ROSModeBGP || mode == ROSModeAddressList {
-		ctx, cancel := context.WithTimeout(context.Background(), 2600*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		c.syncBackfillAndSeedDomains(ctx, mgr)
 		cancel()
 	}
@@ -528,7 +533,22 @@ func (c *ROSClient) refreshBGPDesiredPrefixes() {
 		}
 		c.mu.Lock()
 		c.status.StaticSynced = len(plan.Prefixes)
+		c.status.StaticManualCovered = 0
+		c.status.StaticExcluded = plan.ExcludedCount
+		c.status.StaticDeduped = plan.DedupedCount
+		c.status.DisabledConflicts = 0
+		c.status.SkippedRules = append([]string(nil), plan.SkippedRules...)
 		c.status.DroppedByLimit = plan.DroppedByLimit
+		c.mu.Unlock()
+	} else {
+		c.mu.Lock()
+		c.status.StaticSynced = 0
+		c.status.StaticManualCovered = 0
+		c.status.StaticExcluded = 0
+		c.status.StaticDeduped = 0
+		c.status.DisabledConflicts = 0
+		c.status.SkippedRules = nil
+		c.status.DroppedByLimit = 0
 		c.mu.Unlock()
 	}
 	if dynStore != nil {
@@ -866,7 +886,7 @@ func (c *ROSClient) syncLocked(mgr *TunnelManager, isPeriodic bool) error {
 		if isPeriodic && lastErr == "" && lastFP == "address_list" && !lastFull.IsZero() && now.Sub(lastFull) < 55*time.Second {
 			return nil
 		}
-		staticSynced, dynSynced, dropped, transport, err := c.syncPolicyAddressListWithConn(conn, mgr)
+		alRes, err := c.syncPolicyAddressListWithConn(conn, mgr)
 		if err != nil {
 			errText := err.Error()
 			if h := extractROSHint(err); h != "" && !strings.Contains(errText, h) {
@@ -875,7 +895,14 @@ func (c *ROSClient) syncLocked(mgr *TunnelManager, isPeriodic bool) error {
 			c.recordFailure(errText, true, isPeriodic)
 			return errors.New(errText)
 		}
-		c.recordModeSuccess(conn, "address_list", 0, 0, staticSynced, dynSynced, dropped, transport, isPeriodic)
+		c.mu.Lock()
+		c.status.StaticManualCovered = alRes.staticManualCovered
+		c.status.StaticExcluded = alRes.staticExcluded
+		c.status.StaticDeduped = alRes.staticDeduped
+		c.status.DisabledConflicts = alRes.disabledConflicts
+		c.status.SkippedRules = append([]string(nil), alRes.skippedRules...)
+		c.mu.Unlock()
+		c.recordModeSuccess(conn, "address_list", 0, 0, alRes.staticSynced, alRes.dynSynced, alRes.droppedByLimit, alRes.transport, isPeriodic)
 		return nil
 	}
 
@@ -995,6 +1022,13 @@ func (c *ROSClient) recordModeSuccess(conn rosConnConfig, fp string, routesCount
 		c.status.StaticSynced = staticSynced
 		c.status.DynSynced = dynSynced
 		c.status.DroppedByLimit = dropped
+		if conn.mode != ROSModeAddressList {
+			c.status.StaticManualCovered = 0
+			c.status.StaticExcluded = 0
+			c.status.StaticDeduped = 0
+			c.status.DisabledConflicts = 0
+			c.status.SkippedRules = nil
+		}
 	}
 	if transport != "" {
 		c.status.Transport = transport
@@ -1023,8 +1057,8 @@ func (c *ROSClient) recordModeSuccess(conn rosConnConfig, fp string, routesCount
 	switch conn.mode {
 	case ROSModeAddressList:
 		if !isPeriodic || hadErr || staticSynced != prevStatic || dynSynced != prevDyn {
-			c.logger.Logf("ROS address-list sync OK (list=%s, static=%d, dyn=%d, via=%s, gw=%s)",
-				conn.addrList, staticSynced, dynSynced, transport, conn.gatewayIP)
+			c.logger.Logf("ROS address-list sync OK (list=%s, static=%d, dyn=%d, manual=%d, skipped=%d, via=%s, gw=%s)",
+				conn.addrList, staticSynced, dynSynced, c.status.StaticManualCovered, len(c.status.SkippedRules), transport, conn.gatewayIP)
 		}
 	case ROSModeBGP:
 		if !isPeriodic || hadErr {

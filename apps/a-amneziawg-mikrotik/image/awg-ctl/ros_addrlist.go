@@ -502,12 +502,16 @@ func (c *ROSClient) findSingleAddressListRow(ctx context.Context, conn rosConnCo
 				"/ip/firewall/address-list/print",
 				"?list="+listName,
 				"?address="+addrKey,
+				"?#&",
 				"=.proplist=.id,list,address,comment,timeout,dynamic,disabled",
 			)
 			if err != nil {
 				return nil, err
 			}
 			for _, r := range rows {
+				if rowList := r["list"]; rowList != "" && rowList != listName {
+					continue
+				}
 				if normalizeAddrListKey(r["address"]) == addrKey {
 					return &addrListRow{
 						ID:       r[".id"],
@@ -556,7 +560,7 @@ func (c *ROSClient) findSingleAddressListRow(ctx context.Context, conn rosConnCo
 	return nil, nil
 }
 
-func (c *ROSClient) upsertAddressListEntry(ctx context.Context, conn rosConnConfig, bin *ROSBinClient, listName, addrKey, comment, timeout string) (string, error) {
+func (c *ROSClient) upsertAddressListEntry(ctx context.Context, conn rosConnConfig, bin *ROSBinClient, listName, addrKey, comment, timeout string) (string, bool, error) {
 	if binCfg, ok := canUseBinAPI(conn); ok && bin != nil {
 		args := []string{
 			"=list=" + listName,
@@ -568,31 +572,31 @@ func (c *ROSClient) upsertAddressListEntry(ctx context.Context, conn rosConnConf
 		}
 		_, err := bin.Exec(ctx, binCfg, "/ip/firewall/address-list/add", args...)
 		if err == nil {
-			return "binapi", nil
+			return "binapi", false, nil
 		}
 		if isROSAlreadyExistsErr(err) {
 			existing, fErr := c.findSingleAddressListRow(ctx, conn, bin, listName, addrKey, true)
 			if fErr == nil && existing != nil {
 				if !isManagedROSComment(existing.Comment) {
-					// Preserve user's manual address-list entry untouched.
-					return "binapi", nil
+					// Preserve user's manual address-list entry untouched; report if disabled so sync doesn't mark it active.
+					return "binapi", existing.Disabled, nil
 				}
 				if existing.ID != "" {
 					if uErr := c.updateAddressListEntry(ctx, conn, bin, existing.ID, comment, timeout, true); uErr == nil {
-						return "binapi", nil
+						return "binapi", false, nil
 					}
 				}
-				return "binapi", nil
+				return "binapi", false, nil
 			}
-			return "binapi", nil
+			return "binapi", false, nil
 		}
 		if !isBinTransportFallbackErr(err) || conn.baseURL == "" {
-			return "binapi", err
+			return "binapi", false, err
 		}
 	}
 
 	if conn.baseURL == "" {
-		return "", errors.New("RouterOS REST URL is not configured")
+		return "", false, errors.New("RouterOS REST URL is not configured")
 	}
 	payload := map[string]any{
 		"list":    listName,
@@ -604,23 +608,23 @@ func (c *ROSClient) upsertAddressListEntry(ctx context.Context, conn rosConnConf
 	}
 	_, status, err := c.doWithConn(conn, http.MethodPut, "/ip/firewall/address-list", payload)
 	if err == nil {
-		return "rest", nil
+		return "rest", false, nil
 	}
 	if status == http.StatusBadRequest && isROSAlreadyExistsErr(err) {
 		existing, fErr := c.findSingleAddressListRow(ctx, conn, nil, listName, addrKey, false)
 		if fErr == nil && existing != nil {
 			if !isManagedROSComment(existing.Comment) {
-				return "rest", nil
+				return "rest", existing.Disabled, nil
 			}
 			if existing.ID != "" {
 				if uErr := c.updateAddressListEntry(ctx, conn, nil, existing.ID, comment, timeout, false); uErr == nil {
-					return "rest", nil
+					return "rest", false, nil
 				}
 			}
 		}
-		return "rest", nil
+		return "rest", false, nil
 	}
-	return "rest", err
+	return "rest", false, err
 }
 
 func (c *ROSClient) updateAddressListEntry(ctx context.Context, conn rosConnConfig, bin *ROSBinClient, id, comment, timeout string, preferBin bool) error {
@@ -691,8 +695,32 @@ type addrListDesired struct {
 	IsDyn   bool
 }
 
-func (c *ROSClient) buildDesiredAddressList(conn rosConnConfig, mgr *TunnelManager) (desired map[string]addrListDesired, staticCount, dynCount, droppedByLimit int) {
-	desired = make(map[string]addrListDesired)
+type addrListPlan struct {
+	desired        map[string]addrListDesired
+	staticCount    int
+	dynCount       int
+	excludedCount  int
+	dedupedCount   int
+	droppedByLimit int
+	skippedRules   []string
+}
+
+type addrListSyncResult struct {
+	staticSynced        int
+	dynSynced           int
+	staticManualCovered int
+	staticExcluded      int
+	staticDeduped       int
+	droppedByLimit      int
+	skippedRules        []string
+	disabledConflicts   int
+	transport           string
+}
+
+func (c *ROSClient) buildDesiredAddressList(conn rosConnConfig, mgr *TunnelManager) addrListPlan {
+	planOut := addrListPlan{
+		desired: make(map[string]addrListDesired),
+	}
 
 	c.mu.Lock()
 	pol := c.policy
@@ -706,20 +734,23 @@ func (c *ROSClient) buildDesiredAddressList(conn rosConnConfig, mgr *TunnelManag
 
 	if pol != nil && conn.syncPolicyCIDRs {
 		plan := pol.ComputeRouterOSPrefixes(conn.staticPrefixLimit, exclude...)
-		droppedByLimit = plan.DroppedByLimit
+		planOut.excludedCount = plan.ExcludedCount
+		planOut.dedupedCount = plan.DedupedCount
+		planOut.droppedByLimit = plan.DroppedByLimit
+		planOut.skippedRules = plan.SkippedRules
 		staticTTL, _ := parseROSDuration(rosStaticAddrTimeout)
 		for _, pfx := range plan.Prefixes {
 			key := normalizeAddrListPrefixKey(pfx)
-			if _, exists := desired[key]; exists {
+			if _, exists := planOut.desired[key]; exists {
 				continue
 			}
-			desired[key] = addrListDesired{
+			planOut.desired[key] = addrListDesired{
 				Key:     key,
 				Comment: rosStaticComment,
 				Timeout: rosStaticAddrTimeout,
 				TTL:     staticTTL,
 			}
-			staticCount++
+			planOut.staticCount++
 		}
 	}
 
@@ -738,39 +769,46 @@ func (c *ROSClient) buildDesiredAddressList(conn rosConnConfig, mgr *TunnelManag
 		snap := dynStore.Snapshot()
 		for addr, entry := range snap {
 			key := addr.String()
-			if _, exists := desired[key]; exists {
+			if _, exists := planOut.desired[key]; exists {
 				continue
 			}
-			desired[key] = addrListDesired{
+			planOut.desired[key] = addrListDesired{
 				Key:     key,
 				Comment: formatDynComment(entry.Domain),
 				Timeout: dynTimeoutStr,
 				TTL:     dynTTL,
 				IsDyn:   true,
 			}
-			dynCount++
+			planOut.dynCount++
 		}
 	}
 
-	return desired, staticCount, dynCount, droppedByLimit
+	return planOut
 }
 
-func (c *ROSClient) syncPolicyAddressListWithConn(conn rosConnConfig, mgr *TunnelManager) (staticSynced, dynSynced, droppedByLimit int, transport string, err error) {
+func (c *ROSClient) syncPolicyAddressListWithConn(conn rosConnConfig, mgr *TunnelManager) (addrListSyncResult, error) {
 	listName := strings.TrimSpace(conn.addrList)
 	if listName == "" {
 		listName = "AmneziaWGRoS"
 	}
 
-	desired, staticCount, dynCount, droppedByLimit := c.buildDesiredAddressList(conn, mgr)
-	_ = staticCount
-	_ = dynCount
+	plan := c.buildDesiredAddressList(conn, mgr)
+	desired := plan.desired
+	res := addrListSyncResult{
+		staticExcluded: plan.excludedCount,
+		staticDeduped:  plan.dedupedCount,
+		droppedByLimit: plan.droppedByLimit,
+		skippedRules:   plan.skippedRules,
+	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	syncTimeout := max(30*time.Second, min(5*time.Minute, 15*time.Second+time.Duration(len(desired))*30*time.Millisecond))
+	ctx, cancel := context.WithTimeout(context.Background(), syncTimeout)
 	defer cancel()
 
 	existing, transport, err := c.listAddressList(ctx, conn, c.binSync, listName)
+	res.transport = transport
 	if err != nil {
-		return 0, 0, droppedByLimit, transport, err
+		return res, err
 	}
 
 	manualCovered := make(map[string]bool)
@@ -783,6 +821,9 @@ func (c *ROSClient) syncPolicyAddressListWithConn(conn rosConnConfig, mgr *Tunne
 		}
 		if !isManagedROSComment(row.Comment) {
 			if !row.Disabled {
+				if want, isDes := desired[key]; isDes && !manualCovered[key] && !want.IsDyn {
+					res.staticManualCovered++
+				}
 				manualCovered[key] = true
 			}
 			continue
@@ -801,7 +842,7 @@ func (c *ROSClient) syncPolicyAddressListWithConn(conn rosConnConfig, mgr *Tunne
 						kept[key] = want
 						continue
 					} else if !isROSAlreadyExistsErr(uErr) {
-						return 0, 0, droppedByLimit, transport, uErr
+						return res, uErr
 					}
 				}
 			}
@@ -809,7 +850,7 @@ func (c *ROSClient) syncPolicyAddressListWithConn(conn rosConnConfig, mgr *Tunne
 
 		if row.ID != "" {
 			if dErr := c.removeAddressListEntry(ctx, conn, c.binSync, row.ID); dErr != nil {
-				return 0, 0, droppedByLimit, transport, dErr
+				return res, dErr
 			}
 		}
 	}
@@ -828,24 +869,29 @@ func (c *ROSClient) syncPolicyAddressListWithConn(conn rosConnConfig, mgr *Tunne
 			continue
 		}
 		want := desired[key]
-		usedTr, uErr := c.upsertAddressListEntry(ctx, conn, c.binSync, listName, want.Key, want.Comment, want.Timeout)
+		usedTr, blockedDisabled, uErr := c.upsertAddressListEntry(ctx, conn, c.binSync, listName, want.Key, want.Comment, want.Timeout)
 		if uErr != nil {
-			return 0, 0, droppedByLimit, transport, uErr
+			return res, uErr
 		}
 		if usedTr != "" {
 			transport = usedTr
+			res.transport = usedTr
+		}
+		if blockedDisabled {
+			res.disabledConflicts++
+			continue
 		}
 		kept[key] = want
 	}
 
 	for _, w := range kept {
 		if w.IsDyn {
-			dynSynced++
+			res.dynSynced++
 		} else {
-			staticSynced++
+			res.staticSynced++
 		}
 	}
-	return staticSynced, dynSynced, droppedByLimit, transport, nil
+	return res, nil
 }
 
 // EnsureDynamicIPs records resolved IPv4 addresses for an explicit PROXY domain rule and pushes
@@ -918,7 +964,7 @@ func (c *ROSClient) ensureDynamicIPs(domain, matchedRule string, ips []netip.Add
 	usedTransport := ""
 	for _, addr := range toPush {
 		ctx, cancel := context.WithTimeout(context.Background(), livePushTimeout)
-		tr, err := c.upsertAddressListEntry(ctx, conn, c.binLive, listName, addr.String(), comment, dynTimeoutStr)
+		tr, _, err := c.upsertAddressListEntry(ctx, conn, c.binLive, listName, addr.String(), comment, dynTimeoutStr)
 		cancel()
 		if err != nil {
 			c.liveBreakerMu.Lock()
@@ -993,7 +1039,7 @@ func (c *ROSClient) syncBackfillAndSeedDomains(ctx context.Context, mgr *TunnelM
 
 	// 1. Instantly backfill any matching domains recently seen on the container DNS resolver
 	//    (including domains previously routed under DIRECT / default before rule edits).
-	backfilled := pol.ReevaluateRecentDNSForRouterOS(2*time.Hour, exclude...)
+	backfilled := pol.ReevaluateRecentDNSForRouterOS(12*time.Hour, exclude...)
 	alreadySeen := make(map[string]struct{}, len(backfilled))
 	backfilledIPs := 0
 	for _, bf := range backfilled {
@@ -1002,25 +1048,30 @@ func (c *ROSClient) syncBackfillAndSeedDomains(ctx context.Context, mgr *TunnelM
 		backfilledIPs += len(bf.IPs)
 	}
 
-	// 2. Proactively seed explicit domain:/full: rules and representative geosite: roots
-	//    so RouterOS address-list / BGP gets initial /32 entries immediately upon Save.
+	c.mu.Lock()
+	dynStore := c.dynStore
+	c.mu.Unlock()
+	if dynStore != nil {
+		for _, ent := range dynStore.Snapshot() {
+			if nd := normalizeDomain(ent.Domain); nd != "" {
+				alreadySeen[nd] = struct{}{}
+			}
+		}
+	}
+
+	// 2. Proactively seed explicit domain:/full: rules and canonical geosite: roots
+	//    so RouterOS address-list / BGP gets initial /32 entries immediately upon Save/Sync.
 	seededDomains := 0
 	seededIPs := 0
 	if resolveFn != nil {
-		candidates := pol.RouterOSSeedDomains(36)
-		todo := make([]string, 0, len(candidates))
-		for _, dom := range candidates {
-			if _, ok := alreadySeen[dom]; !ok {
-				todo = append(todo, dom)
-			}
-		}
+		todo := pol.RouterOSSeedDomains(160, alreadySeen)
 		if len(todo) > 0 {
 			type seedRes struct {
 				domain string
 				ips    []netip.Addr
 			}
 			ch := make(chan seedRes, len(todo))
-			sem := make(chan struct{}, 6)
+			sem := make(chan struct{}, 12)
 			var wg sync.WaitGroup
 			for _, dom := range todo {
 				if ctx.Err() != nil {
