@@ -22,10 +22,11 @@ const (
 	rosAddrListSyncPaused = "paused"
 	rosAddrListSyncAPI    = "api"
 
-	rosAddrListRSCInterval = 5 * time.Minute
-	rosAddrListRSCLimit    = 32
-	rosAddrListRSCMaxBytes = 48 << 10
-	rosAddrListRSCMarker   = "AWG address-list import complete"
+	rosAddrListRSCInterval  = 5 * time.Minute
+	rosAddrListRSCLimit     = 32
+	rosAddrListRSCMaxBytes  = 48 << 10
+	rosAddrListRSCMarker    = "AWG address-list import complete"
+	rosAddrListRSCReplyWait = 25 * time.Second
 )
 
 var (
@@ -216,7 +217,7 @@ func quoteRSC(value string) string {
 
 func buildAddressListRSC(list string, changes []addressListRSCChange, now time.Time) (string, int) {
 	var script strings.Builder
-	script.WriteString("{\n:local stopAt ([:timestamp] + 7s)\n")
+	script.WriteString("{\n")
 	batch := changes[:min(len(changes), rosAddrListRSCLimit)]
 	// Relative DNS timeouts are calculated at execution time. Abort stale files
 	// and avoid extending DNS leases if the router clock is behind AWG's clock.
@@ -230,16 +231,21 @@ func buildAddressListRSC(list string, changes []addressListRSCChange, now time.T
 	}
 	listFilter := "list=" + quoteRSC(list)
 	if hasAdds {
-		script.WriteString(":local known [:toarray \"\"]\n")
-		fmt.Fprintf(&script, ":foreach entry in=[/ip/firewall/address-list/print as-value where %s] do={ :local key [:tostr ($entry->\"address\")]; :set ($known->$key) true }\n", listFilter)
+		// A disabled row does not prevent RouterOS from adding an enabled
+		// duplicate. Read only disabled IDs here and let RouterOS reject
+		// duplicates of enabled rows. The read has its own time budget.
+		script.WriteString(":local blocked [:toarray \"\"]; :local readUntil ([:timestamp] + 12s)\n")
+		fmt.Fprintf(&script, ":foreach row in=[/ip/firewall/address-list/find where disabled=yes and %s] do={ :if ([:timestamp] > $readUntil) do={ :error \"AWG RSC disabled-row lookup timed out\" }; :local key [:tostr [/ip/firewall/address-list/get $row address]]; :set ($blocked->$key) true }\n", listFilter)
+		script.WriteString(":if ([:timestamp] > $readUntil) do={ :error \"AWG RSC disabled-row lookup timed out\" }\n")
 	}
+	script.WriteString(":local stopAt ([:timestamp] + 7s)\n")
 	for i, change := range batch {
 		var line strings.Builder
 		line.WriteString(":if ([:timestamp] > $stopAt) do={ :error \"AWG RSC execution budget exceeded\" }\n")
 		want := change.want
 		var cmd string
 		if change.row.ID == "" {
-			fmt.Fprintf(&line, ":if (($known->%s) != true) do={ ", quoteRSC(want.Key))
+			fmt.Fprintf(&line, ":if (($blocked->%s) != true) do={ ", quoteRSC(want.Key))
 			cmd = "/ip/firewall/address-list/add " + listFilter + " address=" + quoteRSC(want.Key)
 		} else {
 			// Resolve the exact ID directly and recheck ownership and the address
@@ -257,7 +263,14 @@ func buildAddressListRSC(list string, changes []addressListRSCChange, now time.T
 				fmt.Fprintf(&line, ":local ttl ([:totime \"%ds\"] - [:timestamp]); :if ($ttl >= 1s) do={ ", want.ExpiresAt.Unix()-2)
 				timeout = "$ttl"
 			}
+			isAdd := change.row.ID == ""
+			if isAdd {
+				line.WriteString(":onerror err in={ ")
+			}
 			line.WriteString(cmd + " comment=" + quoteRSC(want.Comment) + " timeout=" + timeout + " disabled=no")
+			if isAdd {
+				line.WriteString(" } do={ :if (!($err~\"^failure: already have such entry\")) do={ :error $err } }")
+			}
 			if want.IsDyn {
 				line.WriteString(" }")
 			}
@@ -376,12 +389,14 @@ func (c *ROSClient) runRSCFile(ctx context.Context, conn rosConnConfig, transpor
 	defer func() { recordROSRequest(ctx, transport+" RSC import", true, runErr == nil) }()
 	// The API can acknowledge /execute even when the script reports an error.
 	requestCtx := context.WithValue(ctx, rosSyncTraceKey{}, struct{}{})
+	requestCtx, cancel := context.WithTimeout(requestCtx, rosAddrListRSCReplyWait)
+	defer cancel()
 	// An explicit marker separates a completed import from a command accepted by
 	// the transport or a script that stopped after applying only some lines.
 	script := ":onerror err in={ /import file-name=" + quoteRSC(file) + " } do={ :error $err }; :put " + quoteRSC(rosAddrListRSCMarker)
 	var output string
 	if transport == "binapi" {
-		rows, err := c.binSync.Exec(requestCtx, conn.binCfg, "/execute", "=script="+script, "=as-string=")
+		rows, err := c.binSync.execWithReplyTimeout(requestCtx, conn.binCfg, rosAddrListRSCReplyWait, "/execute", "=script="+script, "=as-string=")
 		if err != nil {
 			return err
 		}
@@ -389,6 +404,9 @@ func (c *ROSClient) runRSCFile(ctx context.Context, conn rosConnConfig, transpor
 			output += row["ret"]
 		}
 	} else {
+		client := *conn.client
+		client.Timeout = rosAddrListRSCReplyWait
+		conn.client = &client
 		raw, _, err := c.doWithConnContext(requestCtx, conn, http.MethodPost, "/execute", map[string]string{"script": script, "as-string": ""})
 		if err != nil {
 			return err

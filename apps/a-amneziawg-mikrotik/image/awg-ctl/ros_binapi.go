@@ -150,6 +150,10 @@ func rosBinEndpointFromSettings(s AppSettings) (rosBinConfig, bool) {
 }
 
 func (c *ROSBinClient) Exec(ctx context.Context, cfg rosBinConfig, cmd string, args ...string) ([]map[string]string, error) {
+	return c.execWithReplyTimeout(ctx, cfg, 8*time.Second, cmd, args...)
+}
+
+func (c *ROSBinClient) execWithReplyTimeout(ctx context.Context, cfg rosBinConfig, replyTimeout time.Duration, cmd string, args ...string) ([]map[string]string, error) {
 	if c == nil {
 		return nil, errors.New("binary api client is nil")
 	}
@@ -187,7 +191,7 @@ func (c *ROSBinClient) Exec(ctx context.Context, cfg rosBinConfig, cmd string, a
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		clearDeadline := setBinaryOperationDeadline(ctx, c.conn, 8*time.Second)
+		clearDeadline := setBinaryOperationDeadline(ctx, c.conn, replyTimeout)
 		res, err := c.runSentenceLocked(words)
 		clearDeadline()
 		recordROSRequest(ctx, "Binary "+cmd, !readOnly, err == nil)

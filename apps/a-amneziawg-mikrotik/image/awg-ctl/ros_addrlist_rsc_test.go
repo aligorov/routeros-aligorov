@@ -40,7 +40,9 @@ func TestAddressListRSCDeltaAndCap(t *testing.T) {
 	}
 	if !strings.Contains(script, `\0A\22\24test`) ||
 		!strings.Contains(script, `[:toid "*4"]`) ||
-		strings.Count(script, "/ip/firewall/address-list/print") != 1 ||
+		strings.Contains(script, "/ip/firewall/address-list/print") ||
+		strings.Count(script, "/ip/firewall/address-list/find where disabled=yes") != 1 ||
+		!strings.Contains(script, "^failure: already have such entry") ||
 		strings.Contains(script, "manual") || strings.Contains(script, "ordinary") {
 		t.Fatalf("unsafe or incomplete delta: %q", script)
 	}
