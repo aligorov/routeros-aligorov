@@ -3,16 +3,16 @@
 #  Источники приложений: apps/*/app.yaml
 # =============================================================
 - name: A-amneziawg-mikrotik
-  descr: AmneziaWG 3.1 (v1.7.10) — Dynamic Dual-Stack IPv6, VPS Fleet & Client Manager,
+  descr: AmneziaWG 3.1 (v1.7.11) — Dynamic Dual-Stack IPv6, VPS Fleet & Client Manager,
     Stateful Telegram Monitoring & Delivery, Multi-Tunnel, Failover, DoH, GeoSite/GeoIP,
-    RouterOS (Address-List/BGP/Binary API)
+    Wildcard/CT Discovery, RouterOS (Address-List/BGP/Binary API)
   page: https://github.com/aligorov/routeros-aligorov/tree/main/apps/a-amneziawg-mikrotik
   category: networking
   icon: https://aligorov.github.io/routeros-aligorov/apps/a-amneziawg-mikrotik/icon.png
   auto-update: false
   services:
     a-amneziawg-mikrotik:
-      image: ghcr.io/aligorov/routeros-aligorov/amneziawg-mikrotik:1.7.10
+      image: ghcr.io/aligorov/routeros-aligorov/amneziawg-mikrotik:1.7.11
       hostname: amneziawg
       ports:
       - 8092:8080/tcp:web

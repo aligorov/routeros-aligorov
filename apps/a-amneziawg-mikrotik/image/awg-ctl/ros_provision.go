@@ -146,6 +146,23 @@ func (c *ROSClient) rosSet(ctx context.Context, conn rosConnConfig, path, id str
 	return err
 }
 
+func (c *ROSClient) rosRemove(ctx context.Context, conn rosConnConfig, path, id string) error {
+	if id == "" {
+		return nil
+	}
+	if binCfg, ok := canUseBinAPI(conn); ok && c.binSync != nil {
+		_, err := c.binSync.Exec(ctx, binCfg, path+"/remove", "=.id="+id)
+		if err == nil || !isBinTransportFallbackErr(err) || conn.baseURL == "" {
+			return err
+		}
+	}
+	if conn.baseURL == "" {
+		return errors.New("RouterOS REST URL is not configured")
+	}
+	_, _, err := c.doWithConn(conn, http.MethodDelete, path+"/"+id, nil)
+	return err
+}
+
 func (c *ROSClient) rosMoveBefore(ctx context.Context, conn rosConnConfig, path, id, destID string) error {
 	if id == "" || destID == "" || id == destID {
 		return nil

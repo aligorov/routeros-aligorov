@@ -998,6 +998,7 @@ func (c *ROSClient) PushDynamicFromDNS(domain string, ips []netip.Addr) {
 	mode := c.rosMode
 	pol := c.policy
 	mgr := c.mgr
+	disc := c.discoverer
 	c.mu.Unlock()
 
 	if (mode != ROSModeAddressList && mode != ROSModeBGP) || pol == nil {
@@ -1009,10 +1010,116 @@ func (c *ROSClient) PushDynamicFromDNS(domain string, ips []netip.Addr) {
 	if !okROS || len(filtered) == 0 {
 		return
 	}
+	if disc != nil {
+		disc.RecordLiveDiscovery(domain)
+	}
 	c.EnsureDynamicIPs(domain, rule, filtered)
 }
 
-func (c *ROSClient) syncBackfillAndSeedDomains(ctx context.Context, mgr *TunnelManager) {
+func (c *ROSClient) harvestROSDNSCache(ctx context.Context, conn rosConnConfig, mgr *TunnelManager) (matchedHosts, pushedIPs int) {
+	if c == nil {
+		return 0, 0
+	}
+	c.mu.Lock()
+	mode := c.rosMode
+	pol := c.policy
+	disc := c.discoverer
+	c.mu.Unlock()
+
+	if pol == nil || (mode != ROSModeAddressList && mode != ROSModeBGP) {
+		return 0, 0
+	}
+	if conn.baseURL == "" {
+		if _, ok := canUseBinAPI(conn); !ok {
+			return 0, 0
+		}
+	}
+
+	qCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	rows, err := c.rosPrint(qCtx, conn, "/ip/dns/cache", []string{"name", "type", "data"})
+	cancel()
+	if err != nil || len(rows) == 0 {
+		return 0, 0
+	}
+
+	cnames := make(map[string][]string)
+	aRecs := make(map[string][]netip.Addr)
+	hostSet := make(map[string]struct{})
+	for _, r := range rows {
+		name := normalizeDomain(strField(r, "name"))
+		if name == "" || !strings.Contains(name, ".") {
+			continue
+		}
+		typ := strings.ToUpper(strings.TrimSpace(strField(r, "type")))
+		data := strings.TrimSpace(strField(r, "data"))
+		if data == "" {
+			continue
+		}
+		switch typ {
+		case "A":
+			if addr, aErr := netip.ParseAddr(data); aErr == nil && isSyncableIPv4Addr(addr) {
+				aRecs[name] = append(aRecs[name], addr)
+				hostSet[name] = struct{}{}
+			}
+		case "CNAME":
+			target := normalizeDomain(data)
+			if target != "" && target != name {
+				cnames[name] = append(cnames[name], target)
+				hostSet[name] = struct{}{}
+			}
+		}
+	}
+	if len(hostSet) == 0 {
+		return 0, 0
+	}
+
+	resolveCachedIPs := func(host string) []netip.Addr {
+		visited := map[string]bool{host: true}
+		queue := []string{host}
+		var out []netip.Addr
+		for depth := 0; depth < 5 && len(queue) > 0; depth++ {
+			var next []string
+			for _, cur := range queue {
+				if ips := aRecs[cur]; len(ips) > 0 {
+					out = append(out, ips...)
+				}
+				for _, cn := range cnames[cur] {
+					if !visited[cn] {
+						visited[cn] = true
+						next = append(next, cn)
+					}
+				}
+			}
+			queue = next
+		}
+		return out
+	}
+
+	exclude := rosExcludedHostAddrs(conn, mgr)
+	pushLive := (mode == ROSModeBGP)
+	hosts := keysSorted(hostSet)
+	for _, dom := range hosts {
+		ips := resolveCachedIPs(dom)
+		if len(ips) == 0 {
+			continue
+		}
+		okROS, rule, filtered := pol.EvaluateForRouterOS(dom, ips, exclude...)
+		if !okROS || len(filtered) == 0 {
+			continue
+		}
+		pol.RecordRecentDNS(dom, filtered)
+		pol.RecordResolvedIPsForTarget(dom, ActionProxy, rule, "", filtered)
+		c.ensureDynamicIPs(dom, rule, filtered, pushLive)
+		if disc != nil {
+			disc.RecordLiveDiscovery(dom)
+		}
+		matchedHosts++
+		pushedIPs += len(filtered)
+	}
+	return matchedHosts, pushedIPs
+}
+
+func (c *ROSClient) syncBackfillAndSeedDomains(ctx context.Context, mgr *TunnelManager, forceExternal bool) {
 	if c == nil {
 		return
 	}
@@ -1024,6 +1131,8 @@ func (c *ROSClient) syncBackfillAndSeedDomains(ctx context.Context, mgr *TunnelM
 	}
 	dnsFwd := c.dns
 	resolveFn := c.resolveSeedFn
+	disc := c.discoverer
+	dynStore := c.dynStore
 	c.mu.Unlock()
 
 	if pol == nil || (mode != ROSModeAddressList && mode != ROSModeBGP) {
@@ -1041,78 +1150,135 @@ func (c *ROSClient) syncBackfillAndSeedDomains(ctx context.Context, mgr *TunnelM
 	//    (including domains previously routed under DIRECT / default before rule edits).
 	backfilled := pol.ReevaluateRecentDNSForRouterOS(12*time.Hour, exclude...)
 	alreadySeen := make(map[string]struct{}, len(backfilled))
+	extraSeedHosts := make([]string, 0, len(backfilled)+64)
 	backfilledIPs := 0
 	for _, bf := range backfilled {
 		alreadySeen[bf.Domain] = struct{}{}
+		if !strings.HasPrefix(bf.Rule, "geosite:") {
+			extraSeedHosts = append(extraSeedHosts, bf.Domain)
+		}
 		c.ensureDynamicIPs(bf.Domain, bf.Rule, bf.IPs, pushLiveDuringBackfill)
 		backfilledIPs += len(bf.IPs)
 	}
 
-	c.mu.Lock()
-	dynStore := c.dynStore
-	c.mu.Unlock()
+	// 2. Harvest any matching A / CNAME entries currently cached in RouterOS /ip/dns/cache.
+	cacheHosts, cacheIPs := c.harvestROSDNSCache(ctx, conn, mgr)
+
 	if dynStore != nil {
 		for _, ent := range dynStore.Snapshot() {
 			if nd := normalizeDomain(ent.Domain); nd != "" {
 				alreadySeen[nd] = struct{}{}
+				if !strings.HasPrefix(ent.Rule, "geosite:") {
+					extraSeedHosts = append(extraSeedHosts, nd)
+				}
 			}
 		}
 	}
 
-	// 2. Proactively seed explicit domain:/full: rules and canonical geosite: roots
-	//    so RouterOS address-list / BGP gets initial /32 entries immediately upon Save/Sync.
+	// 3. Discover explicit wildcard/domain/keyword/regexp subdomains (GeoSite + CT + DNS probes)
+	//    and combine with representative GeoSite seeds so RouterOS gets rich immediate coverage.
 	seededDomains := 0
 	seededIPs := 0
-	if resolveFn != nil {
-		todo := pol.RouterOSSeedDomains(160, alreadySeen)
-		if len(todo) > 0 {
-			type seedRes struct {
-				domain string
-				ips    []netip.Addr
-			}
-			ch := make(chan seedRes, len(todo))
-			sem := make(chan struct{}, 12)
-			var wg sync.WaitGroup
-			for _, dom := range todo {
-				if ctx.Err() != nil {
-					break
-				}
-				wg.Add(1)
-				go func(d string) {
-					defer wg.Done()
-					select {
-					case sem <- struct{}{}:
-						defer func() { <-sem }()
-					case <-ctx.Done():
-						return
-					}
-					rCtx, rCancel := context.WithTimeout(ctx, 1800*time.Millisecond)
-					ips := resolveFn(rCtx, d)
-					rCancel()
-					if len(ips) > 0 {
-						ch <- seedRes{domain: d, ips: ips}
-					}
-				}(dom)
-			}
-			wg.Wait()
-			close(ch)
+	var ruleSources map[string][]string
+	var verifiedCounts map[string]int
 
-			for res := range ch {
-				pol.RecordRecentDNS(res.domain, res.ips)
-				okROS, rule, filtered := pol.EvaluateForRouterOS(res.domain, res.ips, exclude...)
-				if !okROS || len(filtered) == 0 {
-					continue
+	var explicitTodo []string
+	if disc != nil {
+		explicitTodo, ruleSources, verifiedCounts = disc.DiscoverExplicitSeedCandidates(ctx, forceExternal, extraSeedHosts)
+	} else {
+		// Lightweight fallback when DomainDiscoverer is not attached: seed explicit domain/wildcard rules directly
+		for _, r := range pol.RulesSnapshot() {
+			if r.Action != ActionProxy {
+				continue
+			}
+			switch r.Kind {
+			case RuleFull, RuleDomain:
+				explicitTodo = append(explicitTodo, r.Value)
+			case RuleWildcard:
+				if _, _, _, _, root, ok := compileWildcardRule(r.Value); ok && root != "" {
+					explicitTodo = append(explicitTodo, root)
 				}
-				pol.RecordResolvedIPsForTarget(res.domain, ActionProxy, rule, "", filtered)
-				c.ensureDynamicIPs(res.domain, rule, filtered, pushLiveDuringBackfill)
-				seededDomains++
-				seededIPs += len(filtered)
 			}
 		}
 	}
 
-	if c.logger != nil && (backfilledIPs > 0 || seededIPs > 0) {
-		c.logger.Logf("ROS dynamic backfill/seed: %d/%d cached (%d IPs), %d seeded (%d IPs)",
-			len(backfilled), len(alreadySeen), backfilledIPs, seededDomains, seededIPs)
+	geoTodo := pol.RouterOSSeedDomains(160, alreadySeen)
+
+	todoSeen := make(map[string]struct{}, len(explicitTodo)+len(geoTodo))
+	todo := make([]string, 0, len(explicitTodo)+len(geoTodo))
+	for _, d := range explicitTodo {
+		nd := normalizeDomain(d)
+		if nd != "" {
+			if _, dup := todoSeen[nd]; !dup {
+				todoSeen[nd] = struct{}{}
+				todo = append(todo, nd)
+			}
+		}
+	}
+	for _, d := range geoTodo {
+		nd := normalizeDomain(d)
+		if nd != "" {
+			if _, dup := todoSeen[nd]; !dup {
+				todoSeen[nd] = struct{}{}
+				todo = append(todo, nd)
+			}
+		}
+	}
+
+	if resolveFn != nil && len(todo) > 0 {
+		type seedRes struct {
+			domain string
+			ips    []netip.Addr
+		}
+		ch := make(chan seedRes, len(todo))
+		sem := make(chan struct{}, 28)
+		var wg sync.WaitGroup
+		for _, dom := range todo {
+			if ctx.Err() != nil {
+				break
+			}
+			wg.Add(1)
+			go func(d string) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+				rCtx, rCancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+				ips := resolveFn(rCtx, d)
+				rCancel()
+				if len(ips) > 0 {
+					ch <- seedRes{domain: d, ips: ips}
+				}
+			}(dom)
+		}
+		wg.Wait()
+		close(ch)
+
+		for res := range ch {
+			pol.RecordRecentDNS(res.domain, res.ips)
+			okROS, rule, filtered := pol.EvaluateForRouterOS(res.domain, res.ips, exclude...)
+			if !okROS || len(filtered) == 0 {
+				continue
+			}
+			pol.RecordResolvedIPsForTarget(res.domain, ActionProxy, rule, "", filtered)
+			c.ensureDynamicIPs(res.domain, rule, filtered, pushLiveDuringBackfill)
+			if disc != nil {
+				disc.RecordLiveDiscovery(res.domain)
+			}
+			seededDomains++
+			seededIPs += len(filtered)
+		}
+	}
+
+	if disc != nil {
+		disc.UpdateStats(pol, dynStore, ruleSources, verifiedCounts)
+	}
+
+	if c.logger != nil && (backfilledIPs > 0 || seededIPs > 0 || cacheIPs > 0) {
+		c.logger.Logf("ROS dynamic backfill/seed: %d/%d cached (%d IPs), %d ros-cache (%d IPs), %d seeded (%d IPs)",
+			len(backfilled), len(alreadySeen), backfilledIPs, cacheHosts, cacheIPs, seededDomains, seededIPs)
 	}
 }

@@ -82,6 +82,9 @@ func main() {
 		dnsFwd.SetROS(rosClient)
 		rosClient.SetDNS(dnsFwd)
 	}
+	discoverer := NewDomainDiscoverer(srcDir, geoStore, policy, mgr, dnsFwd, logger)
+	discoverer.EnableExternalDiscovery(true)
+	rosClient.SetDiscoverer(discoverer)
 
 	tg := NewTGNotifier(settingsStore, mgr, logger)
 	rosClient.SetTGNotifier(tg)
@@ -148,6 +151,7 @@ func main() {
 	}
 
 	web := NewWebServer(configValue("UI_LISTEN", ":8080"), mgr, dnsFwd, rosClient, settingsStore, geoStore, policy, logger)
+	web.SetDiscoverer(discoverer)
 	web.SetIntegrations(failover, tg)
 	web.SetSubscriptionManager(subMgr)
 	web.SetVPSFleet(vpsFleet)

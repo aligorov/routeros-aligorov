@@ -621,9 +621,50 @@ func skipDNSName(pkt []byte, off int) (int, bool) {
 	return 0, false
 }
 
-func extractDNSAnswerIPv4s(resp []byte) []netip.Addr {
+func readDNSName(pkt []byte, off int) (string, int, bool) {
+	var labels []string
+	endOff := -1
+	visited := make(map[int]bool)
+	steps := 0
+	for off < len(pkt) && steps < 128 {
+		steps++
+		if visited[off] {
+			return "", 0, false
+		}
+		visited[off] = true
+		l := int(pkt[off])
+		if l == 0 {
+			if endOff < 0 {
+				endOff = off + 1
+			}
+			return strings.ToLower(strings.Join(labels, ".")), endOff, true
+		}
+		if l&0xC0 == 0xC0 {
+			if off+2 > len(pkt) {
+				return "", 0, false
+			}
+			if endOff < 0 {
+				endOff = off + 2
+			}
+			ptr := int(binary.BigEndian.Uint16(pkt[off:off+2]) & 0x3FFF)
+			if ptr >= len(pkt) {
+				return "", 0, false
+			}
+			off = ptr
+			continue
+		}
+		if l&0xC0 != 0 || l > 63 || off+1+l > len(pkt) {
+			return "", 0, false
+		}
+		labels = append(labels, string(pkt[off+1:off+1+l]))
+		off += 1 + l
+	}
+	return "", 0, false
+}
+
+func extractDNSAnswerIPv4AndCNAMEs(resp []byte) ([]netip.Addr, []string) {
 	if len(resp) < 12 {
-		return nil
+		return nil, nil
 	}
 	qd := int(binary.BigEndian.Uint16(resp[4:6]))
 	an := int(binary.BigEndian.Uint16(resp[6:8]))
@@ -632,11 +673,12 @@ func extractDNSAnswerIPv4s(resp []byte) []netip.Addr {
 	for i := 0; i < qd; i++ {
 		off, ok = skipDNSName(resp, off)
 		if !ok || off+4 > len(resp) {
-			return nil
+			return nil, nil
 		}
 		off += 4
 	}
 	var out []netip.Addr
+	var cnames []string
 	for i := 0; i < an; i++ {
 		off, ok = skipDNSName(resp, off)
 		if !ok || off+10 > len(resp) {
@@ -653,14 +695,80 @@ func extractDNSAnswerIPv4s(resp []byte) []netip.Addr {
 			if a, ok := netip.AddrFromSlice(resp[off : off+4]); ok {
 				out = append(out, a)
 			}
+		} else if rrType == 5 && rrClass == 1 {
+			if target, _, tok := readDNSName(resp, off); tok && target != "" {
+				cnames = append(cnames, strings.TrimSuffix(target, "."))
+			}
 		}
 		off += rdLen
+	}
+	return out, cnames
+}
+
+func extractDNSAnswerIPv4s(resp []byte) []netip.Addr {
+	ips, _ := extractDNSAnswerIPv4AndCNAMEs(resp)
+	return ips
+}
+
+func filterSeedIPv4Addrs(ips []netip.Addr) []netip.Addr {
+	seen := make(map[netip.Addr]struct{}, len(ips))
+	out := make([]netip.Addr, 0, len(ips))
+	for _, a := range ips {
+		if !isSyncableIPv4Addr(a) {
+			continue
+		}
+		if _, dup := seen[a]; dup {
+			continue
+		}
+		seen[a] = struct{}{}
+		out = append(out, a)
 	}
 	return out
 }
 
-// ResolveSeedIPv4 resolves an A record through the configured proxy DNS upstreams for
-// proactive rule seeding when new PROXY rules are saved.
+func resolveHostSinglePass(ctx context.Context, host string, ups []string, proto string, depth int) []netip.Addr {
+	q := buildBootstrapAQuery(host)
+	if len(q) == 0 {
+		return nil
+	}
+	type dnsRes struct {
+		ips    []netip.Addr
+		cnames []string
+	}
+	ch := make(chan dnsRes, 1)
+	go func() {
+		resp, err := exchangeUpstream(q, ups, ProxyDNSFwmark, proto)
+		if err != nil {
+			ch <- dnsRes{}
+			return
+		}
+		ips, cnames := extractDNSAnswerIPv4AndCNAMEs(resp)
+		ch <- dnsRes{ips: ips, cnames: cnames}
+	}()
+
+	select {
+	case <-ctx.Done():
+		return nil
+	case res := <-ch:
+		if len(res.ips) > 0 {
+			return filterSeedIPv4Addrs(res.ips)
+		}
+		if depth < 2 && len(res.cnames) > 0 && ctx.Err() == nil {
+			for _, cn := range res.cnames {
+				if cn == "" || cn == host {
+					continue
+				}
+				if subIPs := resolveHostSinglePass(ctx, cn, ups, proto, depth+1); len(subIPs) > 0 {
+					return subIPs
+				}
+			}
+		}
+		return nil
+	}
+}
+
+// ResolveSeedIPv4 resolves A records (following CNAMEs and checking a secondary upstream when present)
+// through the configured proxy DNS upstreams for proactive rule and wildcard seeding.
 func (d *DNSForwarder) ResolveSeedIPv4(ctx context.Context, domain string) []netip.Addr {
 	if d == nil {
 		return nil
@@ -672,47 +780,78 @@ func (d *DNSForwarder) ResolveSeedIPv4(ctx context.Context, domain string) []net
 	if _, err := netip.ParseAddr(host); err == nil {
 		return nil
 	}
-	q := buildBootstrapAQuery(host)
-	if len(q) == 0 {
-		return nil
-	}
 	ups := d.getProxyUpstreams()
 	if len(ups) == 0 {
 		return nil
 	}
 
-	type dnsRes struct {
-		ips []netip.Addr
-	}
-	ch := make(chan dnsRes, 1)
-	go func() {
-		resp, err := exchangeUpstream(q, ups, ProxyDNSFwmark, "udp")
-		if err != nil {
-			ch <- dnsRes{}
-			return
-		}
-		ch <- dnsRes{ips: extractDNSAnswerIPv4s(resp)}
-	}()
-
-	select {
-	case <-ctx.Done():
+	ips := resolveHostSinglePass(ctx, host, ups, "udp", 0)
+	if len(ips) == 0 {
 		return nil
-	case res := <-ch:
-		if len(res.ips) == 0 {
-			return nil
+	}
+	// If multiple proxy upstreams exist, query the second upstream on live hits to harvest extra CDN edge IPs.
+	if len(ups) > 1 && ctx.Err() == nil {
+		subCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+		extra := resolveHostSinglePass(subCtx, host, ups[1:2], "udp", 0)
+		cancel()
+		if len(extra) > 0 {
+			ips = filterSeedIPv4Addrs(append(ips, extra...))
 		}
-		seen := make(map[netip.Addr]struct{}, len(res.ips))
-		out := make([]netip.Addr, 0, len(res.ips))
-		for _, a := range res.ips {
-			if !isSyncableIPv4Addr(a) {
-				continue
+	}
+	return ips
+}
+
+// NewMarkedHTTPClient builds an HTTP client bound to fwmark (0 = direct, ProxyDNSFwmark = tunnel)
+// using DNSForwarder when available to avoid broken /etc/resolv.conf lookups inside minimal containers.
+func NewMarkedHTTPClient(mark int, timeout time.Duration, dnsFwd *DNSForwarder) *http.Client {
+	if timeout <= 0 {
+		timeout = 6 * time.Second
+	}
+	dialer := sockBindDialer("", mark, 3500*time.Millisecond)
+	tr := &http.Transport{
+		TLSHandshakeTimeout: 4 * time.Second,
+		IdleConnTimeout:     30 * time.Second,
+		MaxIdleConnsPerHost: 4,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err == nil && net.ParseIP(host) == nil && dnsFwd != nil {
+				ups := dnsFwd.getDirectUpstreams()
+				if mark != 0 {
+					ups = dnsFwd.getProxyUpstreams()
+				}
+				if len(ups) > 0 {
+					rCtx, rCancel := context.WithTimeout(ctx, 2*time.Second)
+					ch := make(chan string, 1)
+					go func() {
+						q := buildBootstrapAQuery(host)
+						if len(q) == 0 {
+							ch <- ""
+							return
+						}
+						if resp, rErr := exchangeUpstream(q, ups, mark, "udp"); rErr == nil {
+							if ips := filterSeedIPv4Addrs(extractDNSAnswerIPv4s(resp)); len(ips) > 0 {
+								ch <- ips[0].String()
+								return
+							}
+						}
+						ch <- ""
+					}()
+					var resolved string
+					select {
+					case <-rCtx.Done():
+					case resolved = <-ch:
+					}
+					rCancel()
+					if resolved != "" {
+						addr = net.JoinHostPort(resolved, port)
+					}
+				}
 			}
-			if _, dup := seen[a]; dup {
-				continue
-			}
-			seen[a] = struct{}{}
-			out = append(out, a)
-		}
-		return out
+			return dialer.DialContext(ctx, network, addr)
+		},
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
 	}
 }

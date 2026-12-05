@@ -513,6 +513,124 @@ func (g *GeoStore) SiteSeedDomains(cat string, limit int) []string {
 	return out
 }
 
+// SearchMatchingDomains scans all categories in geosite.dat (both loaded and on-disk)
+// and returns distinct concrete hostnames (Full and RootDomain) matched by matchFn.
+func (g *GeoStore) SearchMatchingDomains(matchFn func(host string) bool, limit int) []string {
+	if g == nil || matchFn == nil || limit <= 0 {
+		return nil
+	}
+	g.mu.RLock()
+	siteFile := g.sitePath()
+	loaded := make(map[string]*GeoSiteCategory, len(g.sites))
+	for k, v := range g.sites {
+		loaded[k] = v
+	}
+	g.mu.RUnlock()
+
+	seen := make(map[string]struct{}, min(limit, 256))
+	out := make([]string, 0, min(limit, 256))
+	tryEmit := func(raw string) bool {
+		if len(out) >= limit {
+			return false
+		}
+		h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+		if h == "" || !strings.Contains(h, ".") || strings.HasPrefix(h, ".") {
+			return true
+		}
+		if _, dup := seen[h]; dup {
+			return true
+		}
+		if matchFn(h) {
+			seen[h] = struct{}{}
+			out = append(out, h)
+			return len(out) < limit
+		}
+		return true
+	}
+
+	for _, cat := range loaded {
+		if cat == nil {
+			continue
+		}
+		for d := range cat.Root {
+			if !tryEmit(d) {
+				sort.Strings(out)
+				return out
+			}
+		}
+		for d := range cat.Full {
+			if !tryEmit(d) {
+				sort.Strings(out)
+				return out
+			}
+		}
+	}
+
+	raw, err := os.ReadFile(siteFile)
+	if err != nil || len(raw) == 0 {
+		sort.Strings(out)
+		return out
+	}
+	if isLikelyTextList(raw) {
+		cat := parsePlainGeoSiteText(raw)
+		for d := range cat.Root {
+			if !tryEmit(d) {
+				break
+			}
+		}
+		for d := range cat.Full {
+			if !tryEmit(d) {
+				break
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+
+	rem := raw
+	for len(rem) > 0 && len(out) < limit {
+		num, wt, val, _, next, ok := readProtoField(rem)
+		if !ok {
+			break
+		}
+		rem = next
+		if num != 1 || wt != 2 {
+			continue
+		}
+		var code string
+		var domBlobs [][]byte
+		entry := val
+		for len(entry) > 0 {
+			enumNum, ewt, eval, _, enext, eok := readProtoField(entry)
+			if !eok {
+				domBlobs = nil
+				break
+			}
+			entry = enext
+			if enumNum == 1 && ewt == 2 {
+				code = strings.ToLower(strings.TrimSpace(string(eval)))
+			} else if enumNum == 2 && ewt == 2 {
+				domBlobs = append(domBlobs, eval)
+			}
+		}
+		if code != "" && loaded[code] != nil {
+			continue
+		}
+		for _, db := range domBlobs {
+			kind, value := parseDomainMsg(db)
+			if kind != DomainFull && kind != DomainRootDomain {
+				continue
+			}
+			if !tryEmit(value) {
+				break
+			}
+		}
+	}
+
+	sort.Strings(out)
+	return out
+}
+
 // --- Zero-dependency Protobuf wire reader & plain-list fallback ---
 
 func readVarint(b []byte) (uint64, int, bool) {

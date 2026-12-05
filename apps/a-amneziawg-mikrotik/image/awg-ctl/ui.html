@@ -344,13 +344,15 @@
           <option value="DIRECT">DIRECT</option>
           <option value="DROP">DROP</option>
         </select>
-        <select id="addKind" style="max-width:170px" onchange="onKindChange()">
+        <select id="addKind" style="max-width:190px" onchange="onKindChange()">
           <option value="domain">Домен (domain:)</option>
+          <option value="wildcard">Wildcard (*.site.com)</option>
           <option value="geosite">GeoSite (geosite:)</option>
           <option value="geoip">GeoIP (geoip:)</option>
           <option value="cidr">IP / CIDR (cidr:)</option>
           <option value="full">Точно (full:)</option>
           <option value="keyword">Подстрока (keyword:)</option>
+          <option value="regexp">Regex (regexp:)</option>
         </select>
         <input id="addMatcher" list="geoHints" placeholder="напр. youtube.com" style="flex:1;min-width:180px">
         <input id="addComment" placeholder="комментарий" style="max-width:160px">
@@ -363,7 +365,7 @@
       <div style="margin-bottom:8px">
         <button class="sm" onclick="toggleRawRules()">Показать / скрыть rules.conf</button>
       </div>
-      <textarea id="rulesText" class="hide" style="min-height:180px" oninput="syncVisualFromText()" placeholder="DROP,geosite:category-ads-all&#10;DIRECT,geosite:category-ru&#10;PROXY:awg1,domain:openai.com"></textarea>
+      <textarea id="rulesText" class="hide" style="min-height:180px" oninput="syncVisualFromText()" placeholder="DROP,geosite:category-ads-all&#10;DIRECT,geosite:category-ru&#10;PROXY,wildcard:*.pionex.com&#10;PROXY:awg1,domain:openai.com"></textarea>
       <div class="row" style="margin-top:10px">
         <button class="primary" onclick="saveRules(this)">Сохранить и применить</button>
         <span class="mut" id="rulesMsg"></span>
@@ -635,7 +637,7 @@
         <label class="chk"><input type="checkbox" id="setRosTLS"> Пропускать проверку TLS</label>
         <label class="chk" id="lblRosSyncPolicyCIDRs"><input type="checkbox" id="setRosSyncPolicyCIDRs"> Синхронизировать статические CIDR/GeoIP из правил</label>
         <label class="chk" id="lblRosSyncRoutes"><input type="checkbox" id="setRosSyncRoutes"> Синхронизировать маршруты AllowedIPs</label>
-        <label class="chk" id="lblRosSyncDomains"><input type="checkbox" id="setRosSyncDomains"> Синхронизировать домены domains.txt</label>
+        <label class="chk" id="lblRosSyncDomains"><input type="checkbox" id="setRosSyncDomains"> <span id="lblRosSyncDomainsText">Синхронизировать домены domains.txt</span></label>
         <label class="chk"><input type="checkbox" id="setRosProvisionDNS"> При «Применить схему» переключить DNS роутера на контейнер</label>
         <label class="chk"><input type="checkbox" id="setRosClearPass"> Очистить ROS_PASS</label>
       </div>
@@ -1035,6 +1037,7 @@ let refreshInFlight = false;
 let lastStatus = null;
 let lastGeoData = { geosite_categories: [], geoip_categories: [] };
 let lastROSPlan = null;
+let lastWildcardStats = {};
 const snap = { ifaces: '', failover: '', net: '', policy: '', profs: '', cfgOpts: '', conflicts: '', ruleTargets: '', logs: '', geoHints: '' };
 
 function toast(msg, kind = 'ok') {
@@ -1391,12 +1394,17 @@ async function refresh(manual = false, btn = null) {
     let rosText = '';
     const rHead = (ros.router_name ? ros.router_name + (ros.routeros_version ? ' (ROS ' + ros.routeros_version + ')' : '') + ' · ' : '') + (ros.url || '');
     const rosExtras = [];
+    if (ros.static_dns_synced) rosExtras.push(`FWD: ${ros.static_dns_synced}`);
     if (ros.static_manual_covered) rosExtras.push(`+${ros.static_manual_covered} вручную`);
     if (ros.static_excluded) rosExtras.push(`исключено DIRECT: ${ros.static_excluded}`);
     if (ros.dropped_by_limit) rosExtras.push(`лимит: -${ros.dropped_by_limit}`);
     if (ros.disabled_conflicts) rosExtras.push(`⚠ откл. конфликт: ${ros.disabled_conflicts}`);
     if ((ros.skipped_rules || []).length) rosExtras.push(`пропущено: ${ros.skipped_rules.join(', ')}`);
     const extraStr = rosExtras.length ? ` (${rosExtras.join(', ')})` : '';
+    if (ros.wildcard_stats && typeof ros.wildcard_stats === 'object') {
+      lastWildcardStats = ros.wildcard_stats;
+      if (!rulesDirty && document.getElementById('tab-rules')?.classList.contains('active')) renderRulesVisual();
+    }
     if (rosMode === 'gateway') {
       rosText = `Режим Шлюза · контейнер ${ros.gateway_ip || '—'} обрабатывает правила внутри table 210 (синхронизация address-list на ROS не требуется)` + (rHead ? ' · ' + rHead : '');
     } else if (rosMode === 'address_list') {
@@ -2093,7 +2101,7 @@ function rebuildGeoHintsIfNeeded() {
 
 function onKindChange() {
   const k = document.getElementById('addKind').value;
-  const map = { domain:'youtube.com', geosite:'category-ru / youtube', geoip:'ru / private', cidr:'10.0.0.0/8', full:'exact.example.com', keyword:'tracker' };
+  const map = { domain:'youtube.com', wildcard:'*.pionex.com / *pionex*', geosite:'category-ru / youtube', geoip:'ru / private', cidr:'10.0.0.0/8', full:'exact.example.com', keyword:'pionex', regexp:'^(.+\\.)?pionex\\.(com|io)$' };
   document.getElementById('addMatcher').placeholder = map[k] || '';
   rebuildGeoHintsIfNeeded();
 }
@@ -2153,6 +2161,27 @@ function ruleInfoBadge(r) {
     if (stat.excluded) parts.push(`-${stat.excluded} DIRECT`);
     if (stat.dropped) parts.push(`-${stat.dropped} лимит`);
     return `<span class="mut" style="font-size:.76rem">(${esc(parts.join(', '))})</span>`;
+  }
+  let canonicalRule = m;
+  if (!/^(geosite|geoip|domain|domain-suffix|suffix|full|keyword|domain-keyword|wildcard|glob|regexp|regex|cidr|ip-cidr):/i.test(m)) {
+    canonicalRule = (m.includes('*') || m.includes('?')) ? ('wildcard:' + m) : ('domain:' + m);
+  } else if (m.startsWith('glob:')) {
+    canonicalRule = 'wildcard:' + m.slice(5);
+  } else if (m.startsWith('regex:')) {
+    canonicalRule = 'regexp:' + m.slice(6);
+  } else if (m.startsWith('domain-suffix:')) {
+    canonicalRule = 'domain:' + m.slice(14);
+  } else if (m.startsWith('suffix:')) {
+    canonicalRule = 'domain:' + m.slice(7);
+  } else if (m.startsWith('domain:') && (m.includes('*') || m.includes('?'))) {
+    canonicalRule = 'wildcard:' + m.slice(7);
+  }
+  const wcStat = !rulesDirty && lastWildcardStats ? lastWildcardStats[canonicalRule] : null;
+  if (wcStat) {
+    const bits = [];
+    if (wcStat.discovered_domains) bits.push(`дом.: ${wcStat.discovered_domains}`);
+    bits.push(`/32: ${wcStat.resolved_ips || 0}`);
+    return `<span class="mut" style="font-size:.76rem">(${esc(bits.join(', '))})</span>`;
   }
   return '';
 }
@@ -2220,6 +2249,7 @@ async function loadRules() {
   try {
     const d = await api('/api/rules');
     lastROSPlan = d.ros_prefix_plan || null;
+    if (d.wildcard_stats) lastWildcardStats = d.wildcard_stats;
     if (d.geo) renderGeoStatus(d.geo);
     if (!rulesDirty) {
       document.getElementById('rulesText').value = d.raw || '';
@@ -2278,10 +2308,13 @@ function addPreset(items) {
 
 function addRuleFromBar() {
   const act = document.getElementById('addAct').value;
-  const kind = document.getElementById('addKind').value;
+  let kind = document.getElementById('addKind').value;
   let m = document.getElementById('addMatcher').value.trim();
   if (!m) return;
-  if (!/^(geosite|geoip|domain|domain-suffix|suffix|full|keyword|domain-keyword|cidr|ip-cidr):/i.test(m)) m = kind + ':' + m;
+  if (!/^(geosite|geoip|domain|domain-suffix|suffix|full|keyword|domain-keyword|wildcard|glob|regexp|regex|cidr|ip-cidr):/i.test(m)) {
+    if (kind === 'domain' && (m.includes('*') || m.includes('?'))) kind = 'wildcard';
+    m = kind + ':' + m;
+  }
   const cmt = document.getElementById('addComment').value.trim().replace(/,/g, ' ');
   addRuleLine(cmt ? `${act},${m},${cmt}` : `${act},${m}`);
   document.getElementById('addMatcher').value = '';
@@ -2304,6 +2337,8 @@ async function saveRules(btn) {
         timeoutMs: 60000
       });
       lastROSPlan = r.ros_prefix_plan || null;
+      if (r.wildcard_stats) lastWildcardStats = r.wildcard_stats;
+      else if (r.ros && r.ros.wildcard_stats) lastWildcardStats = r.ros.wildcard_stats;
       if (r.geo) renderGeoStatus(r.geo);
       if (r.apply_error) {
         msg.style.color = 'var(--bad)';
@@ -2889,7 +2924,13 @@ function onSettingsROSModeChange() {
   document.getElementById('rosSetManualBox').classList.toggle('hide', mode !== 'manual');
   document.getElementById('lblRosSyncPolicyCIDRs').classList.toggle('hide', mode !== 'address_list' && mode !== 'bgp');
   document.getElementById('lblRosSyncRoutes').classList.toggle('hide', mode !== 'manual');
-  document.getElementById('lblRosSyncDomains').classList.toggle('hide', mode !== 'manual');
+  document.getElementById('lblRosSyncDomains').classList.toggle('hide', mode === 'gateway');
+  const dTxt = document.getElementById('lblRosSyncDomainsText');
+  if (dTxt) {
+    if (mode === 'address_list') dTxt.textContent = 'Перехватывать domain/wildcard на RouterOS (/ip/dns/static FWD → адрес-лист)';
+    else if (mode === 'bgp') dTxt.textContent = 'Перехватывать domain/wildcard на RouterOS (/ip/dns/static FWD → DNS контейнера)';
+    else dTxt.textContent = 'Синхронизировать домены domains.txt';
+  }
 }
 
 async function switchROSModeQuick(mode) {
@@ -3036,8 +3077,10 @@ async function syncROS(btn, msgId = 'domMsg') {
     try {
       const r = await api('/api/ros/sync', { method: 'POST', timeoutMs: 180000 });
       const ros = r.ros || {};
+      if (ros.wildcard_stats) lastWildcardStats = ros.wildcard_stats;
       let txt = 'Синхронизировано';
       const extras = [];
+      if (ros.static_dns_synced) extras.push(`FWD: ${ros.static_dns_synced}`);
       if (ros.static_manual_covered) extras.push(`+${ros.static_manual_covered} вручную`);
       if (ros.static_excluded) extras.push(`исключено DIRECT: ${ros.static_excluded}`);
       if (ros.dropped_by_limit) extras.push(`лимит: -${ros.dropped_by_limit}`);

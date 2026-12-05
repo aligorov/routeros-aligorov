@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os/exec"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -33,23 +34,26 @@ const (
 type RuleKind string
 
 const (
-	RuleGeoSite RuleKind = "geosite"
-	RuleGeoIP   RuleKind = "geoip"
-	RuleDomain  RuleKind = "domain"
-	RuleFull    RuleKind = "full"
-	RuleKeyword RuleKind = "keyword"
-	RuleCIDR    RuleKind = "cidr"
+	RuleGeoSite  RuleKind = "geosite"
+	RuleGeoIP    RuleKind = "geoip"
+	RuleDomain   RuleKind = "domain"
+	RuleFull     RuleKind = "full"
+	RuleKeyword  RuleKind = "keyword"
+	RuleWildcard RuleKind = "wildcard"
+	RuleRegexp   RuleKind = "regexp"
+	RuleCIDR     RuleKind = "cidr"
 )
 
 type PolicyRule struct {
-	LineNo  int          `json:"line"`
-	Raw     string       `json:"raw"`
-	Action  PolicyAction `json:"action"`
-	Target  string       `json:"target,omitempty"` // optional tunnel iface for PROXY:<iface>
-	Kind    RuleKind     `json:"kind"`
-	Value   string       `json:"value"`
-	Comment string       `json:"comment,omitempty"`
-	Prefix  netip.Prefix `json:"-"`
+	LineNo  int            `json:"line"`
+	Raw     string         `json:"raw"`
+	Action  PolicyAction   `json:"action"`
+	Target  string         `json:"target,omitempty"` // optional tunnel iface for PROXY:<iface>
+	Kind    RuleKind       `json:"kind"`
+	Value   string         `json:"value"`
+	Comment string         `json:"comment,omitempty"`
+	Prefix  netip.Prefix   `json:"-"`
+	Regex   *regexp.Regexp `json:"-"`
 }
 
 type PolicyStats struct {
@@ -136,8 +140,10 @@ const defaultRulesTemplate = `# Правила маршрутизации Amnezi
 #     geoip:ru                   (российские IP-подсети)
 #     geoip:private              (локальные подсети RFC1918)
 #     domain:example.com         (домен и все поддомены)
+#     wildcard:*.example.com     (маска домена и авто-поиск поддоменов: *.site.com, *word*)
 #     full:sub.example.com       (точное имя домена)
 #     keyword:ads                (подстрока в домене)
+#     regexp:^(.+\.)?site\.com$  (регулярное выражение для домена)
 #     cidr:10.0.0.0/8            (IPv4-подсеть или IP)
 `
 
@@ -236,7 +242,9 @@ func (p *PolicyEngine) SaveRules(raw string) ([]PolicyRule, error) {
 	p.mu.Unlock()
 
 	needSites, needIPs := p.NeededGeoCategories()
-	_ = p.geo.Reload(needSites, needIPs)
+	if p.geo != nil {
+		_ = p.geo.Reload(needSites, needIPs)
+	}
 	if err := p.ApplyRouting(); err != nil {
 		return rules, err
 	}
@@ -285,7 +293,7 @@ func parsePolicyLine(lineNo int, line string) (PolicyRule, bool) {
 		return PolicyRule{}, false
 	}
 
-	kind, val, prefix, valid := parseMatcher(matcher)
+	kind, val, prefix, re, valid := parseMatcher(matcher)
 	if !valid {
 		return PolicyRule{}, false
 	}
@@ -299,6 +307,7 @@ func parsePolicyLine(lineNo int, line string) (PolicyRule, bool) {
 		Value:   val,
 		Comment: comment,
 		Prefix:  prefix,
+		Regex:   re,
 	}, true
 }
 
@@ -333,40 +342,154 @@ func normalizeActionTarget(s string) (PolicyAction, string, bool) {
 	}
 }
 
-func parseMatcher(raw string) (RuleKind, string, netip.Prefix, bool) {
+func globToRegexBody(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '*':
+			b.WriteString(".*")
+		case '?':
+			b.WriteString("[^.]")
+		default:
+			b.WriteString(regexp.QuoteMeta(s[i : i+1]))
+		}
+	}
+	return b.String()
+}
+
+// extractWildcardRootDomain finds a fixed concrete parent domain suffix in a glob pattern
+// (e.g. "*.pionex.com" -> "pionex.com", "ws-*.pionex.com" -> "pionex.com", "*.pionex.*" -> "").
+func extractWildcardRootDomain(pat string) string {
+	pat = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(pat), "."))
+	if pat == "" || !strings.Contains(pat, ".") {
+		return ""
+	}
+	labels := strings.Split(pat, ".")
+	cleanStart := len(labels)
+	for i := len(labels) - 1; i >= 0; i-- {
+		lbl := labels[i]
+		if lbl == "" || strings.ContainsAny(lbl, "*?") {
+			break
+		}
+		cleanStart = i
+	}
+	clean := labels[cleanStart:]
+	if len(clean) < 2 {
+		return ""
+	}
+	return strings.Join(clean, ".")
+}
+
+// compileWildcardRule compiles a wildcard hostname glob (*.pionex.com, *pionex*, ws-*.pionex.com)
+// into a Go regex, a RouterOS POSIX ERE regex, and optional static parent domain metadata.
+func compileWildcardRule(raw string) (canonical string, re *regexp.Regexp, rosRegexp string, isPureRoot bool, rootDomain string, ok bool) {
+	pat := strings.ToLower(strings.TrimSpace(raw))
+	pat = strings.TrimSuffix(pat, ".")
+	if pat == "" || strings.ContainsAny(pat, " \t\r\n,;\"'\\") {
+		return "", nil, "", false, "", false
+	}
+	if !strings.ContainsAny(pat, "*?") {
+		pat = strings.TrimPrefix(pat, ".")
+		if pat == "" {
+			return "", nil, "", false, "", false
+		}
+		if strings.Contains(pat, ".") {
+			pat = "*." + pat
+		} else {
+			pat = "*" + pat + "*"
+		}
+	}
+	var goPat string
+	if strings.HasPrefix(pat, "*.") {
+		rest := pat[2:]
+		if rest == "" || strings.HasPrefix(rest, ".") {
+			return "", nil, "", false, "", false
+		}
+		body := globToRegexBody(rest)
+		goPat = `^(?:.+\.)?` + body + `$`
+		rosRegexp = `(^|\.)` + body + `$`
+		if !strings.ContainsAny(rest, "*?") && strings.Contains(rest, ".") {
+			isPureRoot = true
+			rootDomain = rest
+		}
+	} else {
+		body := globToRegexBody(pat)
+		goPat = `^` + body + `$`
+		rosRegexp = `^` + body + `$`
+	}
+	if rootDomain == "" {
+		rootDomain = extractWildcardRootDomain(pat)
+	}
+	compiled, err := regexp.Compile(goPat)
+	if err != nil {
+		return "", nil, "", false, "", false
+	}
+	return pat, compiled, rosRegexp, isPureRoot, rootDomain, true
+}
+
+func compilePolicyRegexp(raw string) (canonical string, re *regexp.Regexp, ok bool) {
+	pat := strings.TrimSpace(raw)
+	if pat == "" {
+		return "", nil, false
+	}
+	compiled, err := regexp.Compile("(?i)" + pat)
+	if err != nil {
+		return "", nil, false
+	}
+	return pat, compiled, true
+}
+
+func parseMatcher(raw string) (RuleKind, string, netip.Prefix, *regexp.Regexp, bool) {
 	m := strings.TrimSpace(raw)
 	low := strings.ToLower(m)
 	switch {
 	case strings.HasPrefix(low, "geosite:"):
 		v := strings.TrimSpace(low[len("geosite:"):])
-		return RuleGeoSite, v, netip.Prefix{}, v != ""
+		return RuleGeoSite, v, netip.Prefix{}, nil, v != ""
 	case strings.HasPrefix(low, "geoip:"):
 		v := strings.TrimSpace(low[len("geoip:"):])
-		return RuleGeoIP, v, netip.Prefix{}, v != ""
+		return RuleGeoIP, v, netip.Prefix{}, nil, v != ""
+	case strings.HasPrefix(low, "wildcard:") || strings.HasPrefix(low, "glob:"):
+		idx := strings.IndexByte(low, ':')
+		pat, re, _, _, _, ok := compileWildcardRule(low[idx+1:])
+		return RuleWildcard, pat, netip.Prefix{}, re, ok
+	case strings.HasPrefix(low, "regexp:") || strings.HasPrefix(low, "regex:"):
+		idx := strings.IndexByte(m, ':')
+		pat, re, ok := compilePolicyRegexp(m[idx+1:])
+		return RuleRegexp, pat, netip.Prefix{}, re, ok
 	case strings.HasPrefix(low, "full:"):
 		v := normalizeDomain(low[len("full:"):])
-		return RuleFull, v, netip.Prefix{}, v != ""
+		return RuleFull, v, netip.Prefix{}, nil, v != ""
 	case strings.HasPrefix(low, "domain:") || strings.HasPrefix(low, "domain-suffix:") || strings.HasPrefix(low, "suffix:"):
 		idx := strings.IndexByte(low, ':')
-		v := normalizeDomain(low[idx+1:])
-		return RuleDomain, v, netip.Prefix{}, v != ""
+		val := strings.TrimSpace(low[idx+1:])
+		if strings.ContainsAny(val, "*?") {
+			pat, re, _, _, _, ok := compileWildcardRule(val)
+			return RuleWildcard, pat, netip.Prefix{}, re, ok
+		}
+		v := normalizeDomain(val)
+		return RuleDomain, v, netip.Prefix{}, nil, v != ""
 	case strings.HasPrefix(low, "keyword:") || strings.HasPrefix(low, "domain-keyword:"):
 		idx := strings.IndexByte(low, ':')
 		v := strings.TrimSpace(low[idx+1:])
-		return RuleKeyword, v, netip.Prefix{}, v != ""
+		return RuleKeyword, v, netip.Prefix{}, nil, v != ""
 	case strings.HasPrefix(low, "cidr:") || strings.HasPrefix(low, "ip-cidr:"):
 		idx := strings.IndexByte(low, ':')
 		v := strings.TrimSpace(low[idx+1:])
 		if p, ok := parsePrefixOrAddr(v); ok {
-			return RuleCIDR, p.String(), p, true
+			return RuleCIDR, p.String(), p, nil, true
 		}
-		return "", "", netip.Prefix{}, false
+		return "", "", netip.Prefix{}, nil, false
 	default:
 		if p, ok := parsePrefixOrAddr(m); ok {
-			return RuleCIDR, p.String(), p, true
+			return RuleCIDR, p.String(), p, nil, true
+		}
+		if strings.ContainsAny(low, "*?") {
+			pat, re, _, _, _, ok := compileWildcardRule(low)
+			return RuleWildcard, pat, netip.Prefix{}, re, ok
 		}
 		v := normalizeDomain(low)
-		return RuleDomain, v, netip.Prefix{}, v != ""
+		return RuleDomain, v, netip.Prefix{}, nil, v != ""
 	}
 }
 
@@ -386,6 +509,17 @@ func normalizeDomain(d string) string {
 	d = strings.TrimPrefix(d, ".")
 	d = strings.TrimSuffix(d, ".")
 	return d
+}
+
+func (p *PolicyEngine) RulesSnapshot() []PolicyRule {
+	if p == nil {
+		return nil
+	}
+	p.mu.RLock()
+	out := make([]PolicyRule, len(p.rules))
+	copy(out, p.rules)
+	p.mu.RUnlock()
+	return out
 }
 
 func (p *PolicyEngine) DefaultAction() PolicyAction {
@@ -420,9 +554,17 @@ func (p *PolicyEngine) MatchDomainTarget(rawHost string) (PolicyAction, string, 
 			if host == r.Value || strings.HasSuffix(host, "."+r.Value) {
 				return r.Action, "domain:" + r.Value, r.Target
 			}
+		case RuleWildcard:
+			if r.Regex != nil && r.Regex.MatchString(host) {
+				return r.Action, "wildcard:" + r.Value, r.Target
+			}
 		case RuleKeyword:
 			if r.Value != "" && strings.Contains(host, r.Value) {
 				return r.Action, "keyword:" + r.Value, r.Target
+			}
+		case RuleRegexp:
+			if r.Regex != nil && r.Regex.MatchString(host) {
+				return r.Action, "regexp:" + r.Value, r.Target
 			}
 		case RuleGeoSite:
 			if p.geo != nil && p.geo.MatchSite(r.Value, host) {
@@ -1200,6 +1342,10 @@ func (p *PolicyEngine) RouterOSSeedDomains(maxTotal int, skipSets ...map[string]
 		switch r.Kind {
 		case RuleFull, RuleDomain:
 			tryAdd(r.Value)
+		case RuleWildcard:
+			if _, _, _, _, root, ok := compileWildcardRule(r.Value); ok && root != "" {
+				tryAdd(root)
+			}
 		case RuleGeoSite:
 			cat := strings.ToLower(strings.TrimSpace(r.Value))
 			if cat != "" && !seenCats[cat] {
@@ -1254,6 +1400,186 @@ func (p *PolicyEngine) RouterOSSeedDomains(maxTotal int, skipSets ...map[string]
 		}
 		if !progressed {
 			break
+		}
+	}
+	return out
+}
+
+// ROSStaticDNSSpec describes one RouterOS /ip/dns/static FWD rule derived from explicit policy rules.
+type ROSStaticDNSSpec struct {
+	Rule           string
+	Name           string
+	Regexp         string
+	MatchSubdomain bool
+	AllowAddrList  bool
+}
+
+func ruleTargetRoot(r PolicyRule) string {
+	switch r.Kind {
+	case RuleFull, RuleDomain:
+		return r.Value
+	case RuleWildcard:
+		_, _, _, _, root, ok := compileWildcardRule(r.Value)
+		if ok {
+			return root
+		}
+	}
+	return ""
+}
+
+func higherNonProxyOverlapsRule(geo *GeoStore, rules []PolicyRule, idx int, target PolicyRule) bool {
+	tRoot := ruleTargetRoot(target)
+	for j := 0; j < idx; j++ {
+		prev := rules[j]
+		if prev.Action != ActionDirect && prev.Action != ActionDrop {
+			continue
+		}
+		switch prev.Kind {
+		case RuleGeoIP, RuleCIDR:
+			continue
+		case RuleFull:
+			if target.Kind == RuleFull {
+				if prev.Value == target.Value {
+					return true
+				}
+				continue
+			}
+			if tRoot != "" {
+				if prev.Value == tRoot || strings.HasSuffix(prev.Value, "."+tRoot) {
+					return true
+				}
+				continue
+			}
+			if target.Kind == RuleWildcard || target.Kind == RuleRegexp {
+				if target.Regex != nil && target.Regex.MatchString(prev.Value) {
+					return true
+				}
+			} else if target.Kind == RuleKeyword && strings.Contains(prev.Value, target.Value) {
+				return true
+			}
+		case RuleDomain:
+			if tRoot != "" {
+				if prev.Value == tRoot || strings.HasSuffix(prev.Value, "."+tRoot) || strings.HasSuffix(tRoot, "."+prev.Value) {
+					return true
+				}
+				continue
+			}
+			return true
+		case RuleWildcard, RuleKeyword, RuleRegexp:
+			return true
+		case RuleGeoSite:
+			if tRoot != "" {
+				if geo != nil && geo.MatchSite(prev.Value, tRoot) {
+					return true
+				}
+				if strings.HasPrefix(prev.Value, "tld-") {
+					tld := strings.TrimPrefix(prev.Value, "tld-")
+					if tld != "" && (tRoot == tld || strings.HasSuffix(tRoot, "."+tld)) {
+						return true
+					}
+				}
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// RouterOSStaticDNSSpecs builds desired /ip/dns/static type=FWD entries for explicit PROXY
+// domain/full/wildcard/keyword/regexp rules so RouterOS intercepts matching DNS queries natively.
+func (p *PolicyEngine) RouterOSStaticDNSSpecs() []ROSStaticDNSSpec {
+	if p == nil {
+		return nil
+	}
+	p.mu.RLock()
+	rules := make([]PolicyRule, len(p.rules))
+	copy(rules, p.rules)
+	geo := p.geo
+	p.mu.RUnlock()
+
+	type dedupKey struct {
+		name string
+		re   string
+	}
+	seen := make(map[dedupKey]int)
+	var out []ROSStaticDNSSpec
+
+	addSpec := func(spec ROSStaticDNSSpec) {
+		k := dedupKey{name: spec.Name, re: spec.Regexp}
+		if prevIdx, ok := seen[k]; ok {
+			if spec.MatchSubdomain {
+				out[prevIdx].MatchSubdomain = true
+			}
+			if !spec.AllowAddrList {
+				out[prevIdx].AllowAddrList = false
+			}
+			return
+		}
+		seen[k] = len(out)
+		out = append(out, spec)
+	}
+
+	for i, r := range rules {
+		if r.Action != ActionProxy {
+			continue
+		}
+		allowAL := !higherNonProxyOverlapsRule(geo, rules, i, r)
+		switch r.Kind {
+		case RuleFull:
+			if r.Value != "" && strings.Contains(r.Value, ".") {
+				addSpec(ROSStaticDNSSpec{
+					Rule:           "full:" + r.Value,
+					Name:           r.Value,
+					MatchSubdomain: false,
+					AllowAddrList:  allowAL,
+				})
+			}
+		case RuleDomain:
+			if r.Value != "" && strings.Contains(r.Value, ".") {
+				addSpec(ROSStaticDNSSpec{
+					Rule:           "domain:" + r.Value,
+					Name:           r.Value,
+					MatchSubdomain: true,
+					AllowAddrList:  allowAL,
+				})
+			}
+		case RuleWildcard:
+			pat, _, rosRe, isPureRoot, rootDomain, ok := compileWildcardRule(r.Value)
+			if !ok {
+				continue
+			}
+			if isPureRoot && rootDomain != "" {
+				addSpec(ROSStaticDNSSpec{
+					Rule:           "wildcard:" + pat,
+					Name:           rootDomain,
+					MatchSubdomain: true,
+					AllowAddrList:  allowAL,
+				})
+			} else if rosRe != "" {
+				addSpec(ROSStaticDNSSpec{
+					Rule:          "wildcard:" + pat,
+					Regexp:        rosRe,
+					AllowAddrList: allowAL,
+				})
+			}
+		case RuleKeyword:
+			kw := strings.ToLower(strings.TrimSpace(r.Value))
+			if kw != "" {
+				addSpec(ROSStaticDNSSpec{
+					Rule:          "keyword:" + kw,
+					Regexp:        ".*" + regexp.QuoteMeta(kw) + ".*",
+					AllowAddrList: allowAL,
+				})
+			}
+		case RuleRegexp:
+			if r.Value != "" {
+				addSpec(ROSStaticDNSSpec{
+					Rule:          "regexp:" + r.Value,
+					Regexp:        r.Value,
+					AllowAddrList: allowAL,
+				})
+			}
 		}
 	}
 	return out

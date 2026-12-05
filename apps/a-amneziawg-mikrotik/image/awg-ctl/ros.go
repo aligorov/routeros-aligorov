@@ -53,14 +53,16 @@ type ROSSyncStatus struct {
 	LastError           string   `json:"last_error,omitempty"`
 	Routes              int      `json:"routes_synced"`
 	Domains             int      `json:"domains_synced"`
-	StaticSynced        int      `json:"static_cidrs_synced"`
-	StaticManualCovered int      `json:"static_manual_covered,omitempty"`
-	StaticExcluded      int      `json:"static_excluded,omitempty"`
-	StaticDeduped       int      `json:"static_deduped,omitempty"`
-	DisabledConflicts   int      `json:"disabled_conflicts,omitempty"`
-	SkippedRules        []string `json:"skipped_rules,omitempty"`
-	DynSynced           int      `json:"dynamic_ips_synced"`
-	DroppedByLimit      int      `json:"dropped_by_limit,omitempty"`
+	StaticSynced        int                                    `json:"static_cidrs_synced"`
+	StaticDNSSynced     int                                    `json:"static_dns_synced,omitempty"`
+	StaticManualCovered int                                    `json:"static_manual_covered,omitempty"`
+	StaticExcluded      int                                    `json:"static_excluded,omitempty"`
+	StaticDeduped       int                                    `json:"static_deduped,omitempty"`
+	DisabledConflicts   int                                    `json:"disabled_conflicts,omitempty"`
+	SkippedRules        []string                               `json:"skipped_rules,omitempty"`
+	DynSynced           int                                    `json:"dynamic_ips_synced"`
+	DroppedByLimit      int                                    `json:"dropped_by_limit,omitempty"`
+	WildcardStats       map[string]WildcardRuleDiscoveryStat   `json:"wildcard_stats,omitempty"`
 	BGPState            string   `json:"bgp_state,omitempty"`
 	BGPRoutes           int      `json:"bgp_routes"`
 	BGPPeer             string   `json:"bgp_peer,omitempty"`
@@ -97,6 +99,7 @@ type rosConnConfig struct {
 	forwardDNS        string
 	addrList          string
 	client            *http.Client
+	syncDomains       bool
 	mode              string
 	useBinAPI         bool
 	binCfg            rosBinConfig
@@ -171,6 +174,7 @@ type ROSClient struct {
 	policy     *PolicyEngine
 	mgr        *TunnelManager
 	dns        *DNSForwarder
+	discoverer *DomainDiscoverer
 	tg         *TGNotifier
 
 	resolveSeedFn func(ctx context.Context, domain string) []netip.Addr
@@ -178,11 +182,12 @@ type ROSClient struct {
 	liveBreakerMu    sync.Mutex
 	liveBreakerUntil time.Time
 
-	syncMu              sync.Mutex
-	mu                  sync.Mutex
-	status              ROSSyncStatus
-	lastFingerprint     string
-	lastFullSyncAt      time.Time
+	syncMu                sync.Mutex
+	mu                    sync.Mutex
+	status                ROSSyncStatus
+	lastFingerprint       string
+	lastFullSyncAt        time.Time
+	lastWildcardRefreshAt time.Time
 	consecutiveFailures int
 	bgpDownStreak       int
 	nextRetryAt         time.Time
@@ -339,8 +344,8 @@ func (c *ROSClient) OnPolicyChangedSync(mgr *TunnelManager) error {
 	c.mu.Unlock()
 
 	if mode == ROSModeBGP || mode == ROSModeAddressList {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		c.syncBackfillAndSeedDomains(ctx, mgr)
+		ctx, cancel := context.WithTimeout(context.Background(), 14*time.Second)
+		c.syncBackfillAndSeedDomains(ctx, mgr, true)
 		cancel()
 	}
 
@@ -595,8 +600,13 @@ func (c *ROSClient) Status() ROSSyncStatus {
 	st := c.status
 	bgp := c.bgpSpeaker
 	dyn := c.dynStore
+	disc := c.discoverer
 	mode := c.rosMode
 	c.mu.Unlock()
+
+	if disc != nil {
+		st.WildcardStats = disc.RuleStats()
+	}
 
 	autoIP := ""
 	if fn != nil {
@@ -661,6 +671,7 @@ func (c *ROSClient) connSnapshot() rosConnConfig {
 		forwardDNS:        c.forwardDNS,
 		addrList:          c.addrList,
 		client:            c.httpClient,
+		syncDomains:       c.syncDomains,
 		mode:              c.rosMode,
 		useBinAPI:         c.useBinAPI,
 		binCfg:            binCfg,
@@ -840,7 +851,38 @@ func (c *ROSClient) syncLocked(mgr *TunnelManager, isPeriodic bool) error {
 
 	if mode == ROSModeBGP {
 		c.configureBGPFromState()
+		c.mu.Lock()
+		pol := c.policy
+		disc := c.discoverer
+		dynStore := c.dynStore
+		lastWC := c.lastWildcardRefreshAt
+		needWC := isPeriodic && time.Since(lastWC) >= 15*time.Minute
+		if needWC {
+			c.lastWildcardRefreshAt = time.Now()
+		}
+		c.mu.Unlock()
+		if needWC && pol != nil {
+			go func(m *TunnelManager) {
+				bCtx, bCancel := context.WithTimeout(context.Background(), 15*time.Second)
+				c.syncBackfillAndSeedDomains(bCtx, m, false)
+				bCancel()
+				c.refreshBGPDesiredPrefixes()
+			}(mgr)
+		}
+		if enabled && pol != nil {
+			hCtx, hCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			c.harvestROSDNSCache(hCtx, conn, mgr)
+			hCancel()
+			if conn.syncDomains && !isPeriodic {
+				_ = c.syncPolicyStaticDNSWithConn(conn, pol)
+			} else if conn.syncDomains && isPeriodic && time.Since(lastFull) >= rosPeriodicDriftEvery {
+				_ = c.syncPolicyStaticDNSWithConn(conn, pol)
+			}
+		}
 		c.refreshBGPDesiredPrefixes()
+		if disc != nil && pol != nil {
+			disc.UpdateStats(pol, dynStore, nil, nil)
+		}
 		st := c.bgpSpeaker.Status()
 		c.recordModeSuccess(conn, "bgp", 0, 0, c.status.StaticSynced, st.DesiredRoutes-c.status.StaticSynced, c.status.DroppedByLimit, "bgp", isPeriodic)
 		c.mu.Lock()
@@ -886,6 +928,24 @@ func (c *ROSClient) syncLocked(mgr *TunnelManager, isPeriodic bool) error {
 		if isPeriodic && lastErr == "" && lastFP == "address_list" && !lastFull.IsZero() && now.Sub(lastFull) < 55*time.Second {
 			return nil
 		}
+		c.mu.Lock()
+		pol := c.policy
+		disc := c.discoverer
+		dynStore := c.dynStore
+		needWCRefresh := isPeriodic && now.Sub(c.lastWildcardRefreshAt) >= 15*time.Minute
+		if needWCRefresh {
+			c.lastWildcardRefreshAt = now
+		}
+		c.mu.Unlock()
+		if needWCRefresh && pol != nil {
+			bCtx, bCancel := context.WithTimeout(context.Background(), 14*time.Second)
+			c.syncBackfillAndSeedDomains(bCtx, mgr, false)
+			bCancel()
+		} else if pol != nil {
+			hCtx, hCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			c.harvestROSDNSCache(hCtx, conn, mgr)
+			hCancel()
+		}
 		alRes, err := c.syncPolicyAddressListWithConn(conn, mgr)
 		if err != nil {
 			errText := err.Error()
@@ -895,7 +955,15 @@ func (c *ROSClient) syncLocked(mgr *TunnelManager, isPeriodic bool) error {
 			c.recordFailure(errText, true, isPeriodic)
 			return errors.New(errText)
 		}
+		staticDNSCnt := 0
+		if conn.syncDomains && pol != nil {
+			staticDNSCnt = c.syncPolicyStaticDNSWithConn(conn, pol)
+		}
+		if disc != nil && pol != nil {
+			disc.UpdateStats(pol, dynStore, nil, nil)
+		}
 		c.mu.Lock()
+		c.status.StaticDNSSynced = staticDNSCnt
 		c.status.StaticManualCovered = alRes.staticManualCovered
 		c.status.StaticExcluded = alRes.staticExcluded
 		c.status.StaticDeduped = alRes.staticDeduped
@@ -1478,6 +1546,185 @@ func (c *ROSClient) syncDNSDomainsWithConn(conn rosConnConfig, domains []string)
 		kept[name] = true
 	}
 	return len(cleanDomains), nil
+}
+
+func (c *ROSClient) SetDiscoverer(d *DomainDiscoverer) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.discoverer = d
+	c.mu.Unlock()
+}
+
+// syncPolicyStaticDNSWithConn keeps RouterOS /ip/dns/static type=FWD rules aligned with explicit
+// PROXY domain/full/wildcard/keyword/regexp rules so RouterOS intercepts matching subdomains natively.
+func (c *ROSClient) syncPolicyStaticDNSWithConn(conn rosConnConfig, pol *PolicyEngine) int {
+	if c == nil || pol == nil || !conn.syncDomains || conn.gatewayIP == "" {
+		return 0
+	}
+	specs := pol.RouterOSStaticDNSSpecs()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	existing, err := c.rosPrint(
+		ctx,
+		conn,
+		"/ip/dns/static",
+		[]string{".id", "name", "regexp", "type", "forward-to", "address-list", "match-subdomain", "comment", "disabled"},
+		"comment=awg-ctl",
+	)
+	if err != nil {
+		return 0
+	}
+
+	c.mu.Lock()
+	skipAddrList := conn.addrList == "" || conn.mode != ROSModeAddressList || c.noAddrListURL == conn.baseURL
+	c.mu.Unlock()
+
+	type rowKey struct {
+		name string
+		re   string
+	}
+	desiredMap := make(map[rowKey]ROSStaticDNSSpec, len(specs))
+	for _, sp := range specs {
+		desiredMap[rowKey{name: sp.Name, re: sp.Regexp}] = sp
+	}
+
+	kept := make(map[rowKey]bool, len(specs))
+	for _, r := range existing {
+		if strField(r, "comment") != "awg-ctl" {
+			continue
+		}
+		id := strField(r, ".id")
+		name := normalizeDomain(strField(r, "name"))
+		reVal := strings.TrimSpace(strField(r, "regexp"))
+		if reVal != "" {
+			name = ""
+		}
+		k := rowKey{name: name, re: reVal}
+		sp, wantThis := desiredMap[k]
+		if !wantThis || kept[k] {
+			if id != "" {
+				_ = c.rosRemove(ctx, conn, "/ip/dns/static", id)
+			}
+			continue
+		}
+
+		wantAL := ""
+		if !skipAddrList && sp.AllowAddrList {
+			wantAL = conn.addrList
+		}
+		wantSub := sp.Name != "" && sp.MatchSubdomain
+
+		typ := strings.ToUpper(strings.TrimSpace(strField(r, "type")))
+		fwd := strings.TrimSpace(strField(r, "forward-to"))
+		al := strings.TrimSpace(strField(r, "address-list"))
+		sub := isTruthyROS(r["match-subdomain"])
+		dis := isTruthyROS(r["disabled"])
+
+		subMatchOK := sp.Name == "" || sub == wantSub
+		if typ == "FWD" && fwd == conn.gatewayIP && subMatchOK && !dis && al == wantAL {
+			kept[k] = true
+			continue
+		}
+		if id != "" {
+			fields := map[string]string{
+				"type":       "FWD",
+				"forward-to": conn.gatewayIP,
+				"disabled":   "false",
+			}
+			if sp.Name != "" {
+				if wantSub {
+					fields["match-subdomain"] = "true"
+				} else {
+					fields["match-subdomain"] = "false"
+				}
+			}
+			if wantAL != "" {
+				fields["address-list"] = wantAL
+			} else if al != "" {
+				fields["address-list"] = ""
+			}
+			setErr := c.rosSet(ctx, conn, "/ip/dns/static", id, fields)
+			if setErr != nil && wantAL != "" && isROSAddrListUnsupportedErr(setErr) {
+				delete(fields, "address-list")
+				if c.rosSet(ctx, conn, "/ip/dns/static", id, fields) == nil {
+					c.markNoAddrList(conn.baseURL)
+					skipAddrList = true
+					setErr = nil
+				}
+			}
+			if setErr == nil {
+				kept[k] = true
+				continue
+			}
+			_ = c.rosRemove(ctx, conn, "/ip/dns/static", id)
+		}
+	}
+
+	synced := len(kept)
+	for _, sp := range specs {
+		k := rowKey{name: sp.Name, re: sp.Regexp}
+		if kept[k] {
+			continue
+		}
+		fields := map[string]string{
+			"type":       "FWD",
+			"forward-to": conn.gatewayIP,
+			"comment":    "awg-ctl",
+			"disabled":   "false",
+		}
+		if sp.Name != "" {
+			fields["name"] = sp.Name
+			if sp.MatchSubdomain {
+				fields["match-subdomain"] = "true"
+			} else {
+				fields["match-subdomain"] = "false"
+			}
+		} else if sp.Regexp != "" {
+			fields["regexp"] = sp.Regexp
+		} else {
+			continue
+		}
+		wantAL := ""
+		if !skipAddrList && sp.AllowAddrList {
+			wantAL = conn.addrList
+			fields["address-list"] = wantAL
+		}
+		addErr := c.rosAdd(ctx, conn, "/ip/dns/static", fields)
+		if addErr != nil && wantAL != "" && isROSAddrListUnsupportedErr(addErr) {
+			delete(fields, "address-list")
+			if err2 := c.rosAdd(ctx, conn, "/ip/dns/static", fields); err2 == nil {
+				c.markNoAddrList(conn.baseURL)
+				skipAddrList = true
+				addErr = nil
+			} else {
+				addErr = err2
+			}
+		}
+		if addErr != nil {
+			if c.logger != nil {
+				c.logger.Logf("WARN ROS /ip/dns/static (%s): %v", sp.Rule, addErr)
+			}
+			continue
+		}
+		synced++
+	}
+	return synced
+}
+
+func isROSAddrListUnsupportedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var he *rosHTTPError
+	if errors.As(err, &he) && he.StatusCode == http.StatusBadRequest {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "address-list")
 }
 
 func (c *ROSClient) markNoAddrList(baseURL string) {

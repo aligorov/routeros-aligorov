@@ -75,6 +75,7 @@ type WebServer struct {
 	settings   *SettingsStore
 	geo        *GeoStore
 	policy     *PolicyEngine
+	discoverer *DomainDiscoverer
 	term       *TermRunner
 	failover   *FailoverMonitor
 	tg         *TGNotifier
@@ -101,6 +102,21 @@ func (w *WebServer) SetSubscriptionManager(sm *SubscriptionManager) {
 
 func (w *WebServer) SetVPSFleet(vf *VPSFleetManager) {
 	w.vpsFleet = vf
+}
+
+func (w *WebServer) SetDiscoverer(d *DomainDiscoverer) {
+	w.discoverer = d
+}
+
+func (w *WebServer) wildcardStatsPayload() map[string]WildcardRuleDiscoveryStat {
+	if w.discoverer != nil {
+		return w.discoverer.RuleStats()
+	}
+	if w.ros != nil {
+		st := w.ros.Status()
+		return st.WildcardStats
+	}
+	return nil
 }
 
 func NewWebServer(listenAddr string, mgr *TunnelManager, dns *DNSForwarder, ros *ROSClient, settings *SettingsStore, geo *GeoStore, policy *PolicyEngine, logger *RingLogger) *WebServer {
@@ -1831,6 +1847,9 @@ func (w *WebServer) handleGetRules(rw http.ResponseWriter, _ *http.Request) {
 	if plan := w.rosPrefixPlanPayload(); plan != nil {
 		resp["ros_prefix_plan"] = plan
 	}
+	if wcs := w.wildcardStatsPayload(); len(wcs) > 0 {
+		resp["wildcard_stats"] = wcs
+	}
 	writeJSON(rw, http.StatusOK, resp)
 }
 
@@ -1871,7 +1890,7 @@ func (w *WebServer) handleSaveRules(rw http.ResponseWriter, r *http.Request) {
 		}()
 		select {
 		case <-done:
-		case <-time.After(12 * time.Second):
+		case <-time.After(15 * time.Second):
 		}
 		rosStatus = w.ros.Status()
 	}
@@ -1883,6 +1902,9 @@ func (w *WebServer) handleSaveRules(rw http.ResponseWriter, r *http.Request) {
 	}
 	if plan := w.rosPrefixPlanPayload(); plan != nil {
 		resp["ros_prefix_plan"] = plan
+	}
+	if wcs := w.wildcardStatsPayload(); len(wcs) > 0 {
+		resp["wildcard_stats"] = wcs
 	}
 	if rosStatus != nil {
 		resp["ros"] = rosStatus
