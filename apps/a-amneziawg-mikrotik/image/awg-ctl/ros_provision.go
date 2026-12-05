@@ -561,7 +561,7 @@ func (c *ROSClient) InspectSchema(s AppSettings) ROSSchemaReport {
 		hasGW := false
 		wrongGW := ""
 		for _, r := range rtRows {
-			if isTruthyROS(r["disabled"]) || isTruthyROS(r["blackhole"]) {
+			if isTruthyROS(r["disabled"]) || isROSBlackholeRoute(r) {
 				continue
 			}
 			if strField(r, "routing-table") != tableName || strField(r, "dst-address") != "0.0.0.0/0" {
@@ -707,8 +707,12 @@ func (c *ROSClient) InspectSchema(s AppSettings) ROSSchemaReport {
 		}
 
 		if mode == ROSModeAddressList {
-			ctx2, cancel2 := context.WithTimeout(context.Background(), 6*time.Second)
-			rows, _, alErr := c.listAddressList(ctx2, conn, c.binSync, listName)
+			replyTimeout := 6 * time.Second
+			if conn.addrListSync == rosAddrListSyncRSC {
+				replyTimeout = rosAddrListRSCReadWait
+			}
+			ctx2, cancel2 := context.WithTimeout(context.Background(), replyTimeout)
+			rows, _, alErr := c.listAddressListWithTimeout(ctx2, conn, c.binSync, listName, replyTimeout, conn.addrListSync == rosAddrListSyncRSC)
 			cancel2()
 			alCheck := ROSSchemaCheck{Key: "address_list", Title: "Address-list " + listName, OK: alErr == nil}
 			if alErr != nil {
@@ -983,7 +987,7 @@ func (c *ROSClient) provisionSchemaLocked(s AppSettings, opts ROSProvisionOption
 				if strField(row, "routing-table") != tbl || strField(row, "dst-address") != dst {
 					continue
 				}
-				if isTruthyROS(row["blackhole"]) != (route.fields["blackhole"] == "yes") {
+				if isROSBlackholeRoute(row) != (route.fields["blackhole"] == "yes") {
 					if strField(row, "comment") == route.comment {
 						return fmt.Errorf("invalid managed default route %s %q", path, route.comment)
 					}
@@ -997,7 +1001,8 @@ func (c *ROSClient) provisionSchemaLocked(s AppSettings, opts ROSProvisionOption
 				}
 				if route.fields["blackhole"] != "yes" && strField(row, "comment") != route.comment &&
 					!isTruthyROS(row["disabled"]) && !usable {
-					return fmt.Errorf("conflicting unmanaged default route in %s table %q", path, tbl)
+					return fmt.Errorf("conflicting unmanaged default route %q in %s table %q: gateway %s, expected %s",
+						strField(row, "comment"), path, tbl, strField(row, "gateway"), gateway)
 				}
 				if strField(row, "comment") == route.comment {
 					if existing != nil || strField(row, ".id") == "" {

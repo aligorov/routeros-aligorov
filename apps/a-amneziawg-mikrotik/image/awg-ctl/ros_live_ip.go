@@ -127,7 +127,7 @@ func (c *ROSClient) reconcileCoreManagedContainerIP(ctx context.Context, conn ro
 		}
 		for _, row := range manual {
 			if strField(row, "dst-address") != "0.0.0.0/0" || !routeTableMatches(strField(row, "routing-table"), table) ||
-				isTruthyROS(row["blackhole"]) || isTruthyROS(row["disabled"]) {
+				isROSBlackholeRoute(row) || isTruthyROS(row["disabled"]) {
 				continue
 			}
 			gateway := stripIfaceScope(strField(row, "gateway"))
@@ -165,7 +165,7 @@ func (c *ROSClient) reconcileCoreManagedContainerIP(ctx context.Context, conn ro
 			routeScope = "%" + scope
 		}
 		old, parseErr := netip.ParseAddr(gwIP)
-		if strField(route, ".id") == "" || strField(route, "dst-address") != "0.0.0.0/0" || !routeTableMatches(strField(route, "routing-table"), table) || isTruthyROS(route["blackhole"]) || parseErr != nil || !old.Is4() {
+		if strField(route, ".id") == "" || strField(route, "dst-address") != "0.0.0.0/0" || !routeTableMatches(strField(route, "routing-table"), table) || isROSBlackholeRoute(route) || parseErr != nil || !old.Is4() {
 			return fmt.Errorf("AmneziaWGRoS_default has unexpected properties")
 		}
 		routeIP = old

@@ -224,7 +224,7 @@ func (c *ROSClient) verifyModeDefaultRoute(ctx context.Context, conn rosConnConf
 	}
 	for _, row := range routes {
 		if strField(row, "dst-address") == destination && strField(row, "routing-table") == table &&
-			!isTruthyROS(row["disabled"]) && !isTruthyROS(row["blackhole"]) &&
+			!isTruthyROS(row["disabled"]) && !isROSBlackholeRoute(row) &&
 			rosAddrMatchPrefixOrIP(stripIfaceScope(strField(row, "gateway")), gateway) &&
 			(strField(row, "active") == "" || isTruthyROS(row["active"])) {
 			return nil

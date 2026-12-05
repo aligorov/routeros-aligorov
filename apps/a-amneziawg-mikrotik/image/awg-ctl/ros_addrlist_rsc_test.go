@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,6 +11,60 @@ import (
 	"testing"
 	"time"
 )
+
+func TestAddressListRSCStaticProjectionMatchesPolicy(t *testing.T) {
+	p := &PolicyEngine{
+		rules: []PolicyRule{
+			{Action: ActionDirect, Kind: RuleGeoIP, Value: "direct"},
+			{Action: ActionProxy, Kind: RuleGeoIP, Value: "proxy"},
+		},
+		geo: &GeoStore{ips: map[string]*GeoIPCategory{
+			"direct": {Prefixes: []netip.Prefix{netip.MustParsePrefix("8.8.8.0/24")}},
+			"proxy": {Prefixes: []netip.Prefix{
+				netip.MustParsePrefix("8.8.8.0/24"),
+				netip.MustParsePrefix("149.154.160.0/20"),
+				netip.MustParsePrefix("91.108.4.0/22"),
+			}},
+		}},
+	}
+	c := &ROSClient{policy: p}
+	plan := c.buildDesiredAddressList(rosConnConfig{syncPolicyCIDRs: true, staticPrefixLimit: 2500}, nil)
+	_, changes, err := planAddressListRSC("vpn", plan, nil, time.Now(), nil)
+	if err != nil || plan.staticCount != 2 || len(changes) != 2 {
+		t.Fatalf("incorrect policy delta: %+v, %v", changes, err)
+	}
+	script, _ := buildAddressListRSC("vpn", changes, time.Now())
+	for _, want := range []string{"149.154.160.0/20", "91.108.4.0/22"} {
+		if !strings.Contains(script, want) {
+			t.Errorf("import omitted policy prefix %s", want)
+		}
+	}
+	if strings.Contains(script, "8.8.8.0/24") {
+		t.Error("import included DIRECT prefix")
+	}
+}
+
+func TestAddressListRSCSnapshotHasItsOwnDeadline(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rest/ip/firewall/address-list/print" {
+			t.Errorf("unexpected request: %s", r.URL)
+		}
+		time.Sleep(40 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, `[{".id":"*1","list":"vpn","address":"149.154.160.0/20"}]`)
+	}))
+	defer srv.Close()
+	const baseTimeout = 5 * time.Millisecond
+	conn := rosConnConfig{baseURL: srv.URL, user: "fixture", client: &http.Client{Timeout: baseTimeout}}
+	c := &ROSClient{}
+	rows, transport, err := c.listAddressListWithTimeout(context.Background(), conn, nil, "vpn", time.Second, true)
+	if err != nil || transport != "rest" || len(rows) != 1 || rows[0].Address != "149.154.160.0/20" {
+		t.Fatalf("RSC snapshot failed: %s %+v %v", transport, rows, err)
+	}
+	if conn.client.Timeout != baseTimeout {
+		t.Fatal("RSC timeout leaked into other RouterOS requests")
+	}
+}
 
 func TestAddressListRSCDeltaAndCap(t *testing.T) {
 	const list = "vpn"

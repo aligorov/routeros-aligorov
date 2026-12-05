@@ -568,11 +568,16 @@ func isBinTransportFallbackErr(err error) bool {
 }
 
 func (c *ROSClient) listAddressList(ctx context.Context, conn rosConnConfig, bin *ROSBinClient, listName string) ([]addrListRow, string, error) {
+	return c.listAddressListWithTimeout(ctx, conn, bin, listName, 8*time.Second, false)
+}
+
+func (c *ROSClient) listAddressListWithTimeout(ctx context.Context, conn rosConnConfig, bin *ROSBinClient, listName string, replyTimeout time.Duration, avoidTimeoutFallback bool) ([]addrListRow, string, error) {
 	if binCfg, ok := canUseBinAPI(conn); ok && bin != nil {
-		readCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		rawRows, err := bin.Exec(
+		readCtx, cancel := context.WithTimeout(ctx, replyTimeout)
+		rawRows, err := bin.execWithReplyTimeout(
 			readCtx,
 			binCfg,
+			replyTimeout,
 			"/ip/firewall/address-list/print",
 			"?list="+listName,
 			"=.proplist=.id,list,address,comment,timeout,dynamic,disabled",
@@ -596,6 +601,10 @@ func (c *ROSClient) listAddressList(ctx context.Context, conn rosConnConfig, bin
 		if !isBinTransportFallbackErr(err) || conn.baseURL == "" {
 			return nil, "binapi", err
 		}
+		var netErr net.Error
+		if avoidTimeoutFallback && (errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())) {
+			return nil, "binapi", err
+		}
 		if c.logger != nil {
 			c.logger.Logf("ROS Binary API (%s) unavailable, using REST fallback: %v", binCfg.Addr, err)
 		}
@@ -603,6 +612,11 @@ func (c *ROSClient) listAddressList(ctx context.Context, conn rosConnConfig, bin
 
 	if conn.baseURL == "" {
 		return nil, "", errors.New("RouterOS REST URL is not configured")
+	}
+	if avoidTimeoutFallback {
+		client := *conn.client
+		client.Timeout = replyTimeout
+		conn.client = &client
 	}
 	rawRows, err := c.listResourcesWithContext(
 		ctx,

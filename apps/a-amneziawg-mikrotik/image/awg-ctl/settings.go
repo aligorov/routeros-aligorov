@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-const AppVersion = "1.7.17"
+const AppVersion = "1.7.18"
 
 const (
 	ROSModeGateway     = "gateway"

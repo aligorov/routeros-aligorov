@@ -1604,7 +1604,8 @@ async function refresh(manual = false, btn = null) {
       rosText = `Режим Шлюза · контейнер ${ros.gateway_ip || '—'} обрабатывает правила внутри table 210 (синхронизация address-list на ROS не требуется)` + (rHead ? ' · ' + rHead : '');
     } else if (rosMode === 'address_list') {
       if (ros.enabled) {
-        rosText = `${rHead} · лист ${ros.address_list || 'AmneziaWGRoS'} · статика CIDR: ${ros.static_cidrs_synced || 0}${extraStr} · DNS /32: ${ros.dynamic_ips_synced || 0}` +
+        const staticTarget = ros.address_list_sync === 'rsc' && ros.static_cidrs_desired ? `/${ros.static_cidrs_desired}` : '';
+        rosText = `${rHead} · лист ${ros.address_list || 'AmneziaWGRoS'} · статика CIDR: ${ros.static_cidrs_synced || 0}${staticTarget}${extraStr} · DNS /32: ${ros.dynamic_ips_synced || 0}` +
           (ros.transport ? ` · ${ros.transport}` : '') +
           (ros.address_list_sync === 'paused' ? ' · записи AWG приостановлены' : '') +
           (ros.address_list_sync === 'rsc' && ros.address_list_next_sync ? ` · RSC: ${new Date(ros.address_list_next_sync).toLocaleTimeString()} · изменений при сверке: ${ros.address_list_pending || 0}` : '') +
@@ -3190,7 +3191,7 @@ async function checkROSSchema(boxId) {
   if (box) { box.classList.remove('hide'); box.innerHTML = '<span class="mut">Проверка конфигурации RouterOS...</span>'; }
   try {
     const mode = boxId === 'rosSchemaSetOut' ? document.getElementById('setRosMode').value : document.getElementById('rosModeRules').value;
-    const rep = await api('/api/ros/schema?mode=' + encodeURIComponent(mode), { timeoutMs: 30000 });
+    const rep = await api('/api/ros/schema?mode=' + encodeURIComponent(mode), { timeoutMs: 45000 });
     renderROSSchemaBox(boxId, rep, null);
   } catch (e) {
     if (box) box.innerHTML = `<span style="color:var(--bad)">Ошибка проверки: ${esc(e.message)}</span>`;

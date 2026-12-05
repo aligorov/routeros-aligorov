@@ -77,7 +77,7 @@ func (c *ROSClient) reconcileManagedContainerIPv6Path(ctx context.Context, conn 
 		}},
 		{"/ipv6/route", "AmneziaWGRoS_default", "gateway", containerULA, []string{".id", "dst-address", "gateway", "routing-table", "blackhole", "disabled", "comment"}, func(r map[string]any) bool {
 			a, err := netip.ParseAddr(stripIfaceScope(strField(r, "gateway")))
-			return err == nil && a.Is6() && (isManagedULA(a) || path.routerInterface != "" && a.IsGlobalUnicast()) && strField(r, "dst-address") == "::/0" && strField(r, "routing-table") == table && !isTruthyROS(r["blackhole"])
+			return err == nil && a.Is6() && (isManagedULA(a) || path.routerInterface != "" && a.IsGlobalUnicast()) && strField(r, "dst-address") == "::/0" && strField(r, "routing-table") == table && !isROSBlackholeRoute(r)
 		}},
 	}
 

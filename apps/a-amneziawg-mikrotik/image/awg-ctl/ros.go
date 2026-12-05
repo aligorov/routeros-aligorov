@@ -64,6 +64,7 @@ type ROSSyncStatus struct {
 	Routes              int                                  `json:"routes_synced"`
 	Domains             int                                  `json:"domains_synced"`
 	StaticSynced        int                                  `json:"static_cidrs_synced"`
+	StaticDesired       int                                  `json:"static_cidrs_desired"`
 	StaticDNSSynced     int                                  `json:"static_dns_synced,omitempty"`
 	StaticDNSLastSync   string                               `json:"static_dns_last_sync,omitempty"`
 	StaticDNSError      string                               `json:"static_dns_error,omitempty"`
@@ -568,6 +569,7 @@ func (c *ROSClient) Configure(s AppSettings) {
 	if rscTargetChanged {
 		c.restoreRSCWindow(baseURL)
 		c.status.AddressListPending = 0
+		c.status.StaticDesired = 0
 	}
 	c.staticPrefixLimit = prefixLimit
 	c.bgpLocalAS = localAS
@@ -2501,6 +2503,15 @@ func isTruthyROS(v any) bool {
 	default:
 		return false
 	}
+}
+
+func isROSBlackholeRoute(row map[string]any) bool {
+	value, exists := row["blackhole"]
+	// RouterOS serializes a present CLI flag without a value as an empty string.
+	if flag, ok := value.(string); exists && ok && flag == "" {
+		return true
+	}
+	return isTruthyROS(value)
 }
 
 func strField(m map[string]any, key string) string {

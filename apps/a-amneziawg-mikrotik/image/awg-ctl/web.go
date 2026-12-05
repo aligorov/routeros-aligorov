@@ -2152,11 +2152,18 @@ func (w *WebServer) handleSaveRules(rw http.ResponseWriter, r *http.Request) {
 		"geo":   w.geo.Status(),
 	}
 	if w.ros != nil {
-		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-		if err := w.ros.OnPolicyChangedSyncContext(ctx, w.mgr); err != nil {
-			resp["ros_apply_error"] = err.Error()
+		ros := w.ros.Status()
+		if ros.Mode == ROSModeAddressList && ros.AddressListSync == rosAddrListSyncRSC {
+			// A saved policy has its own lifetime. A slow RouterOS read must
+			// not be cancelled by the WebUI deadline for saving the rules.
+			w.ros.OnPolicyChanged()
+		} else {
+			ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+			if err := w.ros.OnPolicyChangedSyncContext(ctx, w.mgr); err != nil {
+				resp["ros_apply_error"] = err.Error()
+			}
+			cancel()
 		}
-		cancel()
 		resp["ros"] = w.ros.Status()
 	}
 	if plan := w.rosPrefixPlanPayload(); plan != nil {

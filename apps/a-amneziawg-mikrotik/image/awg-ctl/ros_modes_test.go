@@ -900,6 +900,19 @@ func TestROSProvisionAddressListAndBGP(t *testing.T) {
 			prov.OK, prov.Error, prov.Report.Checks)
 	}
 
+	// RouterOS 7.26 returns the blackhole flag as a present empty string.
+	mu.Lock()
+	for _, row := range routes {
+		if strField(row, "comment") == "AmneziaWGRoS_bh" {
+			row["blackhole"] = ""
+		}
+	}
+	mu.Unlock()
+	again := ros.ProvisionSchema(s, ROSProvisionOptions{})
+	if !again.OK {
+		t.Fatalf("provision rejected the existing RouterOS blackhole flag: %s", again.Error)
+	}
+
 	// Verify AWG_Accept_Container came BEFORE AWG_Mark_AddressList
 	mu.Lock()
 	var acceptIdx, markIdx = -1, -1

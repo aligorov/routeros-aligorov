@@ -27,6 +27,7 @@ const (
 	rosAddrListRSCMaxBytes  = 48 << 10
 	rosAddrListRSCMarker    = "AWG address-list import complete"
 	rosAddrListRSCReplyWait = 25 * time.Second
+	rosAddrListRSCReadWait  = 25 * time.Second
 )
 
 var (
@@ -304,13 +305,17 @@ func (c *ROSClient) syncAddressListRSC(ctx context.Context, conn rosConnConfig, 
 	if list == "" {
 		list = "AmneziaWGRoS"
 	}
-	existing, transport, err := c.listAddressList(ctx, conn, c.binSync, list)
+	plan := c.buildDesiredAddressList(conn, mgr)
+	c.mu.Lock()
+	c.status.StaticDesired = plan.staticCount
+	c.mu.Unlock()
+	existing, transport, err := c.listAddressListWithTimeout(ctx, conn, c.binSync, list, rosAddrListRSCReadWait, true)
 	result.transport = transport
 	if err != nil {
 		return result, fmt.Errorf("read address-list via %s: %w", transport, err)
 	}
 	now := time.Now()
-	result, changes, err := planAddressListRSC(list, c.buildDesiredAddressList(conn, mgr), existing, now, c.dynStore)
+	result, changes, err := planAddressListRSC(list, plan, existing, now, c.dynStore)
 	result.transport = transport
 	if err != nil {
 		return result, err

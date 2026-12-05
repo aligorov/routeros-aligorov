@@ -2,7 +2,7 @@
 
 Клиент и сервер **AmneziaWG 3.1** (`amneziawg-go v3.1.20260828` + `awg-quick v3.1.20260812`) для **MikroTik RouterOS (`/app`)** с современным **WebUI (`:8092`)**, одновременной работой нескольких туннелей (**Multi-Tunnel**), автоматическим переключением (**Auto-Failover**), маршрутизацией по **GeoSite / GeoIP**, встроенным **DoH DNS-форвардером (`:53`)**, **Telegram-уведомлениями** и 4-режимной синхронизацией с **RouterOS (Binary API `:8728/:8729`, REST API, Address-List + Mangle, BGP)**.
 
-- **Образ:** `ghcr.io/aligorov/routeros-aligorov/amneziawg-mikrotik:stable` (выпуск 1.7.17; `linux/arm64`, `linux/amd64` для CHR). Образ выпуска доступен под тегом `:1.7.17`. Предыдущий тег `:1.7.16` сохранён для отката.
+- **Образ:** `ghcr.io/aligorov/routeros-aligorov/amneziawg-mikrotik:stable` (выпуск 1.7.18; `linux/arm64`, `linux/amd64` для CHR). Образ выпуска доступен под тегом `:1.7.18`. Предыдущий тег `:1.7.17` сохранён для отката.
 - **WebUI:** `http://<ip-роутера>:8092` (кнопка **Open WebUI** в Winbox)
 - **Сеть:** `/app` автоматически создаёт выделенный `veth` (без ручной подготовки интерфейсов)
 - **Том:** `awg-config` → `/etc/amnezia/amneziawg` (настройки и профили в `awg-config.db`, служебные данные в `geo/` и `ros-dynamic.json`)
@@ -70,7 +70,7 @@ printf '%s\n' '{"UI_LISTEN":":8080","AWG_ENABLE_IPV6":"on"}' | /usr/bin/awg-ctl 
 
 Поддерживаются `UI_LISTEN`, `HEALTH_LISTEN`, `AWG_HEALTH_MAX_HANDSHAKE_SEC`, `TERM_ENABLE`, `DNS_ENABLE`, `DNS_LISTEN`, `AWG_LAN_IFACE`, `AWG_ENABLE_IPV6` и `AWG_EXIT_ON_ERROR`. Чтобы обновить адрес сервиса, согласуйте с ним проброс портов RouterOS. Для секретов используйте защищённый входной файл со стороны оператора и приватный том. Обычный процесс читает конфигурацию из БД.
 
-## Установка и обновление 1.7.17
+## Установка и обновление 1.7.18
 
 1. При переходе с прежней версии сначала выполните шаги раздела «Переход со старого тома». Для новой установки выберите **`A-amneziawg-mikrotik`** в **Winbox → App → App** и нажмите **Enable**.
 2. Проверьте установленный YAML: в `image` должен быть тег `:stable`. Тогда **Update** повторно загрузит образ текущего выпуска и перезапустит приложение. Автообновление в каталоге включено: RouterOS проверяет образ при старте после перезагрузки. Если установлен старый числовой тег, обновление каталога не гарантирует изменение установленного YAML. Перед переходом сохраните проверенную полную резервную копию: изменение YAML в некоторых версиях RouterOS может вызвать очистку данных. [Документация RouterOS](https://manual.mikrotik.com/docs/containers/apps/#update-restart-and-stop-apps).
@@ -161,11 +161,11 @@ printf '%s\n' '{"UI_LISTEN":":8080","AWG_ENABLE_IPV6":"on"}' | /usr/bin/awg-ctl 
 Из корня репозитория выпускайте образ и публикуйте каталог:
 
 ```sh
-./scripts/release-amneziawg.sh 1.7.17
+./scripts/release-amneziawg.sh 1.7.18
 ./scripts/build.sh
 ./scripts/validate.sh
 git add -- apps/a-amneziawg-mikrotik store.yaml default.yaml index.html
-git commit -m "release(a-amneziawg-mikrotik): 1.7.17"
+git commit -m "release(a-amneziawg-mikrotik): 1.7.18"
 git push
 ```
 
