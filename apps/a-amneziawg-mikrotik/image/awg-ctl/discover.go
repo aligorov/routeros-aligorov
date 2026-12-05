@@ -170,6 +170,19 @@ func (d *DomainDiscoverer) loadCache() {
 	}
 }
 
+// Reload reloads the persistent wildcard discovery cache from disk (e.g. after backup import).
+func (d *DomainDiscoverer) Reload() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.buckets = make(map[string]discoveryCacheBucket)
+	d.ruleStats = make(map[string]WildcardRuleDiscoveryStat)
+	d.lastRun = time.Time{}
+	d.loadCache()
+	d.mu.Unlock()
+}
+
 func (d *DomainDiscoverer) saveCacheLocked() {
 	if d.cachePath == "" {
 		return

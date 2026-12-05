@@ -121,70 +121,20 @@ func TestInvalidLegacySettingsLeaveDatabaseRetryable(t *testing.T) {
 	}
 }
 
-func TestAutoImportEnv(t *testing.T) {
+func TestStartupInitUsesOnlyDatabase(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"ui_user":"legacy-admin","ui_password_hash":"existing-hash"}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if state, err := migrationState(dir); err != nil || state != "pending" {
-		t.Fatalf("expected pending before autoImportEnv, got %q: %v", state, err)
-	}
-
-	t.Setenv("AWG_LAN_IFACE", "eth1")
-	t.Setenv("UI_PASSWORD", "new-secret")
-	t.Setenv("UNRELATED_VAR", "ignored")
-	if err := autoImportEnv(dir); err != nil {
-		t.Fatalf("autoImportEnv legacy: %v", err)
-	}
-	if state, err := migrationState(dir); err != nil || state != "ready" {
-		t.Fatalf("expected ready after autoImportEnv, got %q: %v", state, err)
-	}
-
-	// Existing settings.json password hash must be preserved while startup lane override applies.
-	prev := startupOptions.Load()
-	t.Cleanup(func() { startupOptions.Store(prev) })
-	if err := loadStartup(dir); err != nil {
-		t.Fatalf("loadStartup: %v", err)
-	}
-	store, err := NewSettingsStore(dir)
-	if err != nil {
-		t.Fatalf("NewSettingsStore after autoImportEnv: %v", err)
-	}
-	if store.Get().UIUser != "legacy-admin" {
-		t.Fatalf("expected legacy ui_user preserved, got %q", store.Get().UIUser)
-	}
-	if err := loadStartup(dir); err != nil {
-		t.Fatalf("loadStartup post-settings: %v", err)
-	}
-	if got := configValue("AWG_LAN_IFACE", "eth0"); got != "eth1" {
-		t.Fatalf("expected AWG_LAN_IFACE eth1, got %q", got)
-	}
-	if got := configValue("UNRELATED_VAR", ""); got != "" {
-		t.Fatalf("unrelated env leaked into startup: %q", got)
-	}
-
-	// Second call when already initialized must be a no-op.
-	t.Setenv("AWG_LAN_IFACE", "eth9")
-	if err := autoImportEnv(dir); err != nil {
-		t.Fatalf("autoImportEnv repeat: %v", err)
-	}
-	if err := loadStartup(dir); err != nil {
-		t.Fatalf("loadStartup repeat: %v", err)
-	}
-	if got := configValue("AWG_LAN_IFACE", "eth0"); got != "eth1" {
-		t.Fatalf("autoImportEnv overwrote existing startup: got %q", got)
-	}
-}
-
-func TestAutoImportEnvEmptyLegacyVolume(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "tun0.conf"), []byte("[Interface]\nPrivateKey = x\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := autoImportEnv(dir); err != nil {
-		t.Fatalf("autoImportEnv empty env: %v", err)
-	}
-	if state, err := migrationState(dir); err != nil || state != "ready" {
-		t.Fatalf("expected ready after empty-env autoImportEnv, got %q: %v", state, err)
+	t.Setenv("AWG_LAN_IFACE", "from-environment")
+	t.Setenv("UI_PASSWORD", "environment-password")
+	for _, want := range []string{"{}", `{"AWG_LAN_IFACE":"eth1"}`} {
+		if err := configCommand(dir, []string{"init"}); err != nil {
+			t.Fatal(err)
+		}
+		raw, ok, err := readConfigRecord(dir, "startup")
+		if err != nil || !ok || string(raw) != want {
+			t.Fatalf("unexpected startup record %q, error %v", raw, err)
+		}
+		if err := importOptions(dir, strings.NewReader(`{"AWG_LAN_IFACE":"eth1"}`), false); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

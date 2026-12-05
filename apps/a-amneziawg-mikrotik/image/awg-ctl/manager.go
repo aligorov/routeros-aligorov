@@ -293,7 +293,7 @@ func (m *TunnelManager) ListConfigs() ([]ConfigMeta, error) {
 		meta.Active = activeSet[meta.Interface]
 		meta.Selected = profile.active
 		selected = selected || profile.active
-		meta.Disabled = disabled[profile.name]
+		meta.Disabled = disabled[profile.name] || containsRedactedWGKey(profile.content)
 		meta.Enabled = !meta.Disabled
 		meta.Table = ifaceTable[meta.Interface]
 		meta.StartError = startErrors[profile.name]
@@ -340,19 +340,16 @@ func selectStartConfigs(cfgs []ConfigMeta, active string, multi bool) []ConfigMe
 			enabled = append(enabled, c)
 		}
 	}
+	if len(enabled) == 0 {
+		return nil
+	}
 	if !multi {
-		for _, c := range cfgs {
+		for _, c := range enabled {
 			if c.Name == active {
 				return []ConfigMeta{c}
 			}
 		}
-		if len(enabled) > 0 {
-			return enabled[:1]
-		}
-		return cfgs[:1]
-	}
-	if len(enabled) == 0 {
-		enabled = cfgs
+		return enabled[:1]
 	}
 	var ordered []ConfigMeta
 	for _, c := range enabled {

@@ -248,6 +248,28 @@ func (fm *VPSFleetManager) load() error {
 	return nil
 }
 
+// ReloadFromDB refreshes VPS fleet servers, clients, and contacts from SQLite.
+func (fm *VPSFleetManager) ReloadFromDB() error {
+	if fm == nil || fm.path == "" {
+		return nil
+	}
+	fm.mu.Lock()
+	defer fm.mu.Unlock()
+	b, exists, err := readConfigRecord(filepath.Dir(fm.path), "vps-fleet")
+	if err != nil {
+		return err
+	}
+	var disk vpsFleetDisk
+	if exists && len(bytes.TrimSpace(b)) > 0 {
+		if err := json.Unmarshal(b, &disk); err != nil {
+			return err
+		}
+	}
+	fm.state = disk
+	fm.loadErr = nil
+	return nil
+}
+
 func (fm *VPSFleetManager) saveLocked() error {
 	if fm.path == "" {
 		return nil

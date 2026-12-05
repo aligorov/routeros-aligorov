@@ -671,6 +671,24 @@
       <div class="mut" style="font-size:.78rem;margin-top:8px">Смена пароля выполняется отдельно от общей кнопки сохранения настроек ниже.</div>
     </div>
 
+    <div class="card" id="backupCard">
+      <h2>Резервная копия и перенос всей конфигурации</h2>
+      <div class="mut" style="margin-bottom:10px">Экспортирует и восстанавливает <b>всё целиком</b> в одном файле <code>.json</code>: все профили туннелей (<code>.conf</code>), активный туннель, все настройки (RouterOS, Telegram, DNS/DoH, Failover, Multi-Tunnel, подписки), правила маршрутизации, <code>domains.txt</code>, серверы/клиентов/контакты VPS Fleet, а также кэш DNS/wildcard.</div>
+      <div class="row" style="gap:16px;margin-bottom:10px;flex-wrap:wrap">
+        <label class="chk"><input type="checkbox" id="bkIncSecrets" checked> Включить пароли, приватные ключи и токены (полная миграция)</label>
+        <label class="chk"><input type="checkbox" id="bkIncCaches" checked> Включить кэш DNS <code>/32</code> и wildcard-доменов</label>
+        <label class="chk"><input type="checkbox" id="bkPreserveAuth" checked> При импорте сохранить текущий логин/пароль WebUI</label>
+      </div>
+      <div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:8px">
+        <button class="primary" onclick="exportFullBackup(this)">Скачать всё (.json)</button>
+        <button onclick="sendBackupToTelegram(this)">Отправить бэкап в Telegram</button>
+        <button onclick="document.getElementById('backupImportFile').click()">Импортировать из файла (.json)</button>
+        <input id="backupImportFile" type="file" accept=".json,application/json" class="hide" onchange="importFullBackupFile(this)">
+      </div>
+      <div class="mut" id="backupMsg" style="margin-bottom:8px"></div>
+      <div class="mut" style="font-size:.78rem;line-height:1.45">💡 <b>Перенос при обновлении RouterOS <code>/app</code>:</b> при смене тега образа или переустановке карточки в WinBox роутер может выделить новый <code>veth</code> IP и пустой том <code>awg-config</code>. Сохраните файл <code>.json</code> или отправьте его в Telegram заранее — его можно загрузить как здесь, так и сразу на экране <b>«Первичная настройка пароля WebUI»</b> после обновления.</div>
+    </div>
+
     <div id="settingsSaveBar" class="settings-savebar">
       <div class="row" style="gap:10px;flex-wrap:wrap">
         <button class="primary" onclick="saveSettings(this)">Сохранить все настройки и применить</button>
@@ -1024,6 +1042,11 @@
     </div>
     <div id="authErr" class="mut hide" style="color:var(--bad);margin-bottom:10px"></div>
     <button class="primary" id="authSubmitBtn" style="width:100%" onclick="submitAuthModal(this)">Войти</button>
+    <div id="authRestoreWrap" class="hide" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--bd)">
+      <div class="mut" style="font-size:.78rem;margin-bottom:8px">Перенесли или обновили контейнер? Восстановите все туннели, правила, настройки и VPS из бэкапа в один клик:</div>
+      <button id="authRestoreBtn" style="width:100%" onclick="document.getElementById('authBackupFile').click()">Восстановить всё из бэкапа (.json)</button>
+      <input id="authBackupFile" type="file" accept=".json,application/json" class="hide" onchange="restoreBackupOnSetup(this)">
+    </div>
   </div>
 </div>
 <div id="toast"></div>
@@ -1091,6 +1114,7 @@ function openAuthModal(mode, errMsg = '', defUser = '') {
     lbl.textContent = 'Новый пароль (мин. 8 символов)';
     pInp.autocomplete = 'new-password';
     p2.classList.remove('hide');
+    document.getElementById('authRestoreWrap')?.classList.remove('hide');
     btn.textContent = 'Сохранить пароль и войти';
     if (defUser) uInp.value = defUser;
   } else {
@@ -1099,6 +1123,7 @@ function openAuthModal(mode, errMsg = '', defUser = '') {
     lbl.textContent = 'Пароль';
     pInp.autocomplete = 'current-password';
     p2.classList.add('hide');
+    document.getElementById('authRestoreWrap')?.classList.add('hide');
     btn.textContent = 'Войти';
   }
   p2Inp.value = '';
@@ -1239,6 +1264,171 @@ async function changeWebPassword(btn) {
       toast(e.message, 'bad');
     }
   });
+}
+
+function formatBackupSummary(sum) {
+  if (!sum) return 'Готово';
+  const parts = [
+    `профилей: ${sum.profiles_count || 0}` + (sum.active_profile ? ` (активный: ${sum.active_profile})` : ''),
+    `правил: ${sum.rules_lines || 0}`,
+    `доменов: ${sum.domains_count || 0}`,
+    `VPS: ${sum.vps_servers_count || 0}`,
+    `клиентов: ${sum.vps_clients_count || 0}`
+  ];
+  if (sum.tg_contacts_count) parts.push(`контактов ТГ: ${sum.tg_contacts_count}`);
+  if (sum.dynamic_entries_count) parts.push(`кэш DNS: ${sum.dynamic_entries_count}`);
+  if (sum.restart_required) parts.push('нужен перезапуск контейнера для startup-портов/IPv6');
+  if (sum.runtime_pending) parts.push('запуск профилей передан в работу; проверьте карточки туннелей');
+  return 'Восстановлено (' + parts.join(', ') + ')';
+}
+
+async function restoreBackupOnSetup(input) {
+  const file = input.files && input.files[0];
+  input.value = '';
+  if (!file) return;
+  const errEl = document.getElementById('authErr');
+  errEl.classList.add('hide');
+  const btn = document.getElementById('authRestoreBtn');
+  await withBusy(btn, async () => {
+    try {
+      const text = await file.text();
+      let parsed;
+      try { parsed = JSON.parse(text); } catch (_) { throw new Error('Файл не является корректным JSON'); }
+      const fbUser = document.getElementById('authUser').value.trim();
+      const fbPass = document.getElementById('authPass').value;
+      const r = await fetch('/api/auth/restore-backup', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          backup: parsed,
+          fallback_user: fbUser,
+          fallback_password: fbPass
+        })
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        if (r.status === 409) {
+          openAuthModal('login', data.error || 'Аутентификация уже настроена.');
+          return;
+        }
+        throw new Error(data.error || ('HTTP ' + r.status));
+      }
+      authState.authenticated = true;
+      authState.via = 'cookie';
+      document.getElementById('btnLogout')?.classList.remove('hide');
+      closeAuthModal();
+      const sumText = formatBackupSummary(data.summary);
+      toast(sumText, 'ok');
+      await checkAuthStatus();
+      await Promise.all([loadSettings(), loadRules(), loadDomains(), loadVPSFleet(), refresh(true)]);
+      if (data.summary && Array.isArray(data.summary.warnings) && data.summary.warnings.length) {
+        const msgEl = document.getElementById('backupMsg');
+        if (msgEl) {
+          msgEl.style.color = 'var(--warn)';
+          msgEl.textContent = sumText + ' · ⚠ ' + data.summary.warnings.join('; ');
+        }
+      }
+    } catch (e) {
+      errEl.textContent = e.message;
+      errEl.classList.remove('hide');
+    }
+  });
+}
+
+async function exportFullBackup(btn) {
+  const msg = document.getElementById('backupMsg');
+  msg.style.color = '';
+  msg.textContent = 'Формирование архива...';
+  const incSecrets = document.getElementById('bkIncSecrets').checked ? '1' : '0';
+  const incCaches = document.getElementById('bkIncCaches').checked ? '1' : '0';
+  await withBusy(btn, async () => {
+    try {
+      const resp = await fetch(`/api/backup/export?include_secrets=${incSecrets}&include_caches=${incCaches}&download=1`);
+      if (!resp.ok) {
+        let errTxt = 'HTTP ' + resp.status;
+        try { const j = await resp.json(); if (j.error) errTxt = j.error; } catch (_) {}
+        throw new Error(errTxt);
+      }
+      const blob = await resp.blob();
+      const cd = resp.headers.get('Content-Disposition') || '';
+      const m = cd.match(/filename="?([^"]+)"?/i);
+      const fname = m ? m[1] : `amneziawg-backup-${new Date().toISOString().slice(0,19).replace(/[:T]/g,'-')}.json`;
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = fname;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+      msg.style.color = 'var(--ok)';
+      msg.textContent = `Скачан файл ${fname} (${fmtBytes(blob.size)})`;
+      toast('Бэкап скачан', 'ok');
+    } catch (e) {
+      msg.style.color = 'var(--bad)';
+      msg.textContent = 'Ошибка экспорта: ' + e.message;
+      toast(e.message, 'bad');
+    }
+  });
+}
+
+async function sendBackupToTelegram(btn) {
+  const includeSecrets = document.getElementById('bkIncSecrets').checked;
+  const includeCaches = document.getElementById('bkIncCaches').checked;
+  if (includeSecrets && !confirm('Отправить в Telegram полный архив с приватными ключами, паролями и токенами?')) return;
+  const msg = document.getElementById('backupMsg');
+  msg.style.color = '';
+  msg.textContent = 'Отправка в Telegram...';
+  await withBusy(btn, async () => {
+    try {
+      const params = new URLSearchParams({
+        include_secrets: includeSecrets ? '1' : '0',
+        include_caches: includeCaches ? '1' : '0'
+      });
+      const r = await api('/api/backup/telegram?' + params.toString(), { method: 'POST', timeoutMs: 45000 });
+      msg.style.color = 'var(--ok)';
+      msg.textContent = `Бэкап ${r.filename || ''} (${fmtBytes(r.size || 0)}) ${includeSecrets ? 'с секретами' : 'без секретов'} отправлен в Telegram`;
+      toast('Бэкап отправлен в Telegram', 'ok');
+    } catch (e) {
+      msg.style.color = 'var(--bad)';
+      msg.textContent = 'Ошибка Telegram: ' + e.message;
+      toast(e.message, 'bad');
+    }
+  });
+}
+
+async function importFullBackupFile(input) {
+  const file = input.files && input.files[0];
+  input.value = '';
+  if (!file) return;
+  const preserveAuth = document.getElementById('bkPreserveAuth').checked;
+  if (!confirm(`Импортировать полную конфигурацию из ${file.name}?\nТекущие профили туннелей, настройки, правила и VPS Fleet будут заменены данными из файла.`)) return;
+  const msg = document.getElementById('backupMsg');
+  msg.style.color = '';
+  msg.textContent = 'Проверка и импорт...';
+  try {
+    const text = await file.text();
+    let parsed;
+    try { parsed = JSON.parse(text); } catch (_) { throw new Error('Файл не является корректным JSON'); }
+    const sum = await api('/api/backup/import', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ backup: parsed, preserve_web_auth: preserveAuth }),
+      timeoutMs: 30000
+    });
+    rulesDirty = false;
+    cfgDirty = false;
+    let info = formatBackupSummary(sum);
+    if (Array.isArray(sum.warnings) && sum.warnings.length) {
+      info += ' · ⚠ ' + sum.warnings.join('; ');
+    }
+    msg.style.color = (sum.warnings && sum.warnings.length) || sum.restart_required ? 'var(--warn)' : 'var(--ok)';
+    msg.textContent = info;
+    toast(sum.runtime_pending ? 'Конфигурация загружена, профили запускаются' : 'Конфигурация восстановлена',
+      (sum.warnings && sum.warnings.length) || sum.runtime_pending ? 'warn' : 'ok');
+    await Promise.all([loadSettings(), loadRules(), loadDomains(), loadVPSFleet(), refresh(true)]);
+  } catch (e) {
+    msg.style.color = 'var(--bad)';
+    msg.textContent = 'Ошибка импорта: ' + e.message;
+    toast(e.message, 'bad');
+  }
 }
 
 function onRosAPITLSChange() {

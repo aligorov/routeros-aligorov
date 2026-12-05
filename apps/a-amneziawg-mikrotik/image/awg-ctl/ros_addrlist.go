@@ -165,6 +165,22 @@ func (s *DynIPStore) Clear() {
 	_ = s.saveLocked()
 }
 
+// Reload discards unsaved timer state and reloads entries from disk (used after backup restore).
+func (s *DynIPStore) Reload() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.saveTimer != nil {
+		s.saveTimer.Stop()
+		s.saveTimer = nil
+	}
+	s.dirty = false
+	s.entries = make(map[string]DynEntry)
+	s.load()
+	s.mu.Unlock()
+}
+
 // Record stores or refreshes resolved IPv4 addresses and returns those that are new,
 // changed rule, or past half their TTL (so RouterOS RAM timeouts stay fresh).
 func (s *DynIPStore) Record(ips []netip.Addr, domain, rule string, ttl time.Duration) (toPush []netip.Addr, storeChanged bool) {

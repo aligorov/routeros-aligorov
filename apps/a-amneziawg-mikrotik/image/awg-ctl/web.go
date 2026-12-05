@@ -149,9 +149,13 @@ func (w *WebServer) Handler() http.Handler {
 	mux.HandleFunc("GET /", w.handleIndex)
 	mux.HandleFunc("GET /api/auth/status", w.handleAuthStatus)
 	mux.HandleFunc("POST /api/auth/setup", w.handleAuthSetup)
+	mux.HandleFunc("POST /api/auth/restore-backup", w.handleAuthRestoreBackup)
 	mux.HandleFunc("POST /api/auth/login", w.handleAuthLogin)
 	mux.HandleFunc("POST /api/auth/logout", w.handleAuthLogout)
 	mux.HandleFunc("POST /api/auth/password", w.withAuth(w.handleAuthPassword))
+	mux.HandleFunc("GET /api/backup/export", w.withAuth(w.handleBackupExport))
+	mux.HandleFunc("POST /api/backup/import", w.withAuth(w.handleBackupImport))
+	mux.HandleFunc("POST /api/backup/telegram", w.withAuth(w.handleBackupTelegram))
 	mux.HandleFunc("GET /api/status", w.withAuth(w.handleStatus))
 	mux.HandleFunc("GET /api/configs/{name}", w.withAuth(w.handleGetConfig))
 	mux.HandleFunc("POST /api/configs/plan", w.withAuth(w.handleSaveTunnelPlan))
@@ -642,6 +646,274 @@ func (w *WebServer) handleAuthSetup(rw http.ResponseWriter, r *http.Request) {
 	writeJSON(rw, http.StatusOK, map[string]any{
 		"ok":   true,
 		"user": saved.UIUser,
+	})
+}
+
+func (w *WebServer) backupConfigDir() string {
+	if w.mgr != nil && strings.TrimSpace(w.mgr.srcDir) != "" {
+		return w.mgr.srcDir
+	}
+	if w.settings != nil && strings.TrimSpace(w.settings.dir) != "" {
+		return w.settings.dir
+	}
+	return configDir
+}
+
+func (w *WebServer) applyBackupAndHotReload(raw []byte, opts BackupImportOptions, restartTunnels bool) (*BackupImportSummary, AppSettings, error) {
+	dir := w.backupConfigDir()
+	sum, nextSt, err := ValidateAndImportBackup(dir, raw, opts)
+	if err != nil {
+		return nil, AppSettings{}, err
+	}
+
+	if w.settings != nil {
+		if reloaded, rErr := w.settings.ReloadFromDB(); rErr == nil {
+			nextSt = reloaded
+		} else {
+			sum.Warnings = append(sum.Warnings, "Настройки сохранены, но не перезагружены в памяти: "+rErr.Error())
+			if w.logger != nil {
+				w.logger.Logf("WARN settings reload after backup restore: %v", rErr)
+			}
+		}
+	}
+	if w.vpsFleet != nil {
+		if fErr := w.vpsFleet.ReloadFromDB(); fErr != nil {
+			sum.Warnings = append(sum.Warnings, "Данные VPS Fleet сохранены, но не перезагружены в памяти: "+fErr.Error())
+			if w.logger != nil {
+				w.logger.Logf("WARN VPS Fleet reload after backup restore: %v", fErr)
+			}
+		}
+	}
+	if w.ros != nil {
+		w.ros.ReloadDynStore()
+		w.ros.Configure(nextSt)
+	}
+	if w.discoverer != nil {
+		w.discoverer.Reload()
+	}
+	if w.mgr != nil {
+		w.mgr.SetRuntimeOptions(nextSt.AutoRoute, nextSt.KillSwitch, nextSt.MultiTunnel)
+		w.mgr.SetAllowHooks(nextSt.AllowConfigHooks)
+		w.mgr.SetTunnelPlan(nextSt.TunnelOrder, nextSt.DisabledConfigs)
+		w.mgr.invalidateEndpointsCache()
+		if curGW := normalizeROSContainerIP(detectInterfaceIPv4(w.mgr.LanIface())); curGW != "" && nextSt.ROSContainerIP != "" && nextSt.ROSContainerIP != curGW {
+			sum.Warnings = append(sum.Warnings, fmt.Sprintf("В бэкапе зафиксирован ROS_CONTAINER_IP=%s, а текущий IP контейнера %s — проверьте или очистите ROS_CONTAINER_IP в Настройках", nextSt.ROSContainerIP, curGW))
+		}
+	}
+	if w.dns != nil {
+		w.dns.ConfigureFromSettings(nextSt)
+		if w.mgr != nil {
+			w.dns.SetUpstreams(w.mgr.ActiveDNSServers())
+		}
+	}
+	if w.policy != nil {
+		if pErr := w.policy.LoadAndInit(); pErr != nil {
+			sum.Warnings = append(sum.Warnings, "Правила сохранены, но не перезагружены в памяти: "+pErr.Error())
+			if w.logger != nil {
+				w.logger.Logf("WARN policy reload after backup restore: %v", pErr)
+			}
+		} else {
+			if aErr := w.policy.ApplyRouting(); aErr != nil {
+				sum.Warnings = append(sum.Warnings, "Правила загружены, но маршруты не применены: "+aErr.Error())
+				if w.logger != nil {
+					w.logger.Logf("WARN routing apply after backup restore: %v", aErr)
+				}
+			}
+		}
+	}
+
+	if restartTunnels && w.mgr != nil {
+		sum.RuntimePending = sum.ProfilesCount > 0
+		if sum.RuntimePending {
+			sum.Warnings = append(sum.Warnings, "Профили переданы на запуск. Проверьте их состояние в карточках туннелей.")
+		}
+		go func(st AppSettings) {
+			if err := w.mgr.RestartAll(); err != nil && w.logger != nil {
+				w.logger.Logf("WARN tunnel restart after backup restore: %v", err)
+			}
+			if w.geo != nil && w.policy != nil {
+				gst := w.geo.Status()
+				sites, ips := w.policy.NeededGeoCategories()
+				if (len(sites) > 0 && !gst.GeoSiteLoaded) || (len(ips) > 0 && !gst.GeoIPLoaded) {
+					if gErr := w.geo.DownloadAndReload(st.GeoSiteURL, st.GeoIPURL, sites, ips); gErr == nil {
+						_ = w.policy.ApplyRouting()
+					}
+				}
+			}
+			if w.ros != nil {
+				w.ros.OnPolicyChanged()
+			}
+			if w.failover != nil {
+				w.failover.Wake()
+			}
+		}(nextSt)
+	} else {
+		if w.ros != nil {
+			w.ros.OnPolicyChanged()
+		}
+		if w.failover != nil {
+			w.failover.Wake()
+		}
+	}
+
+	if w.logger != nil {
+		w.logger.Logf("Full backup restored: profiles=%d rules=%d vps=%d/%d startup_changed=%v",
+			sum.ProfilesCount, sum.RulesLines, sum.VPSServersCount, sum.VPSClientsCount, sum.StartupChanged)
+	}
+	return sum, nextSt, nil
+}
+
+func (w *WebServer) handleBackupExport(rw http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	includeSecrets := q.Get("include_secrets") != "0" && strings.ToLower(q.Get("include_secrets")) != "false"
+	includeCaches := q.Get("include_caches") != "0" && strings.ToLower(q.Get("include_caches")) != "false"
+	if w.ros != nil {
+		w.ros.FlushDynStore()
+	}
+	_, raw, err := ExportFullBackup(w.backupConfigDir(), BackupExportOptions{
+		IncludeSecrets: includeSecrets,
+		IncludeCaches:  includeCaches,
+	})
+	if err != nil {
+		writeJSON(rw, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	rw.Header().Set("Content-Type", "application/json; charset=utf-8")
+	rw.Header().Set("Cache-Control", "no-store")
+	if q.Get("download") == "1" || q.Get("download") == "true" {
+		fname := fmt.Sprintf("amneziawg-backup-%s.json", time.Now().Format("20060102-150405"))
+		rw.Header().Set("Content-Disposition", `attachment; filename="`+fname+`"`)
+	}
+	rw.WriteHeader(http.StatusOK)
+	_, _ = rw.Write(append(raw, '\n'))
+}
+
+func (w *WebServer) handleBackupTelegram(rw http.ResponseWriter, r *http.Request) {
+	if w.tg == nil {
+		writeJSON(rw, http.StatusServiceUnavailable, map[string]string{"error": "telegram notifier unavailable"})
+		return
+	}
+	q := r.URL.Query()
+	includeSecrets := q.Get("include_secrets") != "0" && strings.ToLower(q.Get("include_secrets")) != "false"
+	includeCaches := q.Get("include_caches") != "0" && strings.ToLower(q.Get("include_caches")) != "false"
+	if includeCaches && w.ros != nil {
+		w.ros.FlushDynStore()
+	}
+	b, raw, err := ExportFullBackup(w.backupConfigDir(), BackupExportOptions{
+		IncludeSecrets: includeSecrets,
+		IncludeCaches:  includeCaches,
+	})
+	if err != nil {
+		writeJSON(rw, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	rulesCnt := len(ParseRulesText(b.Rules))
+	fname := fmt.Sprintf("amneziawg-backup-%s.json", time.Now().Format("20060102-150405"))
+	caption := fmt.Sprintf("💾 <b>Резервная копия AmneziaWG 3.1 (v%s)</b>\nПрофилей: <b>%d</b> · Правил: <b>%d</b>",
+		html.EscapeString(AppVersion), len(b.Profiles), rulesCnt)
+	if b.IncludesSecrets {
+		caption += "\n⚠️ Файл содержит приватные ключи и пароли."
+	} else {
+		caption += "\nСекреты исключены из архива."
+	}
+	if err := w.tg.SendBackupDocument(r.Context(), fname, raw, caption); err != nil {
+		writeJSON(rw, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(rw, http.StatusOK, map[string]any{"ok": true, "filename": fname, "size": len(raw)})
+}
+
+func parseBackupImportBody(r *http.Request, defaultPreserveAuth bool) (rawBackup []byte, preserveAuth bool, fbUser, fbPass string, applyRuntime bool, err error) {
+	body, err := readBackupLimited(r.Body, maxBackupBytes)
+	if err != nil {
+		return nil, defaultPreserveAuth, "", "", true, err
+	}
+	preserveAuth = defaultPreserveAuth
+	if qp := r.URL.Query().Get("preserve_web_auth"); qp != "" {
+		preserveAuth = qp == "1" || strings.ToLower(qp) == "true"
+	}
+	applyRuntime = r.URL.Query().Get("apply_runtime") != "0"
+
+	var probe map[string]json.RawMessage
+	if json.Unmarshal(body, &probe) != nil {
+		return body, preserveAuth, "", "", applyRuntime, nil
+	}
+	if _, hasFormat := probe["format"]; hasFormat {
+		return body, preserveAuth, "", "", applyRuntime, nil
+	}
+	var env struct {
+		Backup          json.RawMessage `json:"backup"`
+		PreserveWebAuth *bool           `json:"preserve_web_auth"`
+		FallbackUser    string          `json:"fallback_user"`
+		FallbackPass    string          `json:"fallback_password"`
+		ApplyRuntime    *bool           `json:"apply_runtime"`
+	}
+	if err := json.Unmarshal(body, &env); err == nil && len(bytes.TrimSpace(env.Backup)) > 0 {
+		if env.PreserveWebAuth != nil {
+			preserveAuth = *env.PreserveWebAuth
+		}
+		if env.ApplyRuntime != nil {
+			applyRuntime = *env.ApplyRuntime
+		}
+		return env.Backup, preserveAuth, env.FallbackUser, env.FallbackPass, applyRuntime, nil
+	}
+	return body, preserveAuth, "", "", applyRuntime, nil
+}
+
+func (w *WebServer) handleBackupImport(rw http.ResponseWriter, r *http.Request) {
+	rawBackup, preserveAuth, fbUser, fbPass, applyRuntime, err := parseBackupImportBody(r, true)
+	if err != nil {
+		writeJSON(rw, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	sum, nextSt, err := w.applyBackupAndHotReload(rawBackup, BackupImportOptions{
+		PreserveWebAuth: preserveAuth,
+		FallbackWebUser: fbUser,
+		FallbackWebPass: fbPass,
+	}, applyRuntime)
+	if err != nil {
+		writeJSON(rw, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if !preserveAuth && nextSt.UIPassHash != "" {
+		_ = w.issueSessionCookie(rw, r, nextSt.UIUser)
+	}
+	writeJSON(rw, http.StatusOK, sum)
+}
+
+func (w *WebServer) handleAuthRestoreBackup(rw http.ResponseWriter, r *http.Request) {
+	if w.settings == nil {
+		writeJSON(rw, http.StatusServiceUnavailable, map[string]string{"error": "settings store unavailable"})
+		return
+	}
+	w.setupMu.Lock()
+	defer w.setupMu.Unlock()
+
+	configured, _, _, _ := w.authState()
+	if configured {
+		writeJSON(rw, http.StatusConflict, map[string]string{"error": "аутентификация уже настроена — войдите и импортируйте в Настройках"})
+		return
+	}
+	rawBackup, _, fbUser, fbPass, applyRuntime, err := parseBackupImportBody(r, false)
+	if err != nil {
+		writeJSON(rw, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	sum, nextSt, err := w.applyBackupAndHotReload(rawBackup, BackupImportOptions{
+		PreserveWebAuth: false,
+		FallbackWebUser: fbUser,
+		FallbackWebPass: fbPass,
+		RequireWebAuth:  true,
+	}, applyRuntime)
+	if err != nil {
+		writeJSON(rw, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	_ = w.issueSessionCookie(rw, r, nextSt.UIUser)
+	writeJSON(rw, http.StatusOK, map[string]any{
+		"ok":      true,
+		"user":    nextSt.UIUser,
+		"summary": sum,
 	})
 }
 

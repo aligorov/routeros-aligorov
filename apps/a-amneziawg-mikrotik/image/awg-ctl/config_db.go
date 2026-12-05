@@ -137,16 +137,7 @@ func optionNames(names string) map[string]bool {
 	return keys
 }
 
-func importOptions(dir string, input io.Reader, initial bool) error {
-	const maxBytes = 1024 * 1024
-	raw, err := io.ReadAll(io.LimitReader(input, maxBytes+1))
-	if err != nil || len(raw) > maxBytes {
-		return errors.New("cannot read configuration (maximum 1 MiB)")
-	}
-	var values map[string]string
-	if err := json.Unmarshal(raw, &values); err != nil || values == nil {
-		return errors.New("expected a JSON object mapping option names to strings")
-	}
+func validateStartupOptionsMap(values map[string]string, initial bool) error {
 	for k, value := range values {
 		if !initialKeys[k] {
 			return fmt.Errorf("unsupported configuration option %q", k)
@@ -174,6 +165,22 @@ func importOptions(dir string, input io.Reader, initial bool) error {
 				return fmt.Errorf("invalid listen address in %s", k)
 			}
 		}
+	}
+	return nil
+}
+
+func importOptions(dir string, input io.Reader, initial bool) error {
+	const maxBytes = 1024 * 1024
+	raw, err := io.ReadAll(io.LimitReader(input, maxBytes+1))
+	if err != nil || len(raw) > maxBytes {
+		return errors.New("cannot read configuration (maximum 1 MiB)")
+	}
+	var values map[string]string
+	if err := json.Unmarshal(raw, &values); err != nil || values == nil {
+		return errors.New("expected a JSON object mapping option names to strings")
+	}
+	if err := validateStartupOptionsMap(values, initial); err != nil {
+		return err
 	}
 	if password, ok := values["UI_PASSWORD"]; ok {
 		delete(values, "UI_PASSWORD")
@@ -239,8 +246,28 @@ func configCommand(dir string, args []string) error {
 		switch args[0] {
 		case "import", "update-startup":
 			return importOptions(dir, os.Stdin, args[0] == "import")
-		case "auto-import":
-			return autoImportEnv(dir)
+		case "export":
+			_, out, err := ExportFullBackup(dir, BackupExportOptions{IncludeSecrets: true, IncludeCaches: true})
+			if err != nil {
+				return err
+			}
+			_, err = os.Stdout.Write(append(out, '\n'))
+			return err
+		case "restore":
+			raw, err := readBackupLimited(os.Stdin, maxBackupBytes)
+			if err != nil {
+				return err
+			}
+			sum, _, err := ValidateAndImportBackup(dir, raw, BackupImportOptions{})
+			if err != nil {
+				return err
+			}
+			enc, _ := json.MarshalIndent(sum, "", "  ")
+			fmt.Println(string(enc))
+			return nil
+		case "init":
+			_, err := initConfigRecord(dir, "startup", []byte("{}"))
+			return err
 		case "migration-state":
 			state, err := migrationState(dir)
 			if err == nil {
@@ -271,7 +298,7 @@ func configCommand(dir string, args []string) error {
 			return nil
 		}
 	}
-	return errors.New("usage: awg-ctl config import|update-startup|migration-state|lan-interface|ipv6|health-url")
+	return errors.New("usage: awg-ctl config init|import|update-startup|export|restore|migration-state|lan-interface|ipv6|health-url")
 }
 
 var initialKeys = optionNames(`AWG_ALLOW_HOOKS AWG_AUTO_ROUTE AWG_DEFAULT_POLICY AWG_ENABLE_IPV6 AWG_EXIT_ON_ERROR AWG_FAILOVER_FAILBACK AWG_FAILOVER_MODE AWG_FAILOVER_PROBE
@@ -300,31 +327,6 @@ func loadLegacyRecord(path, key string, validate func([]byte) error) ([]byte, er
 		}
 	}
 	return initConfigRecord(dir, key, value)
-}
-
-// autoImportEnv seeds SQLite startup options once from supported environment variables when neither
-// startup nor settings exists yet, preventing blocking upgrade waits on legacy or fresh volumes.
-func autoImportEnv(dir string) error {
-	for _, key := range []string{"startup", "settings"} {
-		if _, ok, err := readConfigRecord(dir, key); err != nil {
-			return err
-		} else if ok {
-			return nil
-		}
-	}
-	values := make(map[string]string)
-	for _, entry := range os.Environ() {
-		k, v, ok := strings.Cut(entry, "=")
-		if !ok || v == "" || !initialKeys[k] {
-			continue
-		}
-		values[k] = v
-	}
-	raw, err := json.Marshal(values)
-	if err != nil {
-		return err
-	}
-	return importOptions(dir, strings.NewReader(string(raw)), true)
 }
 
 func migrationState(dir string) (string, error) {

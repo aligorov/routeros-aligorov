@@ -61,8 +61,8 @@ detect_lan_iface() {
 if [ "$#" -gt 0 ]; then
     exec /usr/bin/awg-ctl "$@"
 fi
-# Automatically initialize SQLite startup options once (migrating any supported container env vars without blocking).
-if ! /usr/bin/awg-ctl config auto-import; then
+# Seed default startup options on a new volume. An existing SQLite record takes precedence.
+if ! /usr/bin/awg-ctl config init; then
     echo '[entrypoint] Failed to initialize SQLite startup options.' >&2
     exit 1
 fi

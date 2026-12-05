@@ -1557,6 +1557,32 @@ func (c *ROSClient) SetDiscoverer(d *DomainDiscoverer) {
 	c.mu.Unlock()
 }
 
+// ReloadDynStore reloads ros-dynamic.json from disk into memory (e.g. after full backup restore).
+func (c *ROSClient) ReloadDynStore() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	ds := c.dynStore
+	c.mu.Unlock()
+	if ds != nil {
+		ds.Reload()
+	}
+}
+
+// FlushDynStore writes any pending dynamic DNS entries to disk cleanly before backup export.
+func (c *ROSClient) FlushDynStore() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	ds := c.dynStore
+	c.mu.Unlock()
+	if ds != nil {
+		ds.Flush()
+	}
+}
+
 // syncPolicyStaticDNSWithConn keeps RouterOS /ip/dns/static type=FWD rules aligned with explicit
 // PROXY domain/full/wildcard/keyword/regexp rules so RouterOS intercepts matching subdomains natively.
 func (c *ROSClient) syncPolicyStaticDNSWithConn(conn rosConnConfig, pol *PolicyEngine) int {

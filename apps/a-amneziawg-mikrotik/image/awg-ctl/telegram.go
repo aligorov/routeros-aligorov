@@ -1427,4 +1427,49 @@ func (n *TGNotifier) SendClientConfigWithOptions(ctx context.Context, chatID str
 	return nil
 }
 
+// SendBackupDocument uploads a full configuration JSON archive to the operator's Telegram chat.
+func (n *TGNotifier) SendBackupDocument(ctx context.Context, filename string, data []byte, captionHTML string) error {
+	if n == nil || n.settings == nil {
+		return fmt.Errorf("telegram notifier unavailable")
+	}
+	st := n.settings.Get()
+	token := strings.TrimSpace(st.TGBotToken)
+	chatID := strings.TrimSpace(st.TGChatID)
+	if token == "" || chatID == "" {
+		return fmt.Errorf("укажите Bot Token и Chat ID в Настройки → Telegram")
+	}
+	if strings.TrimSpace(filename) == "" {
+		filename = "amneziawg-backup.json"
+	}
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+	}
+	threadID := st.TGThreadID
+	if st.TGAlertThreadID > 0 {
+		threadID = st.TGAlertThreadID
+	}
+	if len(captionHTML) > 1000 {
+		captionHTML = truncateUTF8(stripHTMLTags(captionHTML), 1000)
+	}
+	fields := map[string]string{
+		"chat_id":    chatID,
+		"caption":    captionHTML,
+		"parse_mode": "HTML",
+	}
+	if threadID > 0 {
+		fields["message_thread_id"] = strconv.Itoa(threadID)
+	}
+	ctDoc, bodyDoc, err := buildTGMultipart(fields, "document", filename, data)
+	if err != nil {
+		return err
+	}
+	if err := n.callMethodWithRetry(ctx, st, chatID, "sendDocument", ctDoc, bodyDoc, threadID); err != nil {
+		return err
+	}
+	n.recordResult(nil)
+	return nil
+}
+
 type netDialFunc = func(ctx context.Context, network, addr string) (net.Conn, error)

@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const AppVersion = "1.7.11"
+const AppVersion = "1.7.12"
 
 const (
 	ROSModeGateway     = "gateway"
@@ -803,6 +803,25 @@ func (s *SettingsStore) saveLocked(next AppSettings) (AppSettings, error) {
 		return s.val, err
 	}
 	s.val = next
+	return s.val, nil
+}
+
+// ReloadFromDB refreshes cached in-memory settings from the SQLite "settings" record.
+func (s *SettingsStore) ReloadFromDB() (AppSettings, error) {
+	b, exists, err := readConfigRecord(s.dir, "settings")
+	if err != nil {
+		return s.Get(), err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !exists || len(b) == 0 {
+		return s.val, nil
+	}
+	next := defaultSettings()
+	if err := json.Unmarshal(b, &next); err != nil {
+		return s.val, err
+	}
+	s.val = normalizeSettings(next, defaultSettings())
 	return s.val, nil
 }
 
