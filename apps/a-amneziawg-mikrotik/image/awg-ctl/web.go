@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -1907,6 +1908,8 @@ func (w *WebServer) handleROSProvision(rw http.ResponseWriter, r *http.Request) 
 	writeJSON(rw, http.StatusOK, res)
 }
 
+const rosDynamicRouteLifetimeError = "время жизни DNS-маршрута должно быть от 1m до 30d"
+
 func (w *WebServer) handleROSMode(rw http.ResponseWriter, r *http.Request) {
 	if w.ros == nil || w.settings == nil {
 		writeJSON(rw, http.StatusServiceUnavailable, map[string]string{"error": "ros client unavailable"})
@@ -1922,10 +1925,31 @@ func (w *WebServer) handleROSMode(rw http.ResponseWriter, r *http.Request) {
 		ROSBGPRemoteAS       *uint32 `json:"ros_bgp_remote_as,omitempty"`
 		ROSBGPPeerIP         *string `json:"ros_bgp_peer_ip,omitempty"`
 		ROSBGPRouteTable     *string `json:"ros_bgp_route_table,omitempty"`
+
+		ROSDynamicRouteLifetime *string `json:"ros_dynamic_route_lifetime,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil {
 		writeJSON(rw, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
+	}
+	if body.ROSDynamicRouteLifetime != nil {
+		lifetime, ok := parseROSDynamicRouteLifetime(*body.ROSDynamicRouteLifetime)
+		if !ok {
+			writeJSON(rw, http.StatusBadRequest, map[string]string{"error": rosDynamicRouteLifetimeError})
+			return
+		}
+		if body.ROSMode == "" && body.ROSUseBinaryAPI == nil && body.ROSDynamicTimeout == nil &&
+			body.ROSSyncPolicyCIDRs == nil && body.ROSStaticPrefixLimit == nil && body.ROSBGPLocalAS == nil &&
+			body.ROSBGPRemoteAS == nil && body.ROSBGPPeerIP == nil && body.ROSBGPRouteTable == nil {
+			next, err := w.settings.SetDynamicRouteLifetime(lifetime)
+			if err != nil {
+				writeJSON(rw, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			w.ros.SetDynamicRouteLifetime(next.ROSDynamicRouteLifetime)
+			writeJSON(rw, http.StatusOK, map[string]any{"ok": true, "persisted": true, "settings": w.settings.View()})
+			return
+		}
 	}
 	cur := w.settings.Get()
 	cur.ROSMode = normalizeROSMode(body.ROSMode)
@@ -1934,6 +1958,9 @@ func (w *WebServer) handleROSMode(rw http.ResponseWriter, r *http.Request) {
 	}
 	if body.ROSDynamicTimeout != nil {
 		cur.ROSDynamicTimeout = *body.ROSDynamicTimeout
+	}
+	if body.ROSDynamicRouteLifetime != nil {
+		cur.ROSDynamicRouteLifetime = *body.ROSDynamicRouteLifetime
 	}
 	if body.ROSSyncPolicyCIDRs != nil {
 		cur.ROSSyncPolicyCIDRs = *body.ROSSyncPolicyCIDRs
@@ -1975,7 +2002,7 @@ func (w *WebServer) handleROSMode(rw http.ResponseWriter, r *http.Request) {
 		"apply_error": applyError,
 		"settings":    w.settings.View(),
 		"ros":         st,
-		"cli_script":  BuildROSSchemaCLIScript(next, st.GatewayIP, next.ROSBGPPeerIP),
+		"cli_script":  BuildROSSchemaCLIScript(next, st.GatewayIP, next.ROSBGPPeerIP, w.ros.bgpImportRule(next.ROSBGPLocalAS)),
 	})
 }
 
@@ -2045,10 +2072,26 @@ func (w *WebServer) handleSaveSettings(rw http.ResponseWriter, r *http.Request) 
 		writeJSON(rw, http.StatusBadRequest, map[string]any{"error": "ros_address_list_sync must be rsc, paused or api"})
 		return
 	}
+	if upd.ROSDynamicRouteLifetime != "" {
+		if _, ok := parseROSDynamicRouteLifetime(upd.ROSDynamicRouteLifetime); !ok {
+			writeJSON(rw, http.StatusBadRequest, map[string]string{"error": rosDynamicRouteLifetimeError})
+			return
+		}
+	}
 	prev := w.settings.Get()
 	next, err := w.settings.Update(upd)
 	if err != nil {
 		writeJSON(rw, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	prevWithLifetime := prev
+	prevWithLifetime.ROSDynamicRouteLifetime = next.ROSDynamicRouteLifetime
+	if prev.ROSDynamicRouteLifetime != next.ROSDynamicRouteLifetime && reflect.DeepEqual(prevWithLifetime, next) {
+		if w.ros != nil {
+			w.ros.SetDynamicRouteLifetime(next.ROSDynamicRouteLifetime)
+		}
+		writeJSON(rw, http.StatusOK, map[string]any{"ok": true, "settings": w.settings.View()})
 		return
 	}
 

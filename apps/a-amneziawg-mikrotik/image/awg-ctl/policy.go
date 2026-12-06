@@ -78,12 +78,13 @@ type MatchResult struct {
 }
 
 type learnedEntry struct {
-	Action    PolicyAction
-	TargetTun string // optional explicit tunnel iface (for PROXY:<iface>)
-	Rule      string
-	Domain    string
-	Target    string // resolved route spec e.g. "dev:awg0" or "via:"+gw
-	ExpiresAt time.Time
+	Action        PolicyAction
+	TargetTun     string // optional explicit tunnel iface (for PROXY:<iface>)
+	Rule          string
+	Domain        string
+	Target        string // resolved route spec e.g. "dev:awg0" or "via:"+gw
+	ExpiresAt     time.Time
+	RouterOSLease bool
 }
 
 const maxRecentDNSEntries = 1024
@@ -699,15 +700,41 @@ func (p *PolicyEngine) recordDNSRoutes(ctx context.Context, domain string, actio
 	if action == ActionDrop || matchedRule == "default" || len(addresses) == 0 {
 		return nil
 	}
+	updates := make(map[netip.Addr]learnedEntry, len(addresses))
+	for _, item := range addresses {
+		updates[item.Addr] = learnedEntry{Action: action, TargetTun: targetTun, Rule: matchedRule, Domain: domain, ExpiresAt: item.ExpiresAt}
+	}
+	return p.installLearnedRoutes(ctx, updates)
+}
+
+func (p *PolicyEngine) installRouterOSDNSRoutes(ctx context.Context, entries map[netip.Addr]DynEntry, lifetime time.Duration) error {
+	now := time.Now()
+	updates := make(map[netip.Addr]learnedEntry, len(entries))
+	for addr, entry := range entries {
+		action, rule, target := p.MatchDomainTarget(entry.Domain)
+		if action != ActionProxy || rule == "default" || rule != entry.Rule {
+			continue
+		}
+		expiresAt := entry.ExpiresAt
+		if !entry.DNSExpiresAt.IsZero() {
+			// This lease covers the interval between installing local policy and
+			// receiving publication confirmation. Confirmation replaces it.
+			expiresAt = now.Add(lifetime + rosAddrListRSCReplyWait)
+		}
+		updates[addr] = learnedEntry{Action: action, TargetTun: target, Rule: rule, Domain: entry.Domain, ExpiresAt: expiresAt, RouterOSLease: true}
+	}
+	return p.installLearnedRoutes(ctx, updates)
+}
+
+func (p *PolicyEngine) installLearnedRoutes(ctx context.Context, updates map[netip.Addr]learnedEntry) error {
 	now := time.Now()
 	p.mu.Lock()
 	changed := p.pruneLearnedLocked(now)
 	if p.learned == nil {
 		p.learned = make(map[netip.Addr]learnedEntry)
 	}
-	for _, item := range addresses {
-		addr := item.Addr
-		if !isDNSPolicyAddress(addr) || !item.ExpiresAt.After(now) {
+	for addr, entry := range updates {
+		if !isDNSPolicyAddress(addr) || !entry.ExpiresAt.After(now) {
 			continue
 		}
 		if _, _, isStatic := p.matchStaticIPLocked(addr); isStatic {
@@ -715,7 +742,10 @@ func (p *PolicyEngine) recordDNSRoutes(ctx context.Context, domain string, actio
 		}
 		current, exists := p.learned[addr]
 		// A live explicit PROXY route takes precedence for a shared destination.
-		if exists && current.Domain != domain && current.Action == ActionProxy && action == ActionDirect {
+		if exists && current.Domain != entry.Domain && current.Action == ActionProxy && entry.Action == ActionDirect {
+			continue
+		}
+		if exists && current.RouterOSLease && !entry.RouterOSLease && current.Action == entry.Action && current.TargetTun == entry.TargetTun {
 			continue
 		}
 		if !exists {
@@ -725,8 +755,8 @@ func (p *PolicyEngine) recordDNSRoutes(ctx context.Context, domain string, actio
 			}
 			p.learnedOrder = append(p.learnedOrder, addr)
 		}
-		p.learned[addr] = learnedEntry{Action: action, TargetTun: targetTun, Rule: matchedRule, Domain: domain, ExpiresAt: item.ExpiresAt}
-		changed = changed || !exists || current.Action != action || current.TargetTun != targetTun
+		p.learned[addr] = entry
+		changed = changed || !exists || current.Action != entry.Action || current.TargetTun != entry.TargetTun
 	}
 	if changed || (p.lastApplyErr != "" && p.dnsAppliedRevision == p.dnsRouteRevision) {
 		p.dnsRouteRevision++

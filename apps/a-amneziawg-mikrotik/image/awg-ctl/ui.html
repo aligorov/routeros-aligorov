@@ -614,7 +614,6 @@
       <div id="rosSetAddrListBox" class="grid" style="margin-bottom:12px">
         <div><label class="mut">ROS_ADDRESS_LIST</label><input id="setRosAL" placeholder="AmneziaWGRoS"></div>
         <div><label class="mut">ROS_ROUTE_TABLE (mangle / route)</label><input id="setRosTable" placeholder="AmneziaWGRoS"></div>
-        <div><label class="mut">Таймаут DNS-IP в RAM ROS (без износа flash)</label><input id="setRosDynTimeout" placeholder="12:00:00"></div>
         <div><label class="mut">Лимит статических PROXY CIDR</label><input id="setRosPrefixLimit" type="number" min="10" max="100000" placeholder="2500"></div>
         <div><label class="mut" for="setRosAddressListSync">Синхронизация address-list</label><select id="setRosAddressListSync">
           <option value="rsc">Импорт RSC (раз в 5 минут)</option>
@@ -628,6 +627,16 @@
         <div><label class="mut">BGP Remote ASN (RouterOS)</label><input id="setRosBGPRemoteAS" type="number" min="1" placeholder="65510"></div>
         <div><label class="mut">BGP Peer IP RouterOS (пусто = из ROS_URL)</label><input id="setRosBGPPeerIP" placeholder="auto"></div>
         <div><label class="mut">BGP Routing Table на ROS</label><input id="setRosBGPRouteTable" placeholder="main"></div>
+      </div>
+
+      <div id="rosSetDynamicRouteLifetimeBox" class="row hide" style="margin-bottom:12px;flex-wrap:wrap">
+        <div>
+          <label class="mut" for="setRosDynamicRouteLifetime">Время жизни DNS-маршрута</label>
+          <input id="setRosDynamicRouteLifetime" placeholder="00:30:00" aria-describedby="rosDynamicRouteLifetimeHint">
+          <div class="mut" id="rosDynamicRouteLifetimeHint">От 1m до 30d. Отсчёт начинается после установки записи в address-list или отправки BGP-анонса.</div>
+        </div>
+        <button onclick="saveROSDynamicRouteLifetime(this)">Сохранить срок</button>
+        <span class="mut" id="rosDynamicRouteLifetimeMsg" role="status"></span>
       </div>
 
       <div id="rosSetManualBox" class="grid hide" style="margin-bottom:12px">
@@ -1620,7 +1629,8 @@ async function refresh(manual = false, btn = null) {
         (ros.bgp_peer ? ` · peer ${ros.bgp_peer}` : '') +
         ` · анонсировано маршрутов: ${ros.bgp_routes || 0} (статика: ${ros.static_cidrs_synced || 0}${extraStr}, DNS: ${ros.dynamic_ips_synced || 0})` +
         ` · next-hop: ${ros.bgp_next_hop || ros.gateway_ip || '—'}` +
-        (ros.bgp_last_error ? ` · ОШИБКА: ${ros.bgp_last_error}` : '');
+        (ros.bgp_last_error ? ` · ОШИБКА: ${ros.bgp_last_error}` : '') +
+        (ros.bgp_comment_error ? ` · Комментарии маршрутов: ${ros.bgp_comment_error}` : '');
     } else {
       rosText = ros.enabled
         ? `${rHead} · шлюз контейнера: ${ros.gateway_ip || '—'} · маршрутов: ${ros.routes_synced} · доменов: ${ros.domains_synced}${ros.last_error ? ' · ОШИБКА: ' + ros.last_error : ''}`
@@ -1631,7 +1641,7 @@ async function refresh(manual = false, btn = null) {
     const rosSetInfo = document.getElementById('rosSetInfo');
     if (rosSetInfo) {
       rosSetInfo.textContent = rosText + (ros.next_retry_at ? ` · повтор: ${ros.next_retry_at}` : '');
-      rosSetInfo.style.color = (ros.last_error || ros.bgp_last_error || ros.container_ip_sync_error) ? 'var(--warn)' : '';
+      rosSetInfo.style.color = (ros.last_error || ros.bgp_last_error || ros.bgp_comment_error || ros.container_ip_sync_error) ? 'var(--warn)' : '';
     }
 
     // 1. Interfaces cards
@@ -2730,7 +2740,7 @@ async function loadSettings() {
     document.getElementById('setRosAPIPort').value = s.ros_api_port || 8728;
     document.getElementById('setRosUseBinAPI').checked = s.ros_use_binary_api !== false;
     document.getElementById('setRosAPITLS').checked = !!s.ros_api_tls;
-    document.getElementById('setRosDynTimeout').value = s.ros_dynamic_timeout || '12:00:00';
+    document.getElementById('setRosDynamicRouteLifetime').value = s.ros_dynamic_route_lifetime || '00:30:00';
     document.getElementById('setRosPrefixLimit').value = s.ros_static_prefix_limit || 2500;
     document.getElementById('setRosSyncPolicyCIDRs').checked = s.ros_sync_policy_cidrs !== false;
     document.getElementById('setRosAddressListSync').value = s.ros_address_list_sync || 'rsc';
@@ -2993,7 +3003,7 @@ async function saveSettings(btn) {
         ros_use_binary_api: document.getElementById('setRosUseBinAPI').checked,
         ros_api_port: parseInt(document.getElementById('setRosAPIPort').value || '8728', 10) || 8728,
         ros_api_tls: document.getElementById('setRosAPITLS').checked,
-        ros_dynamic_timeout: document.getElementById('setRosDynTimeout').value.trim() || '12:00:00',
+        ros_dynamic_route_lifetime: document.getElementById('setRosDynamicRouteLifetime').value.trim(),
         ros_sync_policy_cidrs: document.getElementById('setRosSyncPolicyCIDRs').checked,
         ros_address_list_sync: document.getElementById('setRosAddressListSync').value,
         ros_static_prefix_limit: parseInt(document.getElementById('setRosPrefixLimit').value || '2500', 10) || 2500,
@@ -3120,6 +3130,7 @@ function onSettingsROSModeChange() {
   const mode = document.getElementById('setRosMode').value;
   document.getElementById('rosSetAddrListBox').classList.toggle('hide', mode === 'bgp' || mode === 'gateway');
   document.getElementById('rosSetBGPBox').classList.toggle('hide', mode !== 'bgp');
+  document.getElementById('rosSetDynamicRouteLifetimeBox').classList.toggle('hide', mode !== 'address_list' && mode !== 'bgp');
   document.getElementById('rosSetManualBox').classList.toggle('hide', mode !== 'manual');
   document.getElementById('lblRosSyncPolicyCIDRs').classList.toggle('hide', mode !== 'address_list' && mode !== 'bgp');
   document.getElementById('lblRosSyncRoutes').classList.toggle('hide', mode !== 'manual');
@@ -3130,6 +3141,24 @@ function onSettingsROSModeChange() {
     else if (mode === 'bgp') dTxt.textContent = 'Перехватывать domain/wildcard на RouterOS (/ip/dns/static FWD → DNS контейнера)';
     else dTxt.textContent = 'Синхронизировать домены domains.txt';
   }
+}
+
+async function saveROSDynamicRouteLifetime(btn) {
+  const input = document.getElementById('setRosDynamicRouteLifetime');
+  const msg = document.getElementById('rosDynamicRouteLifetimeMsg');
+  msg.textContent = 'Сохранение…';
+  await withBusy(btn, async () => {
+    try {
+      const r = await api('/api/ros/mode', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ ros_dynamic_route_lifetime: input.value.trim() }),
+      });
+      input.value = r.settings.ros_dynamic_route_lifetime;
+      msg.textContent = 'Срок сохранён';
+    } catch (e) {
+      msg.textContent = 'Ошибка: ' + e.message;
+    }
+  });
 }
 
 async function switchROSModeQuick(mode) {
@@ -3301,10 +3330,11 @@ async function syncROS(btn, msgId = 'domMsg') {
       } else if (ros.mode === 'bgp') {
         txt = `BGP ${ros.bgp_state || '—'} · отправлено ${ros.bgp_routes || 0} из ${ros.bgp_desired_routes || 0}${exStr}`;
         if (ros.bgp_path_error) txt += ` · маршруты отозваны: ${ros.bgp_path_error}`;
+        if (ros.bgp_comment_error) txt += ` · комментарии: ${ros.bgp_comment_error}`;
       } else if (r.ros) {
         txt = `Синхронизировано (маршрутов: ${ros.routes_synced}, доменов: ${ros.domains_synced})`;
       }
-      const pending = rscPending || ros.bgp_pending || ros.bgp_path_error || ros.container_ip_sync_error || ros.routing_mode_pending;
+      const pending = rscPending || ros.bgp_pending || ros.bgp_path_error || ros.bgp_comment_error || ros.container_ip_sync_error || ros.routing_mode_pending;
       if (ros.container_ip_sync_error) txt += ` · ${ros.container_ip_sync_error}`;
       if (msg) { msg.style.color = pending ? 'var(--warn)' : 'var(--ok)'; msg.textContent = txt; }
       toast(pending ? txt : 'RouterOS синхронизирован', pending ? 'warn' : 'ok');

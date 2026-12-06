@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -26,6 +27,8 @@ const (
 	rosAddrListRSCLimit     = 32
 	rosAddrListRSCMaxBytes  = 48 << 10
 	rosAddrListRSCMarker    = "AWG address-list import complete"
+	rosAddrListRSCLease     = "AWG address-list lease "
+	rosAddrListRSCFailure   = "AWG address-list import failed: "
 	rosAddrListRSCReplyWait = 25 * time.Second
 	rosAddrListRSCReadWait  = 25 * time.Second
 )
@@ -93,7 +96,7 @@ type addressListRSCChange struct {
 	want addrListDesired
 }
 
-func planAddressListRSC(list string, plan addrListPlan, existing []addrListRow, now time.Time, store *DynIPStore) (addrListSyncResult, []addressListRSCChange, error) {
+func planAddressListRSC(list string, plan addrListPlan, existing []addrListRow, now time.Time, acknowledge func(addrListDesired, time.Time)) (addrListSyncResult, []addressListRSCChange, error) {
 	result := addrListSyncResult{
 		staticExcluded: plan.excludedCount, staticDeduped: plan.dedupedCount,
 		droppedByLimit: plan.droppedByLimit, skippedRules: plan.skippedRules,
@@ -148,7 +151,7 @@ func planAddressListRSC(list string, plan addrListPlan, existing []addrListRow, 
 	for _, key := range keys {
 		want := plan.desired[key]
 		row, have := managed[key]
-		if want.IsDyn {
+		if want.IsDyn && !want.Pending {
 			want.TTL = want.ExpiresAt.Sub(now)
 			if want.TTL <= 0 {
 				continue
@@ -160,25 +163,39 @@ func planAddressListRSC(list string, plan addrListPlan, existing []addrListRow, 
 				result.disabledConflicts++
 			case !want.IsDyn:
 				result.staticManualCovered++
-			default:
+			case !want.Pending && acknowledge != nil:
 				expiry := want.ExpiresAt
 				if m.Dynamic {
 					ttl, _ := parseROSDuration(m.Timeout)
 					expiry = earlierDNSExpiry(expiry, now.Add(ttl))
 				}
-				acknowledgeRSCLease(store, want, expiry)
+				acknowledge(want, expiry)
 			}
 			continue
 		}
-		if have && !row.Disabled && row.Comment == want.Comment && !shouldRefreshTimeout(row.Timeout, want.TTL, row.Dynamic) {
-			if want.IsDyn {
-				result.dynSynced++
-				ttl, _ := parseROSDuration(row.Timeout)
-				acknowledgeRSCLease(store, want, earlierDNSExpiry(want.ExpiresAt, now.Add(ttl)))
-			} else {
-				result.staticSynced++
+		if have && !row.Disabled && row.Comment == want.Comment {
+			if want.Pending && row.Dynamic {
+				// An unconfirmed earlier import can already have written this row.
+				if ttl, ok := parseROSDuration(row.Timeout); ok {
+					if acknowledge != nil {
+						acknowledge(want, now.Add(min(ttl, want.LeaseDuration)))
+					}
+					result.dynSynced++
+					continue
+				}
 			}
-			continue
+			if !want.Pending && !shouldRefreshTimeout(row.Timeout, want.TTL, row.Dynamic) {
+				if want.IsDyn {
+					result.dynSynced++
+					if acknowledge != nil {
+						ttl, _ := parseROSDuration(row.Timeout)
+						acknowledge(want, earlierDNSExpiry(want.ExpiresAt, now.Add(ttl)))
+					}
+				} else {
+					result.staticSynced++
+				}
+				continue
+			}
 		}
 		change := addressListRSCChange{row: row, want: want}
 		if want.IsDyn {
@@ -187,16 +204,20 @@ func planAddressListRSC(list string, plan addrListPlan, existing []addrListRow, 
 			static = append(static, change)
 		}
 	}
-	changes := append(obsolete, static...)
-	changes = append(changes, dynamic...)
+	changes := append(obsolete, dynamic...)
+	changes = append(changes, static...)
 	return result, append(changes, duplicates...), nil
 }
 
-func acknowledgeRSCLease(store *DynIPStore, want addrListDesired, expiry time.Time) {
-	if store != nil {
-		if addr, err := netip.ParseAddr(want.Key); err == nil && expiry.After(time.Now()) {
-			store.acknowledge(addr, expiry)
-		}
+func (c *ROSClient) acknowledgeRSCLease(ctx context.Context, want addrListDesired, expiry time.Time) {
+	addr, err := netip.ParseAddr(want.Key)
+	if err != nil || !expiry.After(time.Now()) {
+		return
+	}
+	if want.Pending {
+		c.confirmDynamicRoute(ctx, addr, want.Generation, expiry)
+	} else if c.dynStore != nil {
+		c.dynStore.acknowledge(addr, expiry)
 	}
 }
 
@@ -259,7 +280,12 @@ func buildAddressListRSC(list string, changes []addressListRSCChange, now time.T
 			line.WriteString("/ip/firewall/address-list/remove $row")
 		} else {
 			timeout := quoteRSC(want.Timeout)
-			if want.IsDyn {
+			switch {
+			case want.Pending:
+				cutoff := earlierDNSExpiry(want.DNSExpiresAt, want.ExpiresAt).Add(-2 * time.Second)
+				fmt.Fprintf(&line, ":if ([:timestamp] < [:totime \"%dns\"]) do={ ", cutoff.UnixNano())
+				timeout = quoteRSC(formatROSLease(want.LeaseDuration))
+			case want.IsDyn:
 				// The two second allowance matches the minimum clock in the guard.
 				fmt.Fprintf(&line, ":local ttl ([:totime \"%ds\"] - [:timestamp]); :if ($ttl >= 1s) do={ ", want.ExpiresAt.Unix()-2)
 				timeout = "$ttl"
@@ -269,6 +295,9 @@ func buildAddressListRSC(list string, changes []addressListRSCChange, now time.T
 				line.WriteString(":onerror err in={ ")
 			}
 			line.WriteString(cmd + " comment=" + quoteRSC(want.Comment) + " timeout=" + timeout + " disabled=no")
+			if want.Pending {
+				fmt.Fprintf(&line, "; :put (%s . [:tonsec ([:timestamp] + [:totime %s])])", quoteRSC(rosAddrListRSCLease+strconv.Itoa(i)+" "), timeout)
+			}
 			if isAdd {
 				line.WriteString(" } do={ :if (!($err~\"^failure: already have such entry\")) do={ :error $err } }")
 			}
@@ -315,7 +344,9 @@ func (c *ROSClient) syncAddressListRSC(ctx context.Context, conn rosConnConfig, 
 		return result, fmt.Errorf("read address-list via %s: %w", transport, err)
 	}
 	now := time.Now()
-	result, changes, err := planAddressListRSC(list, plan, existing, now, c.dynStore)
+	result, changes, err := planAddressListRSC(list, plan, existing, now, func(want addrListDesired, expiry time.Time) {
+		c.acknowledgeRSCLease(ctx, want, expiry)
+	})
 	result.transport = transport
 	if err != nil {
 		return result, err
@@ -333,9 +364,15 @@ func (c *ROSClient) syncAddressListRSC(ctx context.Context, conn rosConnConfig, 
 	c.mu.Lock()
 	c.status.AddressListPending = len(changes)
 	c.mu.Unlock()
+	pending := len(changes)
+	if pending == 0 {
+		return result, nil
+	}
+	changes = c.prepareAddressListChanges(ctx, changes)
 	if len(changes) == 0 {
 		return result, nil
 	}
+	now = time.Now()
 	script, count := buildAddressListRSC(list, changes, now)
 	if count == 0 {
 		return result, errors.New("address-list RSC entry exceeds the batch size limit")
@@ -354,13 +391,26 @@ func (c *ROSClient) syncAddressListRSC(ctx context.Context, conn rosConnConfig, 
 	c.status.AddressListNext = state.Next.UTC().Format(time.RFC3339)
 	c.mu.Unlock()
 	if c.logger != nil {
-		c.logger.Logf("ROS address-list RSC %s: starting %d operations (%d pending)", file, count, len(changes))
+		c.logger.Logf("ROS address-list RSC %s: starting %d operations (%d pending)", file, count, pending)
 	}
 	if err := c.uploadRSCFile(ctx, conn, transport, file, script); err != nil {
 		return result, fmt.Errorf("upload address-list RSC: %w", err)
 	}
-	if err := c.runRSCFile(ctx, conn, transport, file); err != nil {
-		return result, fmt.Errorf("address-list RSC import unconfirmed: %w", err)
+	receipts, runErr := c.runRSCFile(ctx, conn, transport, file)
+	receivedAt := time.Now()
+	for i, expiry := range receipts {
+		if i >= count {
+			continue
+		}
+		want := changes[i].want
+		if !want.Pending || expiry.Add(-want.LeaseDuration).Before(now.Add(-2*time.Second)) {
+			continue
+		}
+		// A fast router clock must not make our local lease outlive the timeout.
+		c.acknowledgeRSCLease(ctx, want, earlierDNSExpiry(expiry, receivedAt.Add(want.LeaseDuration)))
+	}
+	if runErr != nil {
+		return result, fmt.Errorf("address-list RSC import unconfirmed: %w", runErr)
 	}
 	c.rscBlockedUntil = time.Time{}
 	if c.logger != nil {
@@ -387,9 +437,9 @@ func (c *ROSClient) uploadRSCFile(ctx context.Context, conn rosConnConfig, trans
 	return err
 }
 
-func (c *ROSClient) runRSCFile(ctx context.Context, conn rosConnConfig, transport, file string) (runErr error) {
+func (c *ROSClient) runRSCFile(ctx context.Context, conn rosConnConfig, transport, file string) (_ map[int]time.Time, runErr error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { recordROSRequest(ctx, transport+" RSC import", true, runErr == nil) }()
 	// The API can acknowledge /execute even when the script reports an error.
@@ -398,15 +448,16 @@ func (c *ROSClient) runRSCFile(ctx context.Context, conn rosConnConfig, transpor
 	defer cancel()
 	// An explicit marker separates a completed import from a command accepted by
 	// the transport or a script that stopped after applying only some lines.
-	script := ":onerror err in={ /import file-name=" + quoteRSC(file) + " } do={ :error $err }; :put " + quoteRSC(rosAddrListRSCMarker)
+	script := ":onerror err in={ /import file-name=" + quoteRSC(file) + "; :put " + quoteRSC(rosAddrListRSCMarker) +
+		" } do={ :put (" + quoteRSC(rosAddrListRSCFailure) + " . $err) }"
 	var output string
 	if transport == "binapi" {
 		rows, err := c.binSync.execWithReplyTimeout(requestCtx, conn.binCfg, rosAddrListRSCReplyWait, "/execute", "=script="+script, "=as-string=")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		for _, row := range rows {
-			output += row["ret"]
+			output += row["ret"] + "\n"
 		}
 	} else {
 		client := *conn.client
@@ -414,22 +465,52 @@ func (c *ROSClient) runRSCFile(ctx context.Context, conn rosConnConfig, transpor
 		conn.client = &client
 		raw, _, err := c.doWithConnContext(requestCtx, conn, http.MethodPost, "/execute", map[string]string{"script": script, "as-string": ""})
 		if err != nil {
-			return err
+			return nil, err
 		}
 		var reply struct {
 			Ret string `json:"ret"`
 		}
 		if err := json.Unmarshal(raw, &reply); err != nil {
-			return fmt.Errorf("decode RouterOS script result: %w", err)
+			return nil, fmt.Errorf("decode RouterOS script result: %w", err)
 		}
 		output = reply.Ret
 	}
+	return parseAddressListRSCOutput(output)
+}
+
+func parseAddressListRSCOutput(output string) (map[int]time.Time, error) {
+	receipts := make(map[int]time.Time)
+	complete := false
+	var failure string
 	for _, line := range strings.Split(output, "\n") {
-		if strings.TrimSpace(line) == rosAddrListRSCMarker {
-			return nil
+		line = strings.TrimSpace(line)
+		if line == rosAddrListRSCMarker {
+			complete = true
+		}
+		if message, ok := strings.CutPrefix(line, rosAddrListRSCFailure); ok {
+			failure = message
+		}
+		rest, ok := strings.CutPrefix(line, rosAddrListRSCLease)
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(rest)
+		if len(fields) != 2 {
+			continue
+		}
+		i, indexErr := strconv.Atoi(fields[0])
+		ns, stampErr := strconv.ParseInt(fields[1], 10, 64)
+		if indexErr == nil && i >= 0 && i < rosAddrListRSCLimit && stampErr == nil && ns > 0 {
+			receipts[i] = time.Unix(0, ns)
 		}
 	}
-	return fmt.Errorf("RouterOS did not acknowledge the end of import (%q)", truncateUTF8(strings.TrimSpace(output), 200))
+	if failure != "" {
+		return receipts, fmt.Errorf("RouterOS import failed: %s", truncateUTF8(failure, 200))
+	}
+	if complete {
+		return receipts, nil
+	}
+	return receipts, fmt.Errorf("RouterOS did not acknowledge the end of import (%q)", truncateUTF8(strings.TrimSpace(output), 200))
 }
 
 func (c *ROSClient) removeRSCFile(ctx context.Context, conn rosConnConfig, transport, file string) error {

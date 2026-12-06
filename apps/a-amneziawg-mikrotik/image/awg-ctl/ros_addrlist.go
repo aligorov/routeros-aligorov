@@ -33,6 +33,8 @@ type DynEntry struct {
 	Rule      string    `json:"rule"`
 	ExpiresAt time.Time `json:"expires_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+	// While DNSExpiresAt is set, ExpiresAt bounds the time this entry can wait for publication.
+	DNSExpiresAt time.Time `json:"dns_expires_at,omitzero"`
 }
 
 // DynIPStore persists dynamic DNS-learned IPv4 -> domain/rule entries for
@@ -287,8 +289,12 @@ func (s *DynIPStore) scheduleExpiryLocked() {
 		return
 	}
 	var next time.Time
+	now := time.Now()
 	for _, entry := range s.entries {
 		next = earlierDNSExpiry(next, entry.ExpiresAt)
+		if entry.DNSExpiresAt.After(now) {
+			next = earlierDNSExpiry(next, entry.DNSExpiresAt)
+		}
 	}
 	if !next.IsZero() {
 		s.expiryTimer = time.AfterFunc(time.Until(next), s.expireObservations)
@@ -316,7 +322,7 @@ func (s *DynIPStore) expireObservations() {
 	s.scheduleExpiryLocked()
 	onExpiry := s.onExpiry
 	s.mu.Unlock()
-	if pruned && onExpiry != nil {
+	if onExpiry != nil {
 		onExpiry()
 	}
 }
@@ -412,6 +418,7 @@ func (s *DynIPStore) Revalidate(fn func(domain string, ip netip.Addr) (keep bool
 			}
 			if newRule != "" && newRule != v.Rule {
 				v.Rule = newRule
+				v.UpdatedAt = now
 				s.entries[k] = v
 				delete(s.appliedUntil, k)
 				changed = true
@@ -420,6 +427,7 @@ func (s *DynIPStore) Revalidate(fn func(domain string, ip netip.Addr) (keep bool
 	}
 	if changed {
 		s.scheduleSaveLocked()
+		s.scheduleExpiryLocked()
 	}
 	return removed
 }
@@ -479,14 +487,18 @@ func formatCommentRule(rule string) string {
 	return r
 }
 
-func formatDynComment(domain, rule string) string {
+func formatDynComment(domain, rule string, labels ...string) string {
 	d := normalizeDomain(domain)
 	d = strings.ReplaceAll(d, "\r", "")
 	d = strings.ReplaceAll(d, "\n", "")
 	if len(d) > 64 {
 		d = d[:64]
 	}
-	return rosDynCommentPrefix + d + " | rule=" + formatCommentRule(rule)
+	base := rosDynCommentPrefix + d + " | rule=" + formatCommentRule(rule)
+	if len(labels) == 0 {
+		return base
+	}
+	return appendROSRuleComment(base, rule, labels[0])
 }
 
 // normalizeAddrListKey converts prefixes to RouterOS canonical form:
@@ -852,12 +864,16 @@ func formatROSLease(ttl time.Duration) string {
 }
 
 type addrListDesired struct {
-	Key       string
-	Comment   string
-	Timeout   string
-	TTL       time.Duration
-	IsDyn     bool
-	ExpiresAt time.Time
+	Pending       bool
+	DNSExpiresAt  time.Time
+	LeaseDuration time.Duration
+	Generation    time.Time
+	Key           string
+	Comment       string
+	Timeout       string
+	TTL           time.Duration
+	IsDyn         bool
+	ExpiresAt     time.Time
 }
 
 type addrListPlan struct {
@@ -868,6 +884,16 @@ type addrListPlan struct {
 	dedupedCount   int
 	droppedByLimit int
 	skippedRules   []string
+}
+
+func (want addrListDesired) lifetimeForWrite(now time.Time) time.Duration {
+	if want.Pending {
+		if want.DNSExpiresAt.After(now) && want.ExpiresAt.After(now) {
+			return want.LeaseDuration
+		}
+		return 0
+	}
+	return want.ExpiresAt.Sub(now)
 }
 
 type addrListSyncResult struct {
@@ -891,6 +917,7 @@ func (c *ROSClient) buildDesiredAddressList(conn rosConnConfig, mgr *TunnelManag
 	pol := c.policy
 	dynStore := c.dynStore
 	c.mu.Unlock()
+	comments := rosProxyRuleComments(pol.RulesSnapshot())
 
 	var exclude []netip.Addr
 	if pol != nil {
@@ -909,9 +936,10 @@ func (c *ROSClient) buildDesiredAddressList(conn rosConnConfig, mgr *TunnelManag
 			if _, exists := planOut.desired[key]; exists {
 				continue
 			}
+			rule := plan.PrefixRules[pfx]
 			planOut.desired[key] = addrListDesired{
 				Key:     key,
-				Comment: rosStaticComment + " | rule=" + formatCommentRule(plan.PrefixRules[pfx]),
+				Comment: appendROSRuleComment(rosStaticComment+" | rule="+formatCommentRule(rule), rule, comments[rule]),
 				Timeout: rosStaticAddrTimeout,
 				TTL:     staticTTL,
 			}
@@ -936,13 +964,25 @@ func (c *ROSClient) buildDesiredAddressList(conn rosConnConfig, mgr *TunnelManag
 			if remaining <= 0 {
 				continue
 			}
+			pending := !entry.DNSExpiresAt.IsZero()
+			leaseDuration := conn.dynamicLifetime
+			if leaseDuration <= 0 {
+				leaseDuration = dynamicRouteLifetime("")
+			}
+			if pending {
+				remaining = leaseDuration
+			}
 			planOut.desired[key] = addrListDesired{
-				Key:       key,
-				Comment:   formatDynComment(entry.Domain, entry.Rule),
-				Timeout:   formatROSLease(remaining),
-				TTL:       remaining,
-				IsDyn:     true,
-				ExpiresAt: entry.ExpiresAt,
+				Pending:       pending,
+				DNSExpiresAt:  entry.DNSExpiresAt,
+				Generation:    entry.UpdatedAt,
+				LeaseDuration: leaseDuration,
+				Key:           key,
+				Comment:       formatDynComment(entry.Domain, entry.Rule, comments[entry.Rule]),
+				Timeout:       formatROSLease(remaining),
+				TTL:           remaining,
+				IsDyn:         true,
+				ExpiresAt:     entry.ExpiresAt,
 			}
 			planOut.dynCount++
 		}
@@ -957,6 +997,12 @@ func (c *ROSClient) syncPolicyAddressListWithConn(parent context.Context, conn r
 		listName = "AmneziaWGRoS"
 	}
 
+	c.mu.Lock()
+	dynStore := c.dynStore
+	c.mu.Unlock()
+	if dynStore != nil {
+		c.recheckPendingDNS(parent, dynStore.Snapshot())
+	}
 	plan := c.buildDesiredAddressList(conn, mgr)
 	desired := plan.desired
 	res := addrListSyncResult{
@@ -982,13 +1028,26 @@ func (c *ROSClient) syncPolicyAddressListWithConn(parent context.Context, conn r
 	manualCovered := make(map[string]bool)
 	kept := make(map[string]addrListDesired)
 	var obsolete []string
-	c.mu.Lock()
-	dynStore := c.dynStore
-	c.mu.Unlock()
+	if dynStore != nil {
+		leases := dynStore.Snapshot()
+		for addr, entry := range leases {
+			want, included := desired[addr.String()]
+			if !included || !want.IsDyn || !entry.UpdatedAt.Equal(want.Generation) || want.lifetimeForWrite(time.Now()) <= 0 {
+				delete(leases, addr)
+			}
+		}
+		if err := c.primeDynamicRoutes(ctx, leases, conn.dynamicLifetime); err != nil {
+			return res, fmt.Errorf("prepare container policy for address-list: %w", err)
+		}
+	}
 	acknowledge := func(want addrListDesired, expiry time.Time) {
 		if dynStore != nil && want.IsDyn && expiry.After(time.Now()) {
 			if addr, err := netip.ParseAddr(want.Key); err == nil {
-				dynStore.acknowledge(addr, expiry)
+				if want.Pending {
+					c.confirmDynamicRoute(ctx, addr, want.Generation, expiry)
+				} else {
+					dynStore.acknowledge(addr, expiry)
+				}
 			}
 		}
 	}
@@ -1012,7 +1071,11 @@ func (c *ROSClient) syncPolicyAddressListWithConn(parent context.Context, conn r
 		if !want.IsDyn {
 			res.staticManualCovered++
 		} else if !row.Dynamic {
-			acknowledge(want, want.ExpiresAt)
+			if want.Pending {
+				acknowledge(want, snapshotTime.Add(want.LeaseDuration))
+			} else {
+				acknowledge(want, want.ExpiresAt)
+			}
 		} else if ttl, ok := parseROSDuration(row.Timeout); ok {
 			acknowledge(want, earlierDNSExpiry(want.ExpiresAt, snapshotTime.Add(ttl)))
 		}
@@ -1029,12 +1092,21 @@ func (c *ROSClient) syncPolicyAddressListWithConn(parent context.Context, conn r
 
 		want, ok := desired[key]
 		if want.IsDyn {
-			want.TTL = time.Until(want.ExpiresAt)
-			ok = ok && want.TTL > 0
+			want.TTL = want.lifetimeForWrite(time.Now())
 			want.Timeout = formatROSLease(want.TTL)
 		}
 		if ok && !manualCovered[key] {
 			if _, alreadyKept := kept[key]; !alreadyKept {
+				if want.Pending && !row.Disabled && row.Dynamic && row.Comment == want.Comment {
+					if remaining, valid := parseROSDuration(row.Timeout); valid && remaining > 0 && remaining <= want.LeaseDuration+time.Second {
+						confirm(key, want, snapshotTime.Add(min(remaining, want.LeaseDuration)))
+						continue
+					}
+				}
+				if want.IsDyn && want.TTL <= 0 {
+					kept[key] = want
+					continue
+				}
 				needsUpdate := row.Disabled || row.Comment != want.Comment || shouldRefreshTimeout(row.Timeout, want.TTL, row.Dynamic)
 				if !needsUpdate {
 					expiry := want.ExpiresAt
@@ -1047,8 +1119,12 @@ func (c *ROSClient) syncPolicyAddressListWithConn(parent context.Context, conn r
 				if row.ID == "" {
 					return res, errors.New("managed address-list row has no RouterOS ID")
 				}
+				publishedAt := time.Now()
 				if err := c.updateAddressListEntry(ctx, conn, c.binSync, row.ID, want.Comment, want.Timeout, transport == "binapi"); err != nil {
 					return res, fmt.Errorf("update managed address-list row %s: %w", row.ID, err)
+				}
+				if want.Pending {
+					want.ExpiresAt = publishedAt.Add(want.LeaseDuration)
 				}
 				confirm(key, want, want.ExpiresAt)
 				continue
@@ -1075,8 +1151,9 @@ func (c *ROSClient) syncPolicyAddressListWithConn(parent context.Context, conn r
 			continue
 		}
 		want := desired[key]
+		publishedAt := time.Now()
 		if want.IsDyn {
-			want.TTL = time.Until(want.ExpiresAt)
+			want.TTL = want.lifetimeForWrite(publishedAt)
 			if want.TTL <= 0 {
 				continue
 			}
@@ -1096,6 +1173,9 @@ func (c *ROSClient) syncPolicyAddressListWithConn(parent context.Context, conn r
 		if blockedDisabled {
 			res.disabledConflicts++
 			continue
+		}
+		if want.Pending {
+			want.ExpiresAt = publishedAt.Add(want.LeaseDuration)
 		}
 		confirm(key, want, want.ExpiresAt)
 	}
@@ -1122,7 +1202,8 @@ func (c *ROSClient) ensureDNSObservations(ctx context.Context, domain, matchedRu
 	mode := c.rosMode
 	enabled := c.baseURL != "" && c.user != "" && c.urlErr == ""
 	dynStore := c.dynStore
-	dynTimeoutStr := normalizeROSDynamicTimeout(c.dynamicTimeout)
+	lifetime := c.dynamicLifetime
+	policy := c.policy
 	listName := strings.TrimSpace(c.addrList)
 	bgp := c.bgpSpeaker
 	c.mu.Unlock()
@@ -1137,11 +1218,7 @@ func (c *ROSClient) ensureDNSObservations(ctx context.Context, domain, matchedRu
 		listName = "AmneziaWGRoS"
 	}
 
-	dynTTL, ok := parseROSDuration(dynTimeoutStr)
-	if !ok {
-		dynTTL = 12 * time.Hour
-	}
-	toPush, storeChanged := dynStore.recordObservations(observations, domain, matchedRule, dynTTL)
+	toPush, storeChanged := dynStore.queueDNSRoutes(observations, domain, matchedRule)
 	if mode == ROSModeBGP {
 		if storeChanged {
 			c.refreshBGPDesiredPrefixes()
@@ -1181,16 +1258,34 @@ func (c *ROSClient) ensureDNSObservations(ctx context.Context, domain, matchedRu
 		return errors.New("RouterOS address-list waiting for reconciliation after an unconfirmed import")
 	}
 
+	if err := c.primeDynamicRoutes(pushCtx, toPush, lifetime); err != nil {
+		return err
+	}
+	var routeComment string
+	if policy != nil {
+		routeComment = rosProxyRuleComments(policy.RulesSnapshot())[matchedRule]
+	}
 	var transport string
 	for addr, entry := range toPush {
 		if err := pushCtx.Err(); err != nil {
 			return err
 		}
+		if !dynStore.needsPublish(addr, entry) {
+			continue
+		}
 		remaining := time.Until(entry.ExpiresAt)
+		pending := !entry.DNSExpiresAt.IsZero()
+		if pending {
+			if !entry.DNSExpiresAt.After(time.Now()) {
+				return errors.New("DNS observation expired before address-list publication")
+			}
+			remaining = lifetime
+		}
 		if remaining <= 0 {
 			return errors.New("DNS observation expired before RouterOS acknowledgement")
 		}
-		tr, blocked, err := c.upsertAddressListEntry(pushCtx, conn, c.binLive, listName, addr.String(), formatDynComment(domain, matchedRule), formatROSLease(remaining))
+		publishedAt := time.Now()
+		tr, blocked, err := c.upsertAddressListEntry(pushCtx, conn, c.binLive, listName, addr.String(), formatDynComment(domain, matchedRule, routeComment), formatROSLease(remaining))
 		if blocked {
 			return errors.New("RouterOS address-list entry is disabled")
 		}
@@ -1206,7 +1301,11 @@ func (c *ROSClient) ensureDNSObservations(ctx context.Context, domain, matchedRu
 		if tr != "" {
 			transport = tr
 		}
-		dynStore.acknowledge(addr, entry.ExpiresAt)
+		if pending {
+			c.confirmDynamicRoute(ctx, addr, entry.UpdatedAt, publishedAt.Add(remaining))
+		} else {
+			dynStore.acknowledge(addr, entry.ExpiresAt)
+		}
 	}
 	if transport != "" {
 		c.mu.Lock()

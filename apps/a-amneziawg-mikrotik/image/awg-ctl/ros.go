@@ -82,6 +82,7 @@ type ROSSyncStatus struct {
 	BGPDesiredRoutes    int                                  `json:"bgp_desired_routes"`
 	BGPPending          bool                                 `json:"bgp_pending,omitempty"`
 	BGPPathError        string                               `json:"bgp_path_error,omitempty"`
+	BGPCommentError     string                               `json:"bgp_comment_error,omitempty"`
 	BGPPeer             string                               `json:"bgp_peer,omitempty"`
 	BGPLastError        string                               `json:"bgp_last_error,omitempty"`
 	BGPNextHop          string                               `json:"bgp_next_hop,omitempty"`
@@ -122,6 +123,7 @@ type rosConnConfig struct {
 	useBinAPI         bool
 	binCfg            rosBinConfig
 	dynamicTimeout    string
+	dynamicLifetime   time.Duration
 	syncPolicyCIDRs   bool
 	staticPrefixLimit int
 	bgpLocalAS        uint32
@@ -237,6 +239,7 @@ type ROSClient struct {
 	apiPort           int
 	apiTLS            bool
 	dynamicTimeout    string
+	dynamicLifetime   time.Duration
 	syncPolicyCIDRs   bool
 	staticPrefixLimit int
 	bgpLocalAS        uint32
@@ -266,24 +269,26 @@ type ROSClient struct {
 	liveBreakerMu    sync.Mutex
 	liveBreakerUntil time.Time
 
-	syncMu                rosOperationMutex
-	rscNext               time.Time // guarded by syncMu
-	rscBlockedUntil       time.Time // guarded by syncMu
-	rscJournalError       error     // guarded by syncMu
-	mu                    sync.Mutex
-	status                ROSSyncStatus
-	lastFingerprint       string
-	lastFullSyncAt        time.Time
-	lastStaticDNSSyncAt   time.Time
-	lastAttemptedLiveIP   string
-	verifyManagedMode     bool
-	lastWildcardRefreshAt time.Time
-	consecutiveFailures   int
-	bgpDownStreak         int
-	nextRetryAt           time.Time
-	lastLoggedErr         string
-	lastLoggedErrAt       time.Time
-	hadSuccess            bool
+	syncMu                  rosOperationMutex
+	bgpCommentRuleKey       string    // guarded by syncMu
+	bgpCommentRuleNextCheck time.Time // guarded by syncMu
+	rscNext                 time.Time // guarded by syncMu
+	rscBlockedUntil         time.Time // guarded by syncMu
+	rscJournalError         error     // guarded by syncMu
+	mu                      sync.Mutex
+	status                  ROSSyncStatus
+	lastFingerprint         string
+	lastFullSyncAt          time.Time
+	lastStaticDNSSyncAt     time.Time
+	lastAttemptedLiveIP     string
+	verifyManagedMode       bool
+	lastWildcardRefreshAt   time.Time
+	consecutiveFailures     int
+	bgpDownStreak           int
+	nextRetryAt             time.Time
+	lastLoggedErr           string
+	lastLoggedErrAt         time.Time
+	hadSuccess              bool
 }
 
 func (c *ROSClient) SetTGNotifier(tg *TGNotifier) {
@@ -335,6 +340,7 @@ func NewROSClient(cfgDir string, logger *RingLogger) *ROSClient {
 		apiPort:           apiPort,
 		apiTLS:            apiTLS,
 		dynamicTimeout:    normalizeROSDynamicTimeout(configValue("ROS_DYNAMIC_TIMEOUT", "")),
+		dynamicLifetime:   dynamicRouteLifetime(""),
 		syncPolicyCIDRs:   configValue("ROS_SYNC_POLICY_CIDRS", "true") == "true",
 		staticPrefixLimit: 2500,
 		bgpLocalAS:        65511,
@@ -351,6 +357,7 @@ func NewROSClient(cfgDir string, logger *RingLogger) *ROSClient {
 	}
 	c.refreshStatusLocked()
 	c.dynStore.setExpiryHandler(c.refreshBGPDesiredPrefixes)
+	c.bgpSpeaker.SetAnnouncementHandler(c.confirmBGPAnnouncements)
 	return c
 }
 
@@ -563,6 +570,7 @@ func (c *ROSClient) Configure(s AppSettings) {
 	c.apiPort = apiPort
 	c.apiTLS = s.ROSAPITLS
 	c.dynamicTimeout = dynTimeout
+	c.dynamicLifetime = dynamicRouteLifetime(s.ROSDynamicRouteLifetime)
 	c.syncPolicyCIDRs = s.ROSSyncPolicyCIDRs
 	c.addrListSync = s.ROSAddressListSync
 	c.status.AddressListSync = s.ROSAddressListSync
@@ -615,6 +623,7 @@ func (c *ROSClient) Configure(s AppSettings) {
 		oldClient.CloseIdleConnections()
 	}
 
+	c.restoreAddressListPolicy()
 	c.refreshBGPPathHealth()
 	c.refreshBGPDesiredPrefixes()
 	c.configureBGPFromState()
@@ -721,16 +730,15 @@ func (c *ROSClient) refreshBGPDesiredPrefixes() {
 		exclude = rosExcludedHostAddrs(conn, mgr)
 	}
 
-	seen := make(map[netip.Prefix]struct{})
-	var all []netip.Prefix
+	communities := rosBGPRouteCommunities(rosProxyRuleComments(pol.RulesSnapshot()))
+	all := make(map[netip.Prefix]bgpRuleCommunity)
 
 	if pol != nil && conn.syncPolicyCIDRs {
 		plan := pol.ComputeRouterOSPrefixes(conn.staticPrefixLimit, exclude...)
 		for _, pfx := range plan.Prefixes {
 			m := pfx.Masked()
-			if _, ok := seen[m]; !ok {
-				seen[m] = struct{}{}
-				all = append(all, m)
+			if _, ok := all[m]; !ok {
+				all[m] = communities[plan.PrefixRules[m]]
 			}
 		}
 		c.mu.Lock()
@@ -759,10 +767,10 @@ func (c *ROSClient) refreshBGPDesiredPrefixes() {
 				return pol.RevalidateDynamicHostIP(domain, ip, exclude...)
 			})
 		}
-		for _, pfx := range dynStore.Prefixes() {
-			if _, ok := seen[pfx]; !ok {
-				seen[pfx] = struct{}{}
-				all = append(all, pfx)
+		for addr, entry := range c.bgpDynamicLeases(dynStore) {
+			pfx := netip.PrefixFrom(addr, 32)
+			if _, ok := all[pfx]; !ok {
+				all[pfx] = communities[entry.Rule]
 			}
 		}
 		c.mu.Lock()
@@ -774,7 +782,7 @@ func (c *ROSClient) refreshBGPDesiredPrefixes() {
 		if mgr != nil && (!c.bgpHealthChecked || c.status.BGPPathError != "") {
 			all = nil
 		}
-		c.bgpSpeaker.SetDesiredPrefixes(all)
+		c.bgpSpeaker.SetDesiredRoutes(all)
 	}
 	c.mu.Unlock()
 }
@@ -888,6 +896,7 @@ func (c *ROSClient) connSnapshot() rosConnConfig {
 		useBinAPI:         c.useBinAPI,
 		binCfg:            binCfg,
 		dynamicTimeout:    c.dynamicTimeout,
+		dynamicLifetime:   c.dynamicLifetime,
 		syncPolicyCIDRs:   c.syncPolicyCIDRs,
 		staticPrefixLimit: c.staticPrefixLimit,
 		bgpLocalAS:        c.bgpLocalAS,
@@ -1199,6 +1208,7 @@ func (c *ROSClient) syncLocked(parent context.Context, mgr *TunnelManager, isPer
 		}
 		var dnsErr error
 		if enabled && pol != nil {
+			c.syncBGPRouteComments(ctx, conn, pol)
 			hCtx, hCancel := context.WithTimeout(ctx, 5*time.Second)
 			c.harvestROSDNSCache(hCtx, conn, mgr)
 			hCancel()
@@ -1206,6 +1216,7 @@ func (c *ROSClient) syncLocked(parent context.Context, mgr *TunnelManager, isPer
 				dnsErr = c.syncPolicyStaticDNSWithConn(ctx, conn, pol)
 			}
 		}
+		c.recheckPendingBGP(ctx)
 		c.refreshBGPDesiredPrefixes()
 		if enabled && dnsErr == nil {
 			dnsErr = c.reconcilePendingRoutingMode(ctx, conn)
@@ -2001,6 +2012,7 @@ func (c *ROSClient) ReloadDynStore() {
 	c.mu.Unlock()
 	if ds != nil {
 		ds.Reload()
+		c.restoreAddressListPolicy()
 	}
 }
 
@@ -2047,7 +2059,9 @@ func (c *ROSClient) reconcilePolicyStaticDNS(ctx context.Context, conn rosConnCo
 	}
 
 	c.mu.Lock()
-	skipAddrList := conn.addrList == "" || conn.mode != ROSModeAddressList || c.noAddrListURL == conn.baseURL
+	// With the AWG resolver attached, it owns the lifetime of its DNS IPs.
+	// A native FWD address-list entry would instead occupy the key for its DNS TTL.
+	skipAddrList := c.dns != nil || conn.addrList == "" || conn.mode != ROSModeAddressList || c.noAddrListURL == conn.baseURL
 	c.mu.Unlock()
 
 	type rowKey struct{ name, regexp string }

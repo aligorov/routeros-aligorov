@@ -204,7 +204,7 @@ func rosAddrMatchPrefixOrIP(raw, wantIP string) bool {
 
 // BuildROSSchemaCLIScript produces a copyable idempotent RouterOS v7 Terminal script
 // matching the chosen ros_mode and active container parameters.
-func BuildROSSchemaCLIScript(s AppSettings, containerIP, peerIP string) string {
+func BuildROSSchemaCLIScript(s AppSettings, containerIP, peerIP string, bgpFilter ...string) string {
 	mode := normalizeROSMode(s.ROSMode)
 	if containerIP == "" {
 		containerIP = defaultROSContainerIP
@@ -272,20 +272,24 @@ func BuildROSSchemaCLIScript(s AppSettings, containerIP, peerIP string) string {
 		if bgpTable != "main" {
 			b.WriteString(fmt.Sprintf("/routing/table\n:if ([:len [find name=\"%s\"]] = 0) do={ add name=\"%s\" fib }\n", bgpTable, bgpTable))
 		}
+		rule := rosBGPImportRule
+		if len(bgpFilter) > 0 {
+			rule = bgpFilter[0]
+		}
 		fmt.Fprintf(&b, `{
   /routing/filter/rule
   :local awgFilters [find chain="awg-bgp-in" comment="awg-ctl:bgp-in"]
   :if ([:len $awgFilters] > 1) do={ :error "Multiple managed AWG BGP filters" }
   :if ([:len $awgFilters] = 0) do={
-    add chain="awg-bgp-in" rule="%[1]s" comment="awg-ctl:bgp-in"
+    add chain="awg-bgp-in" rule=%[1]s comment="awg-ctl:bgp-in"
   } else={
     :local awgFilter [:pick $awgFilters 0]
-    :if ([get $awgFilter rule] != "%[1]s" || [get $awgFilter disabled]) do={
-      set $awgFilter rule="%[1]s" disabled=no
+    :if ([get $awgFilter rule] != %[1]s || [get $awgFilter disabled]) do={
+      set $awgFilter rule=%[1]s disabled=no
     }
   }
 }
-`, rosBGPImportRule)
+`, quoteRSC(rule))
 		b.WriteString(fmt.Sprintf(`/routing/bgp/instance
 :if ([:len [find name="default"]] = 0) do={
   :do { add name="default" as=%d } on-error={}
@@ -471,7 +475,7 @@ func (c *ROSClient) InspectSchema(s AppSettings) ROSSchemaReport {
 		PeerIP:      peerIP,
 		AddressList: listName,
 		RouteTable:  tableName,
-		CLIScript:   BuildROSSchemaCLIScript(normS, conn.gatewayIP, peerIP),
+		CLIScript:   BuildROSSchemaCLIScript(normS, conn.gatewayIP, peerIP, c.bgpImportRule(normS.ROSBGPLocalAS)),
 	}
 
 	if conn.baseURL == "" && !(conn.useBinAPI && conn.binCfg.Addr != "") {
@@ -1239,47 +1243,13 @@ func (c *ROSClient) provisionSchemaLocked(s AppSettings, opts ROSProvisionOption
 				break
 			}
 		}
-		filterRows, err := c.rosPrint(ctx, conn, "/routing/filter/rule", []string{".id", "chain", "rule", "disabled", "comment"})
+		changed, err := c.ensureBGPImportRule(ctx, conn, c.bgpImportRule(normS.ROSBGPLocalAS), true)
 		if err != nil {
 			provErr = err
 			break
 		}
-		var filterID string
-		var filterNeedsSet bool
-		for _, r := range filterRows {
-			if strField(r, "chain") != "awg-bgp-in" || strField(r, "comment") != "awg-ctl:bgp-in" {
-				continue
-			}
-			if filterID != "" {
-				provErr = errors.New("multiple managed AWG BGP filters")
-				break
-			}
-			filterID = strField(r, ".id")
-			filterNeedsSet = isTruthyROS(r["disabled"]) || strField(r, "rule") != rosBGPImportRule
-		}
-		if provErr != nil {
-			break
-		}
-		if filterID == "" {
-			if err := c.rosAdd(ctx, conn, "/routing/filter/rule", map[string]string{
-				"chain":   "awg-bgp-in",
-				"rule":    rosBGPImportRule,
-				"comment": "awg-ctl:bgp-in",
-			}); err != nil {
-				provErr = err
-				break
-			}
-			applied = append(applied, "added BGP input filter rule awg-bgp-in")
-		} else if filterNeedsSet {
-			if err := c.rosSet(ctx, conn, "/routing/filter/rule", filterID, map[string]string{
-				"rule":     rosBGPImportRule,
-				"disabled": "no",
-				"comment":  "awg-ctl:bgp-in",
-			}); err != nil {
-				provErr = err
-				break
-			}
-			applied = append(applied, "updated BGP input filter rule awg-bgp-in")
+		if changed != "" {
+			applied = append(applied, changed)
 		}
 
 		// RouterOS 7.20+ requires an explicit BGP instance (/routing/bgp/instance)

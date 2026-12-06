@@ -18,7 +18,9 @@ import (
 	"time"
 )
 
-const AppVersion = "1.7.19"
+const AppVersion = "1.7.20"
+
+const defaultROSDynamicRouteLifetime = "00:30:00"
 
 const (
 	ROSModeGateway     = "gateway"
@@ -95,13 +97,15 @@ type AppSettings struct {
 	ROSUseBinaryAPI      bool   `json:"ros_use_binary_api"`      // prefer Binary API (:8728/:8729) with REST fallback
 	ROSAPIPort           int    `json:"ros_api_port"`            // default 8728 (or 8729 when ros_api_tls)
 	ROSAPITLS            bool   `json:"ros_api_tls"`             // enable TLS on Binary API
-	ROSDynamicTimeout    string `json:"ros_dynamic_timeout"`     // RAM-only timeout for DNS-learned IPs in address-list
+	ROSDynamicTimeout    string `json:"ros_dynamic_timeout"`     // legacy DNS timeout for older settings clients
 	ROSSyncPolicyCIDRs   bool   `json:"ros_sync_policy_cidrs"`   // sync static PROXY cidr:/geoip: into address-list
 	ROSStaticPrefixLimit int    `json:"ros_static_prefix_limit"` // cap on static address-list prefixes
 	ROSBGPLocalAS        uint32 `json:"ros_bgp_local_as"`        // container ASN for BGP mode
 	ROSBGPRemoteAS       uint32 `json:"ros_bgp_remote_as"`       // RouterOS ASN for BGP mode
 	ROSBGPPeerIP         string `json:"ros_bgp_peer_ip"`         // RouterOS BGP peer IP (empty = auto)
 	ROSBGPRouteTable     string `json:"ros_bgp_route_table"`     // target routing table on RouterOS (default "main")
+
+	ROSDynamicRouteLifetime string `json:"ros_dynamic_route_lifetime"` // lifetime after installation/announcement
 
 	AllowConfigHooks bool   `json:"allow_config_hooks"`         // permit PreUp/PostUp/PreDown/PostDown when saving .conf
 	TermEnabled      bool   `json:"term_enabled"`               // enable WebUI shell terminal (/api/term/*)
@@ -277,6 +281,8 @@ func defaultSettings() AppSettings {
 		ROSBGPRemoteAS:       uint32(clampInt(atoiDef(configValue("ROS_BGP_REMOTE_AS", ""), 65510), 1, 2147483647, 65510)),
 		ROSBGPPeerIP:         normalizeROSContainerIP(configValue("ROS_BGP_PEER_IP", "")),
 		ROSBGPRouteTable:     configValue("ROS_BGP_ROUTE_TABLE", "main"),
+
+		ROSDynamicRouteLifetime: defaultROSDynamicRouteLifetime,
 
 		AllowConfigHooks: configValue("AWG_ALLOW_HOOKS", "off") == "on",
 		TermEnabled:      terminalPolicy() == "on",
@@ -519,6 +525,7 @@ func normalizeSettings(s, fallback AppSettings) AppSettings {
 	}
 	s.ROSAPIPort = clampInt(s.ROSAPIPort, 1, 65535, defAPIPort)
 	s.ROSDynamicTimeout = normalizeROSDynamicTimeout(s.ROSDynamicTimeout)
+	s.ROSDynamicRouteLifetime = normalizeROSDynamicRouteLifetime(s.ROSDynamicRouteLifetime)
 	s.ROSStaticPrefixLimit = clampInt(s.ROSStaticPrefixLimit, 10, 100000, 2500)
 	if s.ROSBGPLocalAS == 0 {
 		s.ROSBGPLocalAS = fallback.ROSBGPLocalAS
@@ -631,7 +638,19 @@ func normalizeROSDynamicTimeout(raw string) string {
 	return formatROSDuration(d)
 }
 
-// parseROSDuration parses RouterOS timeouts (12:00:00, 1d, 2w3d, 12h30m) and clamps within bounds.
+func parseROSDynamicRouteLifetime(raw string) (time.Duration, bool) {
+	d, ok := parseROSDuration(raw)
+	return d, ok && d >= time.Minute && d <= 30*24*time.Hour
+}
+
+func normalizeROSDynamicRouteLifetime(raw string) string {
+	if d, ok := parseROSDynamicRouteLifetime(raw); ok {
+		return formatROSDuration(d)
+	}
+	return defaultROSDynamicRouteLifetime
+}
+
+// parseROSDuration parses RouterOS timeouts (12:00:00, 1d, 2w3d, 12h30m).
 func parseROSDuration(raw string) (time.Duration, bool) {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	if s == "" {
@@ -650,6 +669,14 @@ func parseROSDuration(raw string) (time.Duration, bool) {
 		}
 	}
 	var total time.Duration
+	add := func(value int, unit time.Duration) bool {
+		const maxDuration = time.Duration(1<<63 - 1)
+		if time.Duration(value) > (maxDuration-total)/unit {
+			return false
+		}
+		total += time.Duration(value) * unit
+		return true
+	}
 	fields := strings.Fields(s)
 	if len(fields) == 0 {
 		return 0, false
@@ -666,7 +693,9 @@ func parseROSDuration(raw string) (time.Duration, bool) {
 			if err1 != nil || err2 != nil || err3 != nil || hh < 0 || mm < 0 || ss < 0 || mm >= 60 || ss >= 60 {
 				return 0, false
 			}
-			total += time.Duration(hh)*time.Hour + time.Duration(mm)*time.Minute + time.Duration(ss)*time.Second
+			if !add(hh, time.Hour) || !add(mm, time.Minute) || !add(ss, time.Second) {
+				return 0, false
+			}
 			continue
 		}
 		// RouterOS compact form like 1w2d3h4m5s
@@ -683,18 +712,22 @@ func parseROSDuration(raw string) (time.Duration, bool) {
 			if err != nil {
 				return 0, false
 			}
+			var unit time.Duration
 			switch part[j] {
 			case 'w':
-				total += time.Duration(val) * 7 * 24 * time.Hour
+				unit = 7 * 24 * time.Hour
 			case 'd':
-				total += time.Duration(val) * 24 * time.Hour
+				unit = 24 * time.Hour
 			case 'h':
-				total += time.Duration(val) * time.Hour
+				unit = time.Hour
 			case 'm':
-				total += time.Duration(val) * time.Minute
+				unit = time.Minute
 			case 's':
-				total += time.Duration(val) * time.Second
+				unit = time.Second
 			default:
+				return 0, false
+			}
+			if !add(val, unit) {
 				return 0, false
 			}
 			idx = j + 1
@@ -900,6 +933,12 @@ func (s *SettingsStore) Update(upd SettingsUpdate) (AppSettings, error) {
 	if upd.ROSAddressListSync == "" {
 		upd.ROSAddressListSync = s.val.ROSAddressListSync
 	}
+	if upd.ROSDynamicTimeout == "" {
+		upd.ROSDynamicTimeout = s.val.ROSDynamicTimeout
+	}
+	if upd.ROSDynamicRouteLifetime == "" {
+		upd.ROSDynamicRouteLifetime = s.val.ROSDynamicRouteLifetime
+	}
 	next := normalizeSettings(upd.AppSettings, defaultSettings())
 	// Auto-switch default RouterOS Binary API port 8728 <-> 8729 when TLS toggle changes.
 	if !s.val.ROSAPITLS && next.ROSAPITLS && next.ROSAPIPort == 8728 {
@@ -923,6 +962,14 @@ func (s *SettingsStore) Update(upd SettingsUpdate) (AppSettings, error) {
 		next.TGBotToken = s.val.TGBotToken
 	}
 
+	return s.saveLocked(next)
+}
+
+func (s *SettingsStore) SetDynamicRouteLifetime(lifetime time.Duration) (AppSettings, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.val
+	next.ROSDynamicRouteLifetime = formatROSDuration(lifetime)
 	return s.saveLocked(next)
 }
 

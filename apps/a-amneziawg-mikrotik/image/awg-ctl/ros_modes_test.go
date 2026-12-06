@@ -587,6 +587,8 @@ func TestBGPWireAndLiveSessionAnnounceWithdraw(t *testing.T) {
 		msgType   byte
 		withdrawn []netip.Prefix
 		nlri      []netip.Prefix
+		ruleTag   bgpRuleCommunity
+		ruleAS    uint32
 	}
 	eventsCh := make(chan peerEvent, 16)
 
@@ -628,6 +630,15 @@ func TestBGPWireAndLiveSessionAnnounceWithdraw(t *testing.T) {
 					ev.withdrawn = decodeBGPPfxs(p[2 : 2+wLen])
 					paLen := int(binary.BigEndian.Uint16(p[2+wLen : 4+wLen]))
 					if 4+wLen+paLen <= len(p) {
+						attrs := p[4+wLen : 4+wLen+paLen]
+						for len(attrs) >= 3 && 3+int(attrs[2]) <= len(attrs) {
+							size := 3 + int(attrs[2])
+							if attrs[0] == 0xc0 && attrs[1] == 32 && size == 15 {
+								ev.ruleAS = binary.BigEndian.Uint32(attrs[3:7])
+								ev.ruleTag = bgpRuleCommunity(binary.BigEndian.Uint64(attrs[7:15]))
+							}
+							attrs = attrs[size:]
+						}
 						ev.nlri = decodeBGPPfxs(p[4+wLen+paLen:])
 					}
 				}
@@ -666,10 +677,24 @@ func TestBGPWireAndLiveSessionAnnounceWithdraw(t *testing.T) {
 		t.Fatalf("expected established with 2 routes, got %+v", st)
 	}
 
+	prefix := netip.MustParsePrefix("203.0.113.0/24")
+	additional := netip.MustParsePrefix("142.250.74.14/32")
+	const commentA bgpRuleCommunity = 0x0123456789abcdef
+	const commentB bgpRuleCommunity = 0x012345676789abcd
+	for _, tag := range []bgpRuleCommunity{commentA, commentB} {
+		speaker.SetDesiredRoutes(map[netip.Prefix]bgpRuleCommunity{prefix: tag, additional: 0})
+		select {
+		case ev := <-eventsCh:
+			if ev.msgType != bgpMsgUpdate || len(ev.withdrawn) != 0 || len(ev.nlri) != 1 || ev.nlri[0] != prefix || ev.ruleTag != tag || ev.ruleAS != 65511 {
+				t.Fatalf("expected route community update for %s, got %+v", prefix, ev)
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatal("timed out waiting for BGP route community update")
+		}
+	}
+
 	// Withdraw 142.250.74.14/32 and verify incremental withdrawal UPDATE
-	speaker.SetDesiredPrefixes([]netip.Prefix{
-		netip.MustParsePrefix("203.0.113.0/24"),
-	})
+	speaker.SetDesiredRoutes(map[netip.Prefix]bgpRuleCommunity{prefix: commentB})
 	select {
 	case ev := <-eventsCh:
 		if ev.msgType != bgpMsgUpdate || len(ev.withdrawn) != 1 || ev.withdrawn[0] != netip.MustParsePrefix("142.250.74.14/32") {
