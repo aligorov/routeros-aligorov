@@ -1,9 +1,10 @@
 # A-mikrotik-mcp
 
-Полнофункциональный мульти-роутерный **MCP-шлюз (`mikrotik-mcp-server` 2.3.1)** для **MikroTik RouterOS 7.24+** по протоколам **REST API** (`/rest`) и **Binary API** (`8728`/`8729`), без использования SSH.
+Полнофункциональный мульти-роутерный **MCP-шлюз (`mikrotik-mcp-server` 3.0.0, Rust `FROM scratch` Edition)** для **MikroTik RouterOS 7.24+** по протоколам **REST API** (`/rest`) и **Binary API** (`8728`/`8729`), без использования SSH.
 
-- Образ: `ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:2.3.1` (`linux/arm64`, `linux/amd64`)
-- Алиас последней версии v2: `ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:latest`
+- Образ: `ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:3.0.0` (`linux/arm64`, `linux/amd64`)
+- База образа: `FROM scratch` + статический `musl`-бинарник (`mimalloc`, сжатый download ~3.74 MB, ~10 MiB RAM в простое)
+- Алиас последней версии: `ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:latest`
 - Web-интерфейс и bootstrap-настройка: `http://<router>:3000/dashboard`
 - MCP Endpoint (Streamable HTTP): `http://<router>:3000/mcp`
 
@@ -18,10 +19,10 @@
 Для локальной сборки из исходников используйте:
 
 ```bash
-./apps/mikrotik-mcp/build-image.sh ../mcp_mikrotik --load -t local/mikrotik-mcp:2.3.1
+./apps/mikrotik-mcp/build-image.sh ../mcp_mikrotik --load -t local/mikrotik-mcp:3.0.0
 ```
 
-## Основные возможности v2.3.1
+## Основные возможности v3.0.0
 
 - **56 MCP-инструментов**: полное управление RouterOS 7.24+ через REST API и Binary API, аудит безопасности (0-100), автодискавери, снапшоты и откат, диагностика `/routing/route`, BGP/OSPF и STP/LACP, анализ changelog прошивок, управление `/app` и контейнерами, а также IDS-ремедиация (`mikrotik_ids_remediate`).
 - **Guarded Auto-Ban и интеграция с Suricata / CrowdSec / EveBox**: выделенная SQLite-база `/app/data/incidents.db`, эндпоинт `POST /api/ingest/alerts` (токен с ролью `ingest` и `ingestAllowedIps`), дедупликация всплесков, автопровижининг цепочек `mcp-ids-raw` / `Suricata_Quarantine` (IPv4 + IPv6) и опциональный автономный auto-ban (`idsAutoBanEnabled`) с fail-closed проверками (`My_IP`, `BF_Allowlist`, анти-спуфинг UDP, удаление активных FastTrack-соединений строго после добавления RAM-TTL правила `Suricata_Drop`).
