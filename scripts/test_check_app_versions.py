@@ -25,12 +25,14 @@ class VersionChecks(unittest.TestCase):
             f'services:\n  example:\n    image: registry/example:{tag}\n', encoding="utf-8")
 
     def check(self, tag: str, compiled: str, allow_db_suffix: bool = False,
-              fixed_image_tag: str | None = None, description_version: str | None = None) -> None:
+              fixed_image_tag: str | None = None, description_version: str | None = None,
+              pin_release_manifests: bool = False) -> None:
         self.write_manifest("app.yaml", tag, description_version or tag.split("-", 1)[0])
         (self.app / "version.txt").write_text(compiled, encoding="utf-8")
         with contextlib.redirect_stdout(io.StringIO()):
             checker.check_app("example", "example", "registry/example", "version.txt",
-                              rf"^({checker.VERSION})$", allow_db_suffix, fixed_image_tag)
+                              rf"^({checker.VERSION})$", allow_db_suffix, fixed_image_tag,
+                              pin_release_manifests)
 
     def test_old_version_is_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "compiled version 1.7.6"):
@@ -56,6 +58,24 @@ class VersionChecks(unittest.TestCase):
     def test_stable_release_manifest_is_required(self) -> None:
         with self.assertRaisesRegex(ValueError, "release-1.7.14.yaml: release manifest is missing"):
             self.check("stable", "1.7.14", fixed_image_tag="stable", description_version="1.7.14")
+
+    def test_major_channel_accepts_versioned_release_manifests(self) -> None:
+        self.write_manifest("release-3.0.0.yaml", "3.0.0", "3.0.0")
+        self.write_manifest("release-3.1.0.yaml", "3.1.0", "3.1.0")
+        self.check("3", "3.1.0", fixed_image_tag="3", description_version="3.1.0",
+                   pin_release_manifests=True)
+
+    def test_major_channel_rejects_release_from_different_major_version(self) -> None:
+        with self.assertRaisesRegex(ValueError, "outside image channel"):
+            self.check("3", "4.0.0", fixed_image_tag="3", description_version="4.0.0",
+                       pin_release_manifests=True)
+
+    def test_channel_rejects_unpinned_historical_manifest(self) -> None:
+        self.write_manifest("release-3.0.0.yaml", "3", "3.0.0")
+        self.write_manifest("release-3.0.1.yaml", "3.0.1", "3.0.1")
+        with self.assertRaisesRegex(ValueError, r"release-3\.0\.0\.yaml: image or description differs"):
+            self.check("3", "3.0.1", fixed_image_tag="3", description_version="3.0.1",
+                       pin_release_manifests=True)
 
     def test_numeric_apps_reject_stable_tag(self) -> None:
         with self.assertRaises(ValueError):

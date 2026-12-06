@@ -20,7 +20,8 @@ def single_match(pattern: str, content: str, source: Path) -> str:
 
 def check_app(directory: str, service: str, repository: str, version_file: str,
               version_pattern: str, allow_db_suffix: bool = False,
-              fixed_image_tag: str | None = None) -> None:
+              fixed_image_tag: str | None = None,
+              pin_release_manifests: bool = False) -> None:
     app_dir = ROOT / "apps" / directory
     manifest_path = app_dir / "app.yaml"
     manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
@@ -40,16 +41,27 @@ def check_app(directory: str, service: str, repository: str, version_file: str,
     if actual_version != core_version or description_version != core_version:
         raise ValueError(f"{directory}: image tag {tag}, compiled version {actual_version}, "
                          f"description version {description_version}")
+    if re.fullmatch(r"[0-9]+", tag) and core_version.partition(".")[0] != tag:
+        raise ValueError(f"{directory}: version {core_version} is outside image channel {tag}")
 
     release_path = app_dir / f"release-{release_tag}.yaml"
-    if fixed_image_tag is not None and not release_path.is_file():
+    if (fixed_image_tag is not None or pin_release_manifests) and not release_path.is_file():
         raise ValueError(f"{release_path}: release manifest is missing")
-    if release_path.exists():
-        release = yaml.safe_load(release_path.read_text(encoding="utf-8"))
+    release_paths = sorted(app_dir.glob("release-*.yaml")) if pin_release_manifests else [release_path]
+    for candidate in release_paths:
+        if not candidate.exists():
+            continue
+        expected_image = image
+        expected_version = core_version
+        if pin_release_manifests:
+            expected_version = single_match(rf"^release-({VERSION})\.yaml$", candidate.name, candidate)
+            expected_image = f"{repository}:{expected_version}"
+        release = yaml.safe_load(candidate.read_text(encoding="utf-8"))
         release_image = release["services"][service]["image"]
-        release_version = single_match(rf"\(v({VERSION})\)", release["descr"], release_path)
-        if release_image != image or release_version != core_version:
-            raise ValueError(f"{release_path}: image or description differs from {manifest_path}")
+        release_version = single_match(rf"\(v({VERSION})\)", release["descr"], candidate)
+        if release_image != expected_image or release_version != expected_version:
+            raise ValueError(f"{candidate}: image or description differs from expected "
+                             f"{expected_image} (v{expected_version})")
     print(f"{directory}: tag {tag}, compiled version {actual_version} — OK")
 
 
@@ -60,7 +72,8 @@ def main() -> int:
                   rf'^const AppVersion = "({VERSION})"$', fixed_image_tag="stable")
         check_app("mikrotik-mcp", "mikrotik-mcp",
                   "ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server", "README.md",
-                  rf"^- Образ: `ghcr\.io/aligorov/routeros-aligorov/mikrotik-mcp-server:({VERSION})`")
+                  rf"^- Образ: `ghcr\.io/aligorov/routeros-aligorov/mikrotik-mcp-server:({VERSION})`",
+                  fixed_image_tag="3", pin_release_manifests=True)
     except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
         print(f"Version check failed: {exc}", file=sys.stderr)
         return 1
