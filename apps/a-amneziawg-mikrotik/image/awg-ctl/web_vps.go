@@ -17,9 +17,14 @@ func (w *WebServer) requireVPSFleet(rw http.ResponseWriter) bool {
 	return true
 }
 
-func (w *WebServer) handleVPSFleetView(rw http.ResponseWriter, _ *http.Request) {
+func (w *WebServer) handleVPSFleetView(rw http.ResponseWriter, r *http.Request) {
 	if !w.requireVPSFleet(rw) {
 		return
+	}
+	if r != nil && r.URL.Query().Get("refresh") == "1" {
+		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+		w.vpsFleet.RefreshIfStale(ctx, 15*time.Second, "")
+		cancel()
 	}
 	writeJSON(rw, http.StatusOK, w.vpsFleet.View())
 }

@@ -318,6 +318,19 @@ func (fm *VPSFleetManager) Stop() {
 	}
 }
 
+func remoteClientOnline(rc remoteClientItem) bool {
+	return rc.IsOnline || (rc.HandshakeAgeSec >= 0 && rc.HandshakeAgeSec <= 190)
+}
+
+func vpsBackgroundPollInterval(pollMin int) time.Duration {
+	// Previous releases defaulted poll_interval_min to 15m; poll live status every 2m by default
+	// while still honoring explicit non-default intervals configured by the operator.
+	if pollMin <= 0 || pollMin == 15 {
+		return 2 * time.Minute
+	}
+	return time.Duration(pollMin) * time.Minute
+}
+
 func (fm *VPSFleetManager) pollDueServers() {
 	fm.mu.RLock()
 	servers := append([]VPSServer(nil), fm.state.Servers...)
@@ -328,17 +341,53 @@ func (fm *VPSFleetManager) pollDueServers() {
 		if srv.AdminToken == "" || srv.APIHost == "" {
 			continue
 		}
-		interval := srv.PollIntervalMin
-		if interval <= 0 {
-			interval = 15
-		}
-		if now.Sub(srv.LastCheckedAt) < time.Duration(interval)*time.Minute {
+		if !srv.LastCheckedAt.IsZero() && now.Sub(srv.LastCheckedAt) < vpsBackgroundPollInterval(srv.PollIntervalMin) {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		_, _ = fm.RefreshServer(ctx, srv.ID, true, true, "Автообновление конфигурации (ротация / смена параметров на VPS)")
+		// Do not send If-None-Match here: awg-manager computes server_etag from static config only,
+		// so conditional GET returns 304 Not Modified and skips live is_online / handshake / traffic updates.
+		// Per-client TG delivery deduplication still relies on LastETag != LastSentETag in applyServerAndClientsSnapshot.
+		_, _ = fm.RefreshServer(ctx, srv.ID, false, true, "Автообновление конфигурации (ротация / смена параметров на VPS)")
 		cancel()
 	}
+}
+
+// RefreshIfStale refreshes servers whose last check is older than maxAge.
+// Errors are recorded per server and never block callers from rendering cached fleet views.
+func (fm *VPSFleetManager) RefreshIfStale(ctx context.Context, maxAge time.Duration, vpsID string) {
+	fm.mu.RLock()
+	now := time.Now()
+	var dueIDs []string
+	for _, srv := range fm.state.Servers {
+		if vpsID != "" && srv.ID != vpsID {
+			continue
+		}
+		if srv.AdminToken == "" || srv.APIHost == "" {
+			continue
+		}
+		if !srv.LastCheckedAt.IsZero() && maxAge > 0 && now.Sub(srv.LastCheckedAt) <= maxAge {
+			continue
+		}
+		dueIDs = append(dueIDs, srv.ID)
+	}
+	fm.mu.RUnlock()
+
+	if len(dueIDs) == 0 {
+		return
+	}
+	var wg sync.WaitGroup
+	for _, id := range dueIDs {
+		id := id
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			_, _ = fm.RefreshServer(rCtx, id, false, false, "Обновление статуса клиентов")
+		}()
+	}
+	wg.Wait()
 }
 
 // OnLocalSubscriptionUpdated is called by SubscriptionManager whenever a local tunnel profile
@@ -520,7 +569,7 @@ func (fm *VPSFleetManager) UpsertServer(req UpsertVPSRequest) (VPSServerView, er
 	}
 	poll := req.PollIntervalMin
 	if poll <= 0 {
-		poll = 15
+		poll = 2
 	}
 	if poll > 10080 {
 		poll = 10080
@@ -867,7 +916,7 @@ func (fm *VPSFleetManager) applyServerAndClientsSnapshot(vpsID string, meta *rem
 			cur.MTU = rc.MTU
 			cur.AllowedIPs = rc.AllowedIPs
 			cur.Keepalive = rc.Keepalive
-			cur.IsOnline = rc.IsOnline
+			cur.IsOnline = remoteClientOnline(rc)
 			cur.HandshakeAge = rc.HandshakeAgeSec
 			cur.RxBytes = rc.RxBytes
 			cur.TxBytes = rc.TxBytes
@@ -1032,7 +1081,7 @@ func (fm *VPSFleetManager) GetClientConfig(ctx context.Context, vpsID, clientNam
 	fc.MTU = rc.MTU
 	fc.AllowedIPs = rc.AllowedIPs
 	fc.Keepalive = rc.Keepalive
-	fc.IsOnline = rc.IsOnline
+	fc.IsOnline = remoteClientOnline(*rc)
 	fc.HandshakeAge = rc.HandshakeAgeSec
 	fc.RxBytes = rc.RxBytes
 	fc.TxBytes = rc.TxBytes

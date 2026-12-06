@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestTGNotifierSendClientConfig(t *testing.T) {
@@ -404,3 +405,188 @@ func TestWebVPSFleetEndpointsAuthAndContacts(t *testing.T) {
 		t.Fatalf("expected 0 contacts after delete")
 	}
 }
+
+func TestVPSFleetLiveOnlineStatusAcrossUnchangedETag(t *testing.T) {
+	adminToken := "awg_adm_" + strings.Repeat("c", 64)
+	var mu sync.Mutex
+	isOnline := false
+	hsAge := int64(-1)
+	rxBytes := uint64(1024)
+	txBytes := uint64(2048)
+
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+adminToken {
+			rw.WriteHeader(http.StatusForbidden)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+
+		const staticETag = `"srv_static_v1"`
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/clients" {
+			if r.Header.Get("If-None-Match") == staticETag {
+				rw.Header().Set("ETag", staticETag)
+				rw.WriteHeader(http.StatusNotModified)
+				return
+			}
+			rw.Header().Set("ETag", staticETag)
+			_ = json.NewEncoder(rw).Encode(remoteClientsResp{
+				Server: &remoteServerMeta{
+					ListenPort:  443,
+					Preset:      "quic",
+					Endpoint:    "198.51.100.10:443",
+					ClientCount: 1,
+					ServerETag:  "srv_static_v1",
+				},
+				Clients: []remoteClientItem{{
+					Name:            "Dom25",
+					IPv4:            "10.105.200.4",
+					Endpoint:        "198.51.100.10:443",
+					ETag:            "cli_static_v1",
+					IsOnline:        isOnline,
+					HandshakeAgeSec: hsAge,
+					RxBytes:         rxBytes,
+					TxBytes:         txBytes,
+				}},
+			})
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/clients/Dom25" {
+			_ = json.NewEncoder(rw).Encode(remoteClientsResp{
+				Server: &remoteServerMeta{ListenPort: 443, Preset: "quic", ServerETag: "srv_static_v1"},
+				Client: &remoteClientItem{
+					Name:            "Dom25",
+					IPv4:            "10.105.200.4",
+					ETag:            "cli_static_v1",
+					IsOnline:        isOnline,
+					HandshakeAgeSec: hsAge,
+					RxBytes:         rxBytes,
+					TxBytes:         txBytes,
+					Config:          "[Interface]\nPrivateKey = AAA=\nAddress = 10.105.200.4/32\n[Peer]\nPublicKey = BBB=\nEndpoint = 198.51.100.10:443\nAllowedIPs = 0.0.0.0/0\n",
+					VPNURL:          "vpn://dom25",
+				},
+			})
+			return
+		}
+		rw.WriteHeader(http.StatusNotFound)
+	}))
+	defer ts.Close()
+
+	host, portStr, _ := net.SplitHostPort(ts.Listener.Addr().String())
+	tsPort, _ := strconv.Atoi(portStr)
+	dir := t.TempDir()
+	store, _ := NewSettingsStore(dir)
+	_, _ = store.Update(SettingsUpdate{
+		AppSettings: AppSettings{TGEnabled: true, TGBotToken: "123:TOK", TGChatID: "1", TGVia: "direct"},
+	})
+	logger := NewRingLogger(50)
+	tg := NewTGNotifier(store, nil, logger)
+	defer tg.Stop()
+
+	var tgCalls int
+	tg.sendMethodFn = func(_ context.Context, _, _, _, method, _ string, _ []byte) (int, []byte, error) {
+		if method == "sendPhoto" {
+			tgCalls++
+		}
+		return 200, []byte(`{"ok":true,"result":{"message_id":1}}`), nil
+	}
+
+	fleet := NewVPSFleetManager(dir, store, nil, nil, tg, logger)
+	useHTTPS, skipVerify := true, true
+	srvView, err := fleet.UpsertServer(UpsertVPSRequest{
+		Name:            "nid",
+		APIHost:         host,
+		APIPort:         tsPort,
+		UseHTTPS:        &useHTTPS,
+		TLSSkipVerify:   &skipVerify,
+		AdminToken:      adminToken,
+		PollIntervalMin: 15, // simulate legacy default from existing DB
+	})
+	if err != nil {
+		t.Fatalf("UpsertServer: %v", err)
+	}
+
+	ctx := context.Background()
+	if _, err := fleet.RefreshServer(ctx, srvView.ID, false, false, "init"); err != nil {
+		t.Fatalf("initial refresh: %v", err)
+	}
+	resBind, err := fleet.UpdateClient(ctx, srvView.ID, "Dom25", UpdateVPSClientRequest{
+		TGChatID:   strPtr("999"),
+		TGAutoSend: boolPtr(true),
+		SendNow:    true,
+	})
+	if err != nil || !resBind.TGSent {
+		t.Fatalf("bind TG: err=%v sent=%v (%s)", err, resBind.TGSent, resBind.TGError)
+	}
+	if tgCalls != 1 {
+		t.Fatalf("expected 1 initial TG delivery, got %d", tgCalls)
+	}
+
+	// Simulate client coming online WITHOUT any static config / ETag change on VPS
+	mu.Lock()
+	isOnline = true
+	hsAge = 45
+	rxBytes = 999999
+	txBytes = 888888
+	// Push LastCheckedAt 3 minutes back (legacy 15m PollIntervalMin should still be due at 2m)
+	fleet.mu.Lock()
+	fleet.state.Servers[0].LastCheckedAt = time.Now().Add(-3 * time.Minute)
+	fleet.mu.Unlock()
+	mu.Unlock()
+
+	fleet.pollDueServers()
+
+	fv := fleet.View()
+	if len(fv.Clients) != 1 || !fv.Clients[0].IsOnline || fv.Clients[0].HandshakeAge != 45 || fv.Clients[0].RxBytes != 999999 {
+		t.Fatalf("expected live online status & counters updated despite unchanged server_etag, got %+v", fv.Clients)
+	}
+	if tgCalls != 1 {
+		t.Fatalf("expected 0 duplicate TG deliveries when client config ETag is unchanged, got tgCalls=%d", tgCalls)
+	}
+
+	// Verify 185s handshake rekey margin via RefreshIfStale
+	mu.Lock()
+	isOnline = false
+	hsAge = 185
+	fleet.mu.Lock()
+	fleet.state.Servers[0].LastCheckedAt = time.Now().Add(-1 * time.Minute)
+	fleet.mu.Unlock()
+	mu.Unlock()
+
+	fleet.RefreshIfStale(ctx, 15*time.Second, srvView.ID)
+	fv = fleet.View()
+	if !fv.Clients[0].IsOnline || fv.Clients[0].HandshakeAge != 185 {
+		t.Fatalf("expected handshake <=190s to remain online across rekey margin, got %+v", fv.Clients[0])
+	}
+
+	// Verify GET /api/vps?refresh=1 triggers live stale refresh in WebUI handler
+	mu.Lock()
+	isOnline = false
+	hsAge = 420
+	fleet.mu.Lock()
+	fleet.state.Servers[0].LastCheckedAt = time.Now().Add(-1 * time.Minute)
+	fleet.mu.Unlock()
+	mu.Unlock()
+
+	ws := NewWebServer(":0", nil, nil, nil, store, nil, nil, logger)
+	ws.uiUser = "admin"
+	setTestWebPassword(t, ws, "secret12345")
+	ws.SetVPSFleet(fleet)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/vps?refresh=1", nil)
+	req.SetBasicAuth("admin", "secret12345")
+	ws.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/vps?refresh=1 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var view VPSFleetView
+	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Clients) != 1 || view.Clients[0].IsOnline || view.Clients[0].HandshakeAge != 420 {
+		t.Fatalf("expected GET /api/vps?refresh=1 to return refreshed client state, got %+v", view.Clients)
+	}
+}
+
+func strPtr(s string) *string { return &s }
+func boolPtr(b bool) *bool  { return &b }

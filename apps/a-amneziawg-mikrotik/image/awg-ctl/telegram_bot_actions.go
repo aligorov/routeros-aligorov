@@ -32,12 +32,14 @@ func (b *TGBot) dispatchCallback(ctx context.Context, st AppSettings, msg *tgMes
 			txt, rows := b.renderMainMenu(st)
 			b.editOrSend(ctx, st, chatID, threadID, msgID, txt, rows)
 		case "st":
+			b.refreshStaleVPS(ctx, 20*time.Second, "")
 			txt, rows := b.renderStatus()
 			b.editOrSend(ctx, st, chatID, threadID, msgID, txt, rows)
 		case "rl":
 			txt, rows := b.renderRules(0)
 			b.editOrSend(ctx, st, chatID, threadID, msgID, txt, rows)
 		case "vps":
+			b.refreshStaleVPS(ctx, 15*time.Second, "")
 			txt, rows := b.renderVPSMenu()
 			b.editOrSend(ctx, st, chatID, threadID, msgID, txt, rows)
 		case "ros":
@@ -1107,6 +1109,32 @@ func (b *TGBot) renderVPSDetail(s VPSServerView) (string, [][]tgInlineButton) {
 	return strings.Join(lines, "\n"), rows
 }
 
+func (b *TGBot) refreshStaleVPS(ctx context.Context, maxAge time.Duration, vpsID string) {
+	deps := b.currentDeps()
+	if deps.VPS == nil {
+		return
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	deps.VPS.RefreshIfStale(rCtx, maxAge, vpsID)
+}
+
+func formatFleetClientStatus(c FleetClient) (dot, status string) {
+	dot = "⚪"
+	status = "offline"
+	if c.IsOnline {
+		dot = "🟢"
+		if c.HandshakeAge >= 0 {
+			return dot, formatHumanDuration(time.Duration(c.HandshakeAge)*time.Second) + " назад"
+		}
+		return dot, "online"
+	}
+	if c.HandshakeAge >= 0 {
+		status = fmt.Sprintf("offline (%s назад)", formatHumanDuration(time.Duration(c.HandshakeAge)*time.Second))
+	}
+	return dot, status
+}
+
 func (b *TGBot) renderVPSClientsList(vpsID string, page int) (string, [][]tgInlineButton) {
 	deps := b.currentDeps()
 	fv := deps.VPS.View()
@@ -1150,23 +1178,14 @@ func (b *TGBot) renderVPSClientsList(vpsID string, page int) (string, [][]tgInli
 		}
 		for i := start; i < end; i++ {
 			c := list[i]
-			dot := "⚪"
-			hs := "offline"
-			if c.IsOnline {
-				dot = "🟢"
-				if c.HandshakeAge >= 0 {
-					hs = formatHumanDuration(time.Duration(c.HandshakeAge)*time.Second) + " назад"
-				} else {
-					hs = "online"
-				}
-			}
+			dot, hs := formatFleetClientStatus(c)
 			tgMark := ""
 			if c.TGChatID != "" {
 				tgMark = " · 📨"
 			}
 			lines = append(lines, fmt.Sprintf("%s <b>%s</b> [%s] · %s · ↓%s ↑%s%s",
 				dot, html.EscapeString(c.ClientName), html.EscapeString(c.VPSName),
-				html.EscapeString(hs), formatBytesHuman(c.RxBytes), formatBytesHuman(c.TxBytes), tgMark))
+				html.EscapeString(hs), formatBytesHuman(c.TxBytes), formatBytesHuman(c.RxBytes), tgMark))
 			btnText := fmt.Sprintf("%s %s", dot, c.ClientName)
 			if vpsID == "" && c.VPSName != "" {
 				btnText += " (" + c.VPSName + ")"
@@ -1200,9 +1219,16 @@ func (b *TGBot) renderVPSClientsList(vpsID string, page int) (string, [][]tgInli
 		}
 	}
 	if vpsID != "" {
-		rows = append(rows, []tgInlineButton{{Text: "⬅️ Назад к VPS", CallbackData: "vps:v:" + shortHash12(vpsID)}})
+		vh := shortHash12(vpsID)
+		rows = append(rows, []tgInlineButton{
+			{Text: "🔄 Обновить", CallbackData: fmt.Sprintf("vps:rfc:%s:%d", vh, page)},
+			{Text: "⬅️ Назад к VPS", CallbackData: "vps:v:" + vh},
+		})
 	} else {
-		rows = append(rows, []tgInlineButton{{Text: "⬅️ К списку VPS", CallbackData: "m:vps"}})
+		rows = append(rows, []tgInlineButton{
+			{Text: "🔄 Обновить", CallbackData: fmt.Sprintf("vps:rfcs:%d", page)},
+			{Text: "⬅️ К списку VPS", CallbackData: "m:vps"},
+		})
 	}
 	return strings.Join(lines, "\n"), rows
 }
@@ -1337,6 +1363,21 @@ func (b *TGBot) handleVPSCallback(ctx context.Context, st AppSettings, msg *tgMe
 		if len(args) > 1 {
 			page, _ = strconv.Atoi(args[1])
 		}
+		b.refreshStaleVPS(ctx, 15*time.Second, "")
+		txt, rows := b.renderAllClients(page)
+		b.editOrSend(ctx, st, chatID, threadID, msgID, txt, rows)
+
+	case "rfcs":
+		page := 0
+		if len(args) > 1 {
+			page, _ = strconv.Atoi(args[1])
+		}
+		fv := deps.VPS.View()
+		for _, s := range fv.Servers {
+			rCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+			_, _ = deps.VPS.RefreshServer(rCtx, s.ID, false, false, "Обновление списка клиентов из Telegram")
+			cancel()
+		}
 		txt, rows := b.renderAllClients(page)
 		b.editOrSend(ctx, st, chatID, threadID, msgID, txt, rows)
 
@@ -1348,6 +1389,10 @@ func (b *TGBot) handleVPSCallback(ctx context.Context, st AppSettings, msg *tgMe
 		if !ok {
 			b.editOrSend(ctx, st, chatID, threadID, msgID, "❌ VPS не найден.", [][]tgInlineButton{{{Text: "⬅️ VPS Fleet", CallbackData: "m:vps"}}})
 			return
+		}
+		b.refreshStaleVPS(ctx, 15*time.Second, srv.ID)
+		if updated, ok := b.findVPSByHash(args[1]); ok {
+			srv = updated
 		}
 		txt, rows := b.renderVPSDetail(srv)
 		b.editOrSend(ctx, st, chatID, threadID, msgID, txt, rows)
@@ -1377,6 +1422,7 @@ func (b *TGBot) handleVPSCallback(ctx context.Context, st AppSettings, msg *tgMe
 		if !ok {
 			return
 		}
+		b.refreshStaleVPS(ctx, 15*time.Second, srv.ID)
 		txt, rows := b.renderVPSClientsList(srv.ID, 0)
 		b.editOrSend(ctx, st, chatID, threadID, msgID, txt, rows)
 
@@ -1389,6 +1435,25 @@ func (b *TGBot) handleVPSCallback(ctx context.Context, st AppSettings, msg *tgMe
 			return
 		}
 		page, _ := strconv.Atoi(args[2])
+		b.refreshStaleVPS(ctx, 15*time.Second, srv.ID)
+		txt, rows := b.renderVPSClientsList(srv.ID, page)
+		b.editOrSend(ctx, st, chatID, threadID, msgID, txt, rows)
+
+	case "rfc":
+		if len(args) < 2 {
+			return
+		}
+		srv, ok := b.findVPSByHash(args[1])
+		if !ok {
+			return
+		}
+		page := 0
+		if len(args) > 2 {
+			page, _ = strconv.Atoi(args[2])
+		}
+		rCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		_, _ = deps.VPS.RefreshServer(rCtx, srv.ID, false, false, "Обновление клиентов из Telegram")
+		cancel()
 		txt, rows := b.renderVPSClientsList(srv.ID, page)
 		b.editOrSend(ctx, st, chatID, threadID, msgID, txt, rows)
 
@@ -1883,14 +1948,19 @@ func (b *TGBot) handleClientCallback(ctx context.Context, st AppSettings, msg *t
 		return
 	}
 	switch args[0] {
-	case "v":
-		status := "⚪ offline"
-		if cli.IsOnline {
-			status = "🟢 online"
-			if cli.HandshakeAge >= 0 {
-				status += " (" + formatHumanDuration(time.Duration(cli.HandshakeAge)*time.Second) + " назад)"
-			}
+	case "v", "rf":
+		if args[0] == "rf" {
+			rCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			_, _ = deps.VPS.RefreshServer(rCtx, srv.ID, false, false, "Обновление клиента из Telegram")
+			cancel()
+		} else {
+			b.refreshStaleVPS(ctx, 15*time.Second, srv.ID)
 		}
+		if updatedSrv, updatedCli, ok := b.findClientByHash(args[1], args[2]); ok {
+			srv, cli = updatedSrv, updatedCli
+		}
+		dot, hs := formatFleetClientStatus(cli)
+		status := dot + " " + hs
 		tgBind := "не привязан"
 		if cli.TGChatID != "" {
 			tgBind = cli.TGChatID
@@ -1907,7 +1977,7 @@ func (b *TGBot) handleClientCallback(ctx context.Context, st AppSettings, msg *t
 			html.EscapeString(status),
 			html.EscapeString(cli.IPv4), html.EscapeString(cli.IPv6),
 			html.EscapeString(cli.Endpoint),
-			formatBytesHuman(cli.RxBytes), formatBytesHuman(cli.TxBytes),
+			formatBytesHuman(cli.TxBytes), formatBytesHuman(cli.RxBytes),
 			html.EscapeString(tgBind), cli.TGAutoSend,
 		)
 		vh, ch := args[1], args[2]
@@ -1921,6 +1991,7 @@ func (b *TGBot) handleClientCallback(ctx context.Context, st AppSettings, msg *t
 				{Text: "🚀 Импорт + Primary", CallbackData: fmt.Sprintf("cli:imp:%s:%s:1", vh, ch)},
 			},
 			{
+				{Text: "🔄 Обновить", CallbackData: fmt.Sprintf("cli:rf:%s:%s", vh, ch)},
 				{Text: "🗑 Удалить клиента", CallbackData: fmt.Sprintf("cli:del:%s:%s", vh, ch)},
 				{Text: "⬅️ Назад", CallbackData: "vps:cs:" + vh},
 			},

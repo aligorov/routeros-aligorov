@@ -1,5 +1,5 @@
 name: A-amneziawg-mikrotik
-descr: "AmneziaWG 3.1 (v1.7.23) — интерактивный Telegram-бот (группы, топики, учёт админов, правила маршрутизации, статусы VPS, создание клиентов на разных VPS), BGP-комментарии с DNS, RouterOS dashboard, RSC/Binary API, DoH, GeoSite/GeoIP и бэкапы"
+descr: "AmneziaWG 3.1 (v1.7.24) — интерактивный Telegram-бот (группы, топики, учёт админов, правила маршрутизации, статусы VPS, создание клиентов на разных VPS), BGP-комментарии с DNS, RouterOS dashboard, RSC/Binary API, DoH, GeoSite/GeoIP и бэкапы"
 page: https://github.com/aligorov/routeros-aligorov/tree/main/apps/a-amneziawg-mikrotik
 category: networking
 icon: icon.png

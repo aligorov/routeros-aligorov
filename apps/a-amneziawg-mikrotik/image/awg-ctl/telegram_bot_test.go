@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -766,4 +767,104 @@ func TestTGBotVPSAddAndMultiVPSCreateClients(t *testing.T) {
 	if !sentBackup {
 		t.Fatalf("expected /backup to send document to current group/topic")
 	}
+}
+
+func TestTGBotVPSClientLiveStatusRefresh(t *testing.T) {
+	var mu sync.Mutex
+	isOnline := true
+	hsAge := int64(32)
+	txBytes := uint64(2048) // client download (↓)
+	rxBytes := uint64(1024) // client upload (↑)
+
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer adm_live" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/clients" {
+			_ = json.NewEncoder(w).Encode(remoteClientsResp{
+				Server: &remoteServerMeta{ListenPort: 443, Preset: "quic", Endpoint: "198.51.100.30:443", ClientCount: 1, ServerETag: "srv_live_1"},
+				Clients: []remoteClientItem{{
+					Name: "Dom25", IPv4: "10.105.200.4", Endpoint: "198.51.100.30:443",
+					IsOnline: isOnline, HandshakeAgeSec: hsAge, TxBytes: txBytes, RxBytes: rxBytes, ETag: "e1",
+				}},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	host, portStr, _ := net.SplitHostPort(ts.Listener.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	dir := t.TempDir()
+	st, err := NewSettingsStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Update(SettingsUpdate{AppSettings: AppSettings{
+		TGEnabled: true, TGBotToken: "123:ABC", TGChatID: "1001", TGVia: "direct", TGBotCommands: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewTunnelManager(dir, t.TempDir(), "eth0", false, false, NewRingLogger(50))
+	mock := newTGMockEnv()
+	tg := NewTGNotifier(st, mgr, NewRingLogger(50))
+	tg.sendMethodFn = mock.handler
+	defer tg.Stop()
+
+	fleet := NewVPSFleetManager(dir, st, mgr, nil, tg, NewRingLogger(50))
+	useHTTPS, skipVerify := true, true
+	srvView, err := fleet.UpsertServer(UpsertVPSRequest{
+		Name: "nid", APIHost: host, APIPort: port, UseHTTPS: &useHTTPS, TLSSkipVerify: &skipVerify, AdminToken: "adm_live",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Make LastCheckedAt stale so /clients triggers RefreshIfStale automatically.
+	fleet.mu.Lock()
+	fleet.state.Servers[0].LastCheckedAt = time.Now().Add(-1 * time.Minute)
+	fleet.mu.Unlock()
+
+	bot := NewTGBot(tg, TGBotDeps{ConfigDir: dir, Settings: st, Mgr: mgr, VPS: fleet})
+	bot.skipAgeFilter = true
+	now := time.Now().Unix()
+	bot.HandleUpdate(context.Background(), tgUpdate{
+		UpdateID: 1,
+		Message: &tgMessage{
+			MessageID: 10, Date: now, Chat: tgChat{ID: 1001, Type: "private"}, From: &tgUser{ID: 1001}, Text: "/clients",
+		},
+	})
+	calls := mock.allCalls()
+	if len(calls) == 0 {
+		t.Fatalf("expected /clients response")
+	}
+	last := calls[len(calls)-1]
+	assertCallbackLengths(t, last)
+	if !strings.Contains(last.PayloadRaw, "🟢") || !strings.Contains(last.PayloadRaw, "Dom25") || !strings.Contains(last.PayloadRaw, "32с назад") || !strings.Contains(last.PayloadRaw, "↓2.0 KiB ↑1.0 KiB") {
+		t.Fatalf("expected live online Dom25 client status and client-direction bytes, payload=%s", last.PayloadRaw)
+	}
+	if !strings.Contains(last.PayloadRaw, "vps:rfcs:0") {
+		t.Fatalf("expected refresh button vps:rfcs:0 on clients list, payload=%s", last.PayloadRaw)
+	}
+
+	// Clicking manual refresh after state flips to offline (10m ago) must update via vps:rfcs:0
+	mu.Lock()
+	isOnline = false
+	hsAge = 600
+	mu.Unlock()
+	mock.resetCalls()
+	bot.HandleUpdate(context.Background(), tgUpdate{
+		UpdateID: 2,
+		CallbackQuery: &tgCallbackQuery{
+			ID: "cb_rf", From: tgUser{ID: 1001}, Message: &tgMessage{MessageID: 11, Chat: tgChat{ID: 1001, Type: "private"}}, Data: "vps:rfcs:0",
+		},
+	})
+	calls = mock.allCalls()
+	if len(calls) == 0 || !strings.Contains(calls[len(calls)-1].PayloadRaw, "offline (10м назад)") {
+		t.Fatalf("expected offline handshake age after manual refresh, calls=%+v", calls)
+	}
+	_ = srvView
 }

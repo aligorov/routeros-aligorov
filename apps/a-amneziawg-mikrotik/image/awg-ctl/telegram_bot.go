@@ -1033,6 +1033,7 @@ func (b *TGBot) dispatchCommand(ctx context.Context, st AppSettings, msg *tgMess
 	case "id", "whoami", "topic":
 		b.cmdID(ctx, st, msg, chatID, threadID, auth)
 	case "status":
+		b.refreshStaleVPS(ctx, 20*time.Second, "")
 		txt, rows := b.renderStatus()
 		_, _ = b.sendMessage(ctx, st, chatID, threadID, msg.MessageID, txt, rows)
 	case "ping":
@@ -1061,6 +1062,7 @@ func (b *TGBot) dispatchCommand(ctx context.Context, st AppSettings, msg *tgMess
 	case "check":
 		b.cmdCheckRule(ctx, st, msg, chatID, threadID, args)
 	case "vps":
+		b.refreshStaleVPS(ctx, 15*time.Second, "")
 		txt, rows := b.renderVPSMenu()
 		_, _ = b.sendMessage(ctx, st, chatID, threadID, msg.MessageID, txt, rows)
 	case "addvps":
@@ -1068,6 +1070,7 @@ func (b *TGBot) dispatchCommand(ctx context.Context, st AppSettings, msg *tgMess
 	case "newclient":
 		b.cmdNewClient(ctx, st, msg, chatID, threadID, key, args)
 	case "clients":
+		b.refreshStaleVPS(ctx, 15*time.Second, "")
 		txt, rows := b.renderAllClients(0)
 		_, _ = b.sendMessage(ctx, st, chatID, threadID, msg.MessageID, txt, rows)
 	case "ros":

@@ -965,7 +965,7 @@
     </div>
     <div class="grid" style="margin-bottom:8px">
       <div><label class="mut">Порт API (по умолч. 8443)</label><input id="vpsPort" type="number" value="8443"></div>
-      <div><label class="mut">Авто-проверка ротации (мин)</label><input id="vpsPoll" type="number" value="15"></div>
+      <div><label class="mut">Интервал опроса (мин)</label><input id="vpsPoll" type="number" value="2"></div>
     </div>
     <div style="margin-bottom:8px">
       <label class="mut">Admin-токен управления (<code>awg_adm_...</code>)</label>
@@ -1235,7 +1235,7 @@ function showTab(id, btn) {
   }
   document.body.classList.toggle('fullpane', id === 'logs' || id === 'term');
   if (id === 'configs') reloadActiveEditorIfClean();
-  if (id === 'keygen') loadVPSFleet();
+  if (id === 'keygen') loadVPSFleet(true);
   if (id === 'rules') { loadRules(); loadSettingsIntoGeo(); }
   if (id === 'settings' && !routerSettingsBaseline) loadSettings();
   if (id === 'logs') scrollLogsBottom();
@@ -3836,10 +3836,32 @@ function fallbackCopy(txt, okMsg) {
   document.body.removeChild(ta);
 }
 
-async function loadVPSFleet() {
+function fmtShortAge(sec) {
+  const s = Number(sec);
+  if (!Number.isFinite(s) || s < 0) return '';
+  if (s < 60) return s + 's';
+  if (s < 3600) return Math.floor(s / 60) + 'м ' + (s % 60 ? (s % 60) + 's' : '').trim();
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return m ? `${h}ч ${m}м` : `${h}ч`;
+}
+
+let vpsRefreshInFlight = false;
+async function loadVPSFleet(live = false) {
   try {
-    vpsFleetData = await api('/api/vps');
-    renderVPSFleet();
+    if (!live || !(vpsFleetData.servers || []).length) {
+      vpsFleetData = await api('/api/vps');
+      renderVPSFleet();
+    }
+    if (live && !vpsRefreshInFlight) {
+      vpsRefreshInFlight = true;
+      try {
+        vpsFleetData = await api('/api/vps?refresh=1');
+        renderVPSFleet();
+      } finally {
+        vpsRefreshInFlight = false;
+      }
+    }
   } catch (e) {
     const box = document.getElementById('vpsServersList');
     if (box) box.innerHTML = `<span style="color:var(--bad)">Ошибка загрузки VPS: ${esc(e.message)}</span>`;
@@ -3891,6 +3913,7 @@ function renderVPSFleet() {
         ? `<span class="badge purp">🎭 ${esc(presetLabelByID(s.last_preset, s))}${s.last_port ? ' · :' + s.last_port : ''}</span>` : '';
       const epBadge = s.last_endpoint
         ? `<span class="badge info">🌐 ${esc(s.last_endpoint)} (${esc(s.last_endpoint_mode || 'ipv4')})</span>` : '';
+      const checkedAgo = s.last_checked_at ? fmtTimeAgo(s.last_checked_at) : '';
       return `<div class="prof-row ${activeSel ? 'is-primary' : ''}">
         <div style="display:grid;gap:4px">
           <div class="row" style="gap:6px">
@@ -3898,6 +3921,7 @@ function renderVPSFleet() {
             <span class="mut">${esc(s.api_host)}:${s.api_port || 8443}</span>
             ${statusBadge} ${maskBadge} ${epBadge}
             <span class="badge dim">Клиентов: ${s.client_count || 0}</span>
+            ${checkedAgo ? `<span class="mut" style="font-size:.78rem">опрос: ${esc(checkedAgo)}</span>` : ''}
           </div>
           ${s.last_error ? `<div style="color:var(--bad);font-size:.78rem">${esc(s.last_error)}</div>` : ''}
         </div>
@@ -3938,9 +3962,10 @@ function renderVPSFleet() {
   }
 
   tbody.innerHTML = filtered.map(c => {
+    const hsAge = (typeof c.handshake_age_sec === 'number' && c.handshake_age_sec >= 0) ? fmtShortAge(c.handshake_age_sec) : '';
     const onlineBadge = c.is_online
-      ? `<span class="badge ok">Online</span>`
-      : `<span class="badge dim">Offline</span>`;
+      ? `<span class="badge ok">Online${hsAge ? ' · ' + hsAge : ''}</span>`
+      : `<span class="badge dim">Offline${hsAge ? ' · ' + hsAge : ''}</span>`;
     const traffic = `↓${fmtBytes(c.tx_bytes || 0)} / ↑${fmtBytes(c.rx_bytes || 0)}`;
     const epTag = c.endpoint_mode && c.endpoint_mode !== 'server'
       ? `<span class="badge warn" style="margin-left:4px">${esc(c.endpoint_mode)}</span>` : '';
@@ -4000,7 +4025,7 @@ function openVPSModal(vpsID = '') {
   document.getElementById('vpsName').value = srv ? srv.name : '';
   document.getElementById('vpsHost').value = srv ? srv.api_host : '';
   document.getElementById('vpsPort').value = srv ? (srv.api_port || 8443) : 8443;
-  document.getElementById('vpsPoll').value = srv ? (srv.poll_interval_min || 15) : 15;
+  document.getElementById('vpsPoll').value = srv ? (srv.poll_interval_min || 2) : 2;
   document.getElementById('vpsAdminTok').value = '';
   document.getElementById('vpsAdminTok').placeholder = srv && srv.admin_token_set ? 'Токен сохранён (введите новый для замены)' : 'awg_adm_...';
   document.getElementById('vpsTLSPin').value = srv ? (srv.tls_pin_sha256 || '') : '';
@@ -4024,7 +4049,7 @@ async function saveVPSServer(btn) {
     name: document.getElementById('vpsName').value.trim(),
     api_host: document.getElementById('vpsHost').value.trim(),
     api_port: parseInt(document.getElementById('vpsPort').value, 10) || 8443,
-    poll_interval_min: parseInt(document.getElementById('vpsPoll').value, 10) || 15,
+    poll_interval_min: parseInt(document.getElementById('vpsPoll').value, 10) || 2,
     admin_token: document.getElementById('vpsAdminTok').value.trim(),
     tls_pin_sha256: document.getElementById('vpsTLSPin').value.trim(),
     use_https: document.getElementById('vpsHTTPS').checked,
@@ -4504,7 +4529,13 @@ initDoHCatalog();
 termAppend('Web Terminal (AmneziaWG 3.1). Выберите кнопку сверху или введите команду.\n', 'term-dim');
 document.addEventListener('visibilitychange', () => { if (!document.hidden && authState.authenticated) refresh(true); });
 checkAuthStatus().then(ok => { if (ok) refresh(true); });
-setInterval(() => refresh(false), 10000);
+setInterval(() => {
+  refresh(false);
+  const vpsTab = document.getElementById('tab-keygen');
+  if (authState.authenticated && !document.hidden && vpsTab && !vpsTab.classList.contains('hide')) {
+    loadVPSFleet(true);
+  }
+}, 10000);
 </script>
 </body>
 </html>
