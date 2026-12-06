@@ -1,5 +1,5 @@
 name: A-amneziawg-mikrotik
-descr: "AmneziaWG 3.1 (v1.7.21) — RouterOS dashboard and DNS source diagnostics, BGP route comments, configurable DNS route lifetime, RSC address-list sync, dual-stack IPv6, multi-tunnel failover, DoH, GeoSite/GeoIP, VPS management and backups"
+descr: "AmneziaWG 3.1 (v1.7.22) — DNS hostnames in RouterOS BGP route comments, RouterOS dashboard, configurable DNS route lifetime, RSC address-list sync, dual-stack IPv6, multi-tunnel failover, DoH, GeoSite/GeoIP, VPS management and backups"
 page: https://github.com/aligorov/routeros-aligorov/tree/main/apps/a-amneziawg-mikrotik
 category: networking
 icon: icon.png

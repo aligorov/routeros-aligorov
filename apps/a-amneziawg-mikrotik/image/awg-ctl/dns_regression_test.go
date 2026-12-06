@@ -249,7 +249,7 @@ func TestBGPWaitForDNSAnnouncementTracksEstablishedSession(t *testing.T) {
 	speaker.stopCh = make(chan struct{})
 	addr := netip.MustParseAddr("198.51.100.40")
 	addresses := []DNSAddress{{Addr: addr}}
-	write := map[netip.Prefix]bgpRuleCommunity{netip.PrefixFrom(addr, 32): 0}
+	write := map[netip.Prefix]bgpRouteCommunities{netip.PrefixFrom(addr, 32): {}}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	speaker.recordAnnouncements(make(chan struct{}), write)

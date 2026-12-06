@@ -272,6 +272,8 @@ type ROSClient struct {
 	syncMu                  rosOperationMutex
 	bgpCommentRuleKey       string    // guarded by syncMu
 	bgpCommentRuleNextCheck time.Time // guarded by syncMu
+	bgpCommentPolicyKey     string    // guarded by syncMu
+	bgpDNSCommentNextWrite  time.Time // guarded by syncMu
 	rscNext                 time.Time // guarded by syncMu
 	rscBlockedUntil         time.Time // guarded by syncMu
 	rscJournalError         error     // guarded by syncMu
@@ -731,14 +733,18 @@ func (c *ROSClient) refreshBGPDesiredPrefixes() {
 	}
 
 	communities := rosBGPRouteCommunities(rosProxyRuleComments(pol.RulesSnapshot()))
-	all := make(map[netip.Prefix]bgpRuleCommunity)
+	ruleCommunityIDs := make(map[bgpRuleCommunity]struct{}, len(communities))
+	for _, community := range communities {
+		ruleCommunityIDs[community] = struct{}{}
+	}
+	all := make(map[netip.Prefix]bgpRouteCommunities)
 
 	if pol != nil && conn.syncPolicyCIDRs {
 		plan := pol.ComputeRouterOSPrefixes(conn.staticPrefixLimit, exclude...)
 		for _, pfx := range plan.Prefixes {
 			m := pfx.Masked()
 			if _, ok := all[m]; !ok {
-				all[m] = communities[plan.PrefixRules[m]]
+				all[m] = bgpRouteCommunities{Rule: communities[plan.PrefixRules[m]]}
 			}
 		}
 		c.mu.Lock()
@@ -770,7 +776,14 @@ func (c *ROSClient) refreshBGPDesiredPrefixes() {
 		for addr, entry := range c.bgpDynamicLeases(dynStore) {
 			pfx := netip.PrefixFrom(addr, 32)
 			if _, ok := all[pfx]; !ok {
-				all[pfx] = communities[entry.Rule]
+				labels := bgpRouteCommunities{Rule: communities[entry.Rule]}
+				if labels.Rule != 0 {
+					dns := bgpDNSCommunity(entry.Rule, entry.Domain)
+					if _, reserved := ruleCommunityIDs[dns]; !reserved {
+						labels.DNS = dns
+					}
+				}
+				all[pfx] = labels
 			}
 		}
 		c.mu.Lock()
@@ -782,7 +795,7 @@ func (c *ROSClient) refreshBGPDesiredPrefixes() {
 		if mgr != nil && (!c.bgpHealthChecked || c.status.BGPPathError != "") {
 			all = nil
 		}
-		c.bgpSpeaker.SetDesiredRoutes(all)
+		c.bgpSpeaker.SetDesiredRouteCommunities(all)
 	}
 	c.mu.Unlock()
 }
@@ -1208,7 +1221,6 @@ func (c *ROSClient) syncLocked(parent context.Context, mgr *TunnelManager, isPer
 		}
 		var dnsErr error
 		if enabled && pol != nil {
-			c.syncBGPRouteComments(ctx, conn, pol)
 			hCtx, hCancel := context.WithTimeout(ctx, 5*time.Second)
 			c.harvestROSDNSCache(hCtx, conn, mgr)
 			hCancel()
@@ -1217,6 +1229,13 @@ func (c *ROSClient) syncLocked(parent context.Context, mgr *TunnelManager, isPer
 			}
 		}
 		c.recheckPendingBGP(ctx)
+		if enabled && pol != nil {
+			var leases map[netip.Addr]DynEntry
+			if dynStore != nil {
+				leases = dynStore.Snapshot()
+			}
+			c.syncBGPRouteComments(ctx, conn, pol, leases)
+		}
 		c.refreshBGPDesiredPrefixes()
 		if enabled && dnsErr == nil {
 			dnsErr = c.reconcilePendingRoutingMode(ctx, conn)

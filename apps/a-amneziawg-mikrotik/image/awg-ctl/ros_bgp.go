@@ -56,6 +56,11 @@ type ROSBGPStatus struct {
 	LastTransition       string `json:"bgp_last_transition,omitempty"`
 }
 
+type bgpRouteCommunities struct {
+	Rule bgpRuleCommunity
+	DNS  bgpRuleCommunity
+}
+
 // ROSBGPSpeaker is a pure-stdlib RFC 4271 + RFC 6793 (4-byte AS) BGP speaker
 // that dials MikroTik RouterOS and incrementally announces/withdraws IPv4 prefixes.
 type ROSBGPSpeaker struct {
@@ -63,7 +68,7 @@ type ROSBGPSpeaker struct {
 
 	mu      sync.Mutex
 	cfg     ROSBGPConfig
-	desired map[netip.Prefix]bgpRuleCommunity
+	desired map[netip.Prefix]bgpRouteCommunities
 
 	stopCh   chan struct{}
 	doneCh   chan struct{}
@@ -73,7 +78,7 @@ type ROSBGPSpeaker struct {
 	state          string
 	establishedAt  time.Time
 	announcedCount int
-	announced      map[netip.Prefix]bgpRuleCommunity
+	announced      map[netip.Prefix]bgpRouteCommunities
 	announceChange chan struct{}
 	onAnnouncement func([]netip.Prefix)
 	lastErr        string
@@ -83,7 +88,7 @@ type ROSBGPSpeaker struct {
 func NewROSBGPSpeaker(logger *RingLogger) *ROSBGPSpeaker {
 	return &ROSBGPSpeaker{
 		logger:  logger,
-		desired: make(map[netip.Prefix]bgpRuleCommunity),
+		desired: make(map[netip.Prefix]bgpRouteCommunities),
 		state:   "disabled",
 	}
 }
@@ -170,16 +175,24 @@ func (s *ROSBGPSpeaker) Close() {
 }
 
 func (s *ROSBGPSpeaker) SetDesiredPrefixes(prefixes []netip.Prefix) {
-	routes := make(map[netip.Prefix]bgpRuleCommunity, len(prefixes))
+	routes := make(map[netip.Prefix]bgpRouteCommunities, len(prefixes))
 	for _, p := range prefixes {
-		routes[p] = 0
+		routes[p] = bgpRouteCommunities{}
 	}
-	s.SetDesiredRoutes(routes)
+	s.SetDesiredRouteCommunities(routes)
 }
 
 func (s *ROSBGPSpeaker) SetDesiredRoutes(routes map[netip.Prefix]bgpRuleCommunity) {
-	next := make(map[netip.Prefix]bgpRuleCommunity, len(routes))
-	for p, community := range routes {
+	withCommunities := make(map[netip.Prefix]bgpRouteCommunities, len(routes))
+	for prefix, rule := range routes {
+		withCommunities[prefix] = bgpRouteCommunities{Rule: rule}
+	}
+	s.SetDesiredRouteCommunities(withCommunities)
+}
+
+func (s *ROSBGPSpeaker) SetDesiredRouteCommunities(routes map[netip.Prefix]bgpRouteCommunities) {
+	next := make(map[netip.Prefix]bgpRouteCommunities, len(routes))
+	for p, communities := range routes {
 		if !p.IsValid() {
 			continue
 		}
@@ -187,7 +200,7 @@ func (s *ROSBGPSpeaker) SetDesiredRoutes(routes map[netip.Prefix]bgpRuleCommunit
 		if !m.Addr().Is4() || m.Bits() <= 0 || m.Bits() > 32 {
 			continue
 		}
-		next[m] = community
+		next[m] = communities
 	}
 
 	s.mu.Lock()
@@ -275,7 +288,7 @@ func (s *ROSBGPSpeaker) notifyAnnounceChangeLocked() {
 	}
 }
 
-func (s *ROSBGPSpeaker) recordAnnouncements(stop <-chan struct{}, announced map[netip.Prefix]bgpRuleCommunity) {
+func (s *ROSBGPSpeaker) recordAnnouncements(stop <-chan struct{}, announced map[netip.Prefix]bgpRouteCommunities) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopCh != stop || s.state != "established" {
@@ -332,7 +345,7 @@ func (s *ROSBGPSpeaker) waitForDNSAnnouncements(ctx context.Context, addresses [
 	}
 }
 
-func (s *ROSBGPSpeaker) desiredSnapshot() map[netip.Prefix]bgpRuleCommunity {
+func (s *ROSBGPSpeaker) desiredSnapshot() map[netip.Prefix]bgpRouteCommunities {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return maps.Clone(s.desired)
@@ -488,7 +501,7 @@ func (s *ROSBGPSpeaker) runSession(cfg ROSBGPConfig, peerAddr string, stopCh <-c
 			peerAddr, peerOpen.ASN, cfg.LocalAS, useAS4, isIBGP)
 	}
 
-	announced := make(map[netip.Prefix]bgpRuleCommunity)
+	announced := make(map[netip.Prefix]bgpRouteCommunities)
 	s.setState("established", 0, "")
 
 	type incomingMsg struct {
@@ -534,16 +547,16 @@ func (s *ROSBGPSpeaker) runSession(cfg ROSBGPConfig, peerAddr string, stopCh <-c
 				withdraw = append(withdraw, p)
 			}
 		}
-		announce := make(map[bgpRuleCommunity][]netip.Prefix)
-		for p, community := range want {
-			if current, ok := announced[p]; forceRefresh || !ok || current != community {
-				announce[community] = append(announce[community], p)
+		announce := make(map[bgpRouteCommunities][]netip.Prefix)
+		for p, communities := range want {
+			if current, ok := announced[p]; forceRefresh || !ok || current != communities {
+				announce[communities] = append(announce[communities], p)
 			}
 		}
 		sortPrefixes(withdraw)
 
 		if len(withdraw) > 0 {
-			frames := buildBGPUpdateChunks(nil, withdraw, cfg.LocalAS, cfg.NextHop, useAS4, isIBGP)
+			frames := buildBGPUpdateChunks(nil, withdraw, cfg.LocalAS, cfg.NextHop, useAS4, isIBGP, bgpRouteCommunities{})
 			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			for _, f := range frames {
 				if err := writeAll(conn, f); err != nil {
@@ -556,15 +569,21 @@ func (s *ROSBGPSpeaker) runSession(cfg ROSBGPConfig, peerAddr string, stopCh <-c
 			}
 		}
 
-		communities := make([]bgpRuleCommunity, 0, len(announce))
-		for community := range announce {
-			communities = append(communities, community)
+		communitySets := make([]bgpRouteCommunities, 0, len(announce))
+		for communities := range announce {
+			communitySets = append(communitySets, communities)
 		}
-		sort.Slice(communities, func(i, j int) bool { return communities[i] < communities[j] })
-		for _, community := range communities {
-			prefixes := announce[community]
+		sort.Slice(communitySets, func(i, j int) bool {
+			left, right := communitySets[i], communitySets[j]
+			if left.Rule != right.Rule {
+				return left.Rule < right.Rule
+			}
+			return left.DNS < right.DNS
+		})
+		for _, communities := range communitySets {
+			prefixes := announce[communities]
 			sortPrefixes(prefixes)
-			frames := buildBGPUpdateChunks(prefixes, nil, cfg.LocalAS, cfg.NextHop, useAS4, isIBGP, community)
+			frames := buildBGPUpdateChunks(prefixes, nil, cfg.LocalAS, cfg.NextHop, useAS4, isIBGP, communities)
 			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			for _, f := range frames {
 				if err := writeAll(conn, f); err != nil {
@@ -573,7 +592,7 @@ func (s *ROSBGPSpeaker) runSession(cfg ROSBGPConfig, peerAddr string, stopCh <-c
 			}
 			_ = conn.SetWriteDeadline(time.Time{})
 			for _, p := range prefixes {
-				announced[p] = community
+				announced[p] = communities
 			}
 			s.handleAnnouncements(stopCh, prefixes)
 		}
@@ -745,7 +764,7 @@ func encodeBGPPfx(p netip.Prefix) []byte {
 	return out
 }
 
-func buildBGPPathAttrs(localAS uint32, nextHop netip.Addr, useAS4, isIBGP bool, community bgpRuleCommunity) []byte {
+func buildBGPPathAttrs(localAS uint32, nextHop netip.Addr, useAS4, isIBGP bool, communities bgpRouteCommunities) []byte {
 	var attrs []byte
 	// 1. ORIGIN (well-known mandatory, flags=0x40, code=1, len=1, IGP=0)
 	attrs = append(attrs, 0x40, 1, 1, 0)
@@ -778,16 +797,24 @@ func buildBGPPathAttrs(localAS uint32, nextHop netip.Addr, useAS4, isIBGP bool, 
 	if isIBGP {
 		attrs = append(attrs, 0x40, 5, 4, 0, 0, 0, 100)
 	}
-	if community != 0 {
-		// RFC 8092: optional transitive type 32, a three-field unsigned tuple.
-		attrs = append(attrs, 0xc0, 32, 12)
-		attrs = binary.BigEndian.AppendUint32(attrs, localAS)
-		attrs = binary.BigEndian.AppendUint64(attrs, uint64(community))
+	if communities.Rule != 0 || communities.DNS != 0 {
+		// RFC 8092 type 32 carries all 12-byte communities in one attribute.
+		attrs = append(attrs, 0xc0, 32, 0)
+		lengthIndex := len(attrs) - 1
+		tags := [...]bgpRuleCommunity{communities.Rule, communities.DNS}
+		for i, tag := range tags {
+			if tag == 0 || (i == 1 && tag == tags[0]) {
+				continue
+			}
+			attrs = binary.BigEndian.AppendUint32(attrs, localAS)
+			attrs = binary.BigEndian.AppendUint64(attrs, uint64(tag))
+		}
+		attrs[lengthIndex] = byte(len(attrs) - lengthIndex - 1)
 	}
 	return attrs
 }
 
-func buildBGPUpdateChunks(announce, withdraw []netip.Prefix, localAS uint32, nextHop netip.Addr, useAS4, isIBGP bool, communities ...bgpRuleCommunity) [][]byte {
+func buildBGPUpdateChunks(announce, withdraw []netip.Prefix, localAS uint32, nextHop netip.Addr, useAS4, isIBGP bool, communities bgpRouteCommunities) [][]byte {
 	var frames [][]byte
 
 	// Chunked WITHDRAW updates.
@@ -810,11 +837,7 @@ func buildBGPUpdateChunks(announce, withdraw []netip.Prefix, localAS uint32, nex
 
 	// Chunked ANNOUNCE updates.
 	if len(announce) > 0 {
-		var community bgpRuleCommunity
-		if len(communities) > 0 {
-			community = communities[0]
-		}
-		attrs := buildBGPPathAttrs(localAS, nextHop, useAS4, isIBGP, community)
+		attrs := buildBGPPathAttrs(localAS, nextHop, useAS4, isIBGP, communities)
 		maxNLRI := bgpChunkMaxBytes - len(attrs)
 		if maxNLRI < 16 {
 			maxNLRI = 16

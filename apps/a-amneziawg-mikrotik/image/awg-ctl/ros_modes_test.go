@@ -584,11 +584,14 @@ func TestBGPWireAndLiveSessionAnnounceWithdraw(t *testing.T) {
 	peerPort := ln.Addr().(*net.TCPAddr).Port
 
 	type peerEvent struct {
-		msgType   byte
-		withdrawn []netip.Prefix
-		nlri      []netip.Prefix
-		ruleTag   bgpRuleCommunity
-		ruleAS    uint32
+		msgType        byte
+		withdrawn      []netip.Prefix
+		nlri           []netip.Prefix
+		communityAttrs int
+		ruleTag        bgpRuleCommunity
+		ruleAS         uint32
+		dnsTag         bgpRuleCommunity
+		dnsAS          uint32
 	}
 	eventsCh := make(chan peerEvent, 16)
 
@@ -633,9 +636,16 @@ func TestBGPWireAndLiveSessionAnnounceWithdraw(t *testing.T) {
 						attrs := p[4+wLen : 4+wLen+paLen]
 						for len(attrs) >= 3 && 3+int(attrs[2]) <= len(attrs) {
 							size := 3 + int(attrs[2])
-							if attrs[0] == 0xc0 && attrs[1] == 32 && size == 15 {
-								ev.ruleAS = binary.BigEndian.Uint32(attrs[3:7])
-								ev.ruleTag = bgpRuleCommunity(binary.BigEndian.Uint64(attrs[7:15]))
+							if attrs[0] == 0xc0 && attrs[1] == 32 {
+								ev.communityAttrs++
+								if size == 15 || size == 27 {
+									ev.ruleAS = binary.BigEndian.Uint32(attrs[3:7])
+									ev.ruleTag = bgpRuleCommunity(binary.BigEndian.Uint64(attrs[7:15]))
+								}
+								if size == 27 {
+									ev.dnsAS = binary.BigEndian.Uint32(attrs[15:19])
+									ev.dnsTag = bgpRuleCommunity(binary.BigEndian.Uint64(attrs[19:27]))
+								}
 							}
 							attrs = attrs[size:]
 						}
@@ -685,11 +695,30 @@ func TestBGPWireAndLiveSessionAnnounceWithdraw(t *testing.T) {
 		speaker.SetDesiredRoutes(map[netip.Prefix]bgpRuleCommunity{prefix: tag, additional: 0})
 		select {
 		case ev := <-eventsCh:
-			if ev.msgType != bgpMsgUpdate || len(ev.withdrawn) != 0 || len(ev.nlri) != 1 || ev.nlri[0] != prefix || ev.ruleTag != tag || ev.ruleAS != 65511 {
+			if ev.msgType != bgpMsgUpdate || len(ev.withdrawn) != 0 || len(ev.nlri) != 1 || ev.nlri[0] != prefix ||
+				ev.communityAttrs != 1 || ev.ruleTag != tag || ev.ruleAS != 65511 || ev.dnsTag != 0 {
 				t.Fatalf("expected route community update for %s, got %+v", prefix, ev)
 			}
 		case <-time.After(4 * time.Second):
 			t.Fatal("timed out waiting for BGP route community update")
+		}
+	}
+
+	const dnsA bgpRuleCommunity = 0xccdd334412ab5699
+	const dnsB bgpRuleCommunity = 0xaa625d258abcdefa
+	for _, dnsTag := range []bgpRuleCommunity{dnsA, dnsB} {
+		speaker.SetDesiredRouteCommunities(map[netip.Prefix]bgpRouteCommunities{
+			prefix:     {Rule: commentB},
+			additional: {Rule: commentA, DNS: dnsTag},
+		})
+		select {
+		case ev := <-eventsCh:
+			if ev.msgType != bgpMsgUpdate || len(ev.withdrawn) != 0 || len(ev.nlri) != 1 || ev.nlri[0] != additional ||
+				ev.communityAttrs != 1 || ev.ruleTag != commentA || ev.ruleAS != 65511 || ev.dnsTag != dnsTag || ev.dnsAS != 65511 {
+				t.Fatalf("expected DNS community update for %s with rule fallback, got %+v", additional, ev)
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatal("timed out waiting for BGP DNS community update")
 		}
 	}
 
@@ -711,7 +740,7 @@ func TestBGPWireAndLiveSessionAnnounceWithdraw(t *testing.T) {
 		b := byte(i & 0xFF)
 		many = append(many, netip.MustParsePrefix("100."+strconv.Itoa(int(a))+"."+strconv.Itoa(int(b))+".1/32"))
 	}
-	frames := buildBGPUpdateChunks(many, nil, 65511, netip.MustParseAddr("172.18.0.99"), true, false)
+	frames := buildBGPUpdateChunks(many, nil, 65511, netip.MustParseAddr("172.18.0.99"), true, false, bgpRouteCommunities{Rule: commentA, DNS: dnsA})
 	if len(frames) < 2 {
 		t.Fatalf("expected multiple chunked BGP UPDATE frames for 1500 prefixes, got %d", len(frames))
 	}
