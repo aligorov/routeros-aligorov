@@ -2218,13 +2218,44 @@ func (w *WebServer) handleSaveRules(rw http.ResponseWriter, r *http.Request) {
 	writeJSON(rw, http.StatusOK, resp)
 }
 
+type ruleTestDNSObservation struct {
+	Name      string    `json:"name"`
+	Address   string    `json:"address"`
+	Rule      string    `json:"rule"`
+	State     string    `json:"state"`
+	ExpiresAt time.Time `json:"expires_at,omitzero"`
+}
+
 func (w *WebServer) handleTestRule(rw http.ResponseWriter, r *http.Request) {
 	if w.policy == nil {
 		writeJSON(rw, http.StatusServiceUnavailable, map[string]string{"error": "policy engine unavailable"})
 		return
 	}
-	q := r.URL.Query().Get("q")
-	writeJSON(rw, http.StatusOK, w.policy.TestQuery(q))
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	addr, err := netip.ParseAddr(q)
+	matchQuery := q
+	if err != nil {
+		if prefix, err := netip.ParsePrefix(q); err == nil && prefix.Addr().Is4() && prefix.Bits() == 32 {
+			addr = prefix.Addr()
+			matchQuery = addr.String()
+		}
+	}
+	resp := struct {
+		MatchResult
+		RouterOSDNS *ruleTestDNSObservation `json:"routeros_dns,omitempty"`
+	}{MatchResult: w.policy.TestQuery(matchQuery)}
+	resp.Query = q
+	if addr.Is4() && w.ros != nil {
+		if entry, ok := w.ros.dynStore.lookupDNSRoute(addr); ok && entry.Domain != "" {
+			source := ruleTestDNSObservation{Name: entry.Domain, Address: addr.String(), Rule: entry.Rule, State: "pending"}
+			if entry.DNSExpiresAt.IsZero() {
+				source.State = "learned"
+				source.ExpiresAt = entry.ExpiresAt
+			}
+			resp.RouterOSDNS = &source
+		}
+	}
+	writeJSON(rw, http.StatusOK, resp)
 }
 
 func (w *WebServer) handleGeoStatus(rw http.ResponseWriter, _ *http.Request) {

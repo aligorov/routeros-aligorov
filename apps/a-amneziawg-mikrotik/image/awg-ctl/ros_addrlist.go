@@ -360,6 +360,17 @@ func (s *DynIPStore) evictOldestLocked() {
 	}
 }
 
+// lookupDNSRoute reads one live entry without triggering expiration or writes.
+func (s *DynIPStore) lookupDNSRoute(addr netip.Addr) (DynEntry, bool) {
+	if s == nil {
+		return DynEntry{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.entries[addr.String()]
+	return entry, ok && (entry.ExpiresAt.IsZero() || entry.ExpiresAt.After(time.Now()))
+}
+
 func (s *DynIPStore) Snapshot() map[netip.Addr]DynEntry {
 	now := time.Now().UTC()
 	s.mu.Lock()

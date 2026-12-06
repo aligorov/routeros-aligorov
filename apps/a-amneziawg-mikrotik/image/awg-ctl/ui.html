@@ -62,6 +62,27 @@
   .tab { background:transparent; border:1px solid transparent; color:var(--mut); padding:6px 12px; border-radius:7px; font-weight:500; }
   .tab:hover:not(.active) { color:var(--tx); background:rgba(255,255,255,.04); filter:none; }
   .tab.active { background:var(--acc); border-color:var(--acc); color:#fff; font-weight:600; }
+  button:focus-visible, a:focus-visible, summary:focus-visible { outline:2px solid #93c5fd; outline-offset:2px; }
+  .tab-pane { min-width:0; }
+  .section-head { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px; }
+  .section-head h2 { margin:0; font-size:1rem; }
+  .dashboard-facts { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr)); gap:8px; margin:0; }
+  .dashboard-facts > div { min-width:0; padding:9px 11px; border:1px solid var(--bd); border-radius:7px; background:var(--sub); }
+  .dashboard-facts dt { color:var(--mut); font-size:.76rem; }
+  .dashboard-facts dd { margin:4px 0 0; font-size:.87rem; overflow-wrap:anywhere; }
+  .status-notices { margin:10px 0 0; padding-left:19px; font-size:.81rem; color:#fcd34d; overflow-wrap:anywhere; }
+  .status-notices li + li { margin-top:4px; }
+  .table-scroll { overflow-x:auto; max-width:100%; }
+  .section-nav { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:12px; }
+  .section-nav button { background:var(--card); }
+  #tab-settings > .card { scroll-margin-top:12px; scroll-margin-bottom:110px; }
+  .settings-group { border:1px solid var(--bd); border-radius:8px; padding:10px 12px; margin-top:12px; }
+  .settings-group > summary { cursor:pointer; font-size:.87rem; font-weight:600; }
+  .settings-group > :not(summary):first-of-type { margin-top:10px; }
+  .settings-fields label:not(.chk) { display:block; margin-bottom:4px; }
+  .settings-fields textarea { min-height:88px; }
+  .settings-fields .grid, .settings-fields > .grid { margin-bottom:10px; }
+  .settings-note { margin:6px 0 10px; }
   .hide { display:none !important; }
   label.chk { display:flex; gap:8px; align-items:center; cursor:pointer; font-size:.85rem; }
 
@@ -79,6 +100,38 @@
   .prof-row.is-editing { border-color:var(--warn); box-shadow:0 0 0 1px rgba(245,158,11,.28); }
   .modal-head { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:12px; }
   .settings-savebar { position:sticky; bottom:10px; z-index:40; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; background:rgba(15,23,42,.96); border:1px solid rgba(59,130,246,.4); border-radius:10px; padding:12px 16px; margin-top:14px; box-shadow:0 8px 24px rgba(0,0,0,.5); backdrop-filter:blur(6px); }
+
+  .rule-field { display:grid; gap:4px; min-width:0; }
+  .rule-toolbar { justify-content:space-between; margin-bottom:12px; }
+  .rule-toolbar h2 { margin:0; }
+  .rule-check { display:grid; gap:8px; background:var(--sub); border:1px solid var(--bd); border-radius:8px; padding:10px 12px; margin-bottom:14px; }
+  .rule-check-form { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:end; gap:8px; }
+  .rule-check-result { overflow-wrap:anywhere; }
+  .rule-result-details { display:grid; gap:3px; margin-top:4px; }
+  .rule-builder { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.1fr) minmax(0,1.5fr) minmax(0,1.2fr) auto; align-items:end; gap:8px; }
+  .rule-builder, .rule-presets { border:0; padding:0; margin:0; min-inline-size:0; }
+  .rule-editor-options { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:end; gap:8px; margin:10px 0; }
+  .rule-editor-options select { width:auto; max-width:100%; }
+  .rule-options { padding:8px 0; }
+  .rule-options summary { width:fit-content; max-width:100%; cursor:pointer; font-size:.83rem; }
+  .rule-options[open] summary { margin-bottom:8px; }
+  .policy-list { margin:0; padding:0; list-style:none; border:1px solid var(--bd); border-radius:8px; }
+  .policy-rule { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:6px 14px; padding:6px 10px; }
+  .policy-rule + .policy-rule { border-top:1px solid var(--bd); }
+  .policy-rule-name { min-width:0; overflow-wrap:anywhere; }
+  .policy-rule-actions { gap:4px; }
+  .policy-rule-actions button { min-width:34px; min-height:30px; }
+  .rule-check button:focus-visible, .rule-builder button:focus-visible, .policy-rule-actions button:focus-visible, .rule-options summary:focus-visible { outline:2px solid var(--acc); outline-offset:2px; }
+  @media (max-width:800px) {
+    .rule-builder { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .rule-builder button { justify-self:start; }
+  }
+  @media (max-width:420px) {
+    .rule-check-form { grid-template-columns:minmax(0,1fr); }
+    .rule-check-form button { justify-self:start; }
+    .policy-rule { grid-template-columns:minmax(0,1fr); }
+    .policy-rule-actions { justify-content:flex-end; }
+  }
 
   /* Terminal */
   .term-box { background:#080c10; border:1px solid var(--bd); border-radius:8px; overflow:hidden; }
@@ -113,6 +166,10 @@
     .wrap { padding:10px; }
     .tab { padding:6px 8px; font-size:.79rem; flex:1 1 auto; text-align:center; }
     header .row button { flex:1 1 auto; }
+    .section-head .row { width:100%; }
+    .section-nav button { white-space:normal; }
+    .settings-savebar { bottom:0; padding:8px 10px; gap:6px; }
+    .settings-savebar #setMsg:empty { display:none; }
   }
 </style>
 </head>
@@ -128,26 +185,44 @@
       <div class="mut" id="meta">Загрузка...</div>
     </div>
     <div class="row" id="hdrBtns">
-      <button class="primary" onclick="tunnelAction('restart', this)">Перезапустить</button>
-      <button onclick="tunnelAction('up', this)">Поднять</button>
-      <button class="danger" onclick="tunnelAction('down', this)">Остановить</button>
-      <button onclick="refresh(true, this)">↻ Обновить статус</button>
+      <button onclick="refresh(true, this)">Обновить статус</button>
       <button id="btnLogout" class="sm hide" onclick="logoutWeb(this)">Выйти</button>
     </div>
   </header>
 
-  <nav class="tabs">
-    <button class="tab active" data-tab="status" onclick="showTab('status', this)">Статус</button>
-    <button class="tab" data-tab="configs" onclick="showTab('configs', this)">Конфиги (.conf)</button>
+  <nav class="tabs" aria-label="Разделы AWG">
+    <button class="tab active" data-tab="status" aria-current="page" onclick="showTab('status', this)">Обзор</button>
+    <button class="tab" data-tab="configs" onclick="showTab('configs', this)">Туннели</button>
+    <button class="tab" data-tab="rules" onclick="showTab('rules', this)">Маршрутизация</button>
     <button class="tab" data-tab="keygen" onclick="showTab('keygen', this)">VPS и клиенты</button>
-    <button class="tab" data-tab="rules" onclick="showTab('rules', this)">Правила / Geo</button>
     <button class="tab" data-tab="settings" onclick="showTab('settings', this)">Настройки</button>
+    <button class="tab" data-tab="logs" onclick="showTab('logs', this)">Журнал</button>
     <button class="tab" data-tab="term" onclick="showTab('term', this)">Терминал</button>
-    <button class="tab" data-tab="logs" onclick="showTab('logs', this)">Логи</button>
   </nav>
 
   <!-- STATUS -->
   <div id="tab-status" class="tab-pane">
+    <section class="card" aria-labelledby="routerStatusTitle">
+      <div class="section-head">
+        <h2 id="routerStatusTitle">MikroTik RouterOS</h2>
+        <div class="row">
+          <button onclick="checkROSSchema('rosOverviewSchemaOut', this)">Проверить схему</button>
+          <button onclick="openSettingsSection('settingsRouterOS')">Настройки RouterOS</button>
+        </div>
+      </div>
+      <div id="routerStatusContent"><span class="mut">Загрузка состояния…</span></div>
+      <div id="rosOverviewSchemaOut" class="hide" role="status" style="margin-top:10px"></div>
+    </section>
+    <section class="card" aria-labelledby="tunnelStatusTitle">
+      <div class="section-head" style="margin-bottom:0">
+        <h2 id="tunnelStatusTitle">Туннели</h2>
+        <div id="tunnelControls" class="row">
+          <button id="tunnelUp" class="primary" onclick="tunnelAction('up', this)" disabled>Поднять</button>
+          <button id="tunnelRestart" onclick="tunnelAction('restart', this)" disabled>Перезапустить</button>
+          <button id="tunnelDown" class="danger" onclick="tunnelAction('down', this)" disabled>Остановить</button>
+        </div>
+      </div>
+    </section>
     <div id="ifaces"></div>
     <div id="failoverCard" class="card"></div>
     <div id="pingHostCard" class="card">
@@ -167,7 +242,7 @@
           <option value="both">ICMP + TCP (both)</option>
         </select>
         <button id="btnFoPing" class="primary" onclick="runFailoverPing(this)">Проверить Ping</button>
-        <button id="btnFoSetHealthy" class="sm" onclick="applyPingAsHealthy(this)">Сделать целью HEALTHY</button>
+        <button id="btnFoSetHealthy" class="sm" onclick="stageProbeTarget(this)">Перенести в Failover</button>
       </div>
       <div id="pingHostOut" style="margin-top:8px"></div>
     </div>
@@ -304,116 +379,227 @@
   <!-- RULES & GEO -->
   <div id="tab-rules" class="tab-pane hide">
     <div class="card">
-      <h2>GeoSite & GeoIP базы</h2>
-      <div id="geoStatusBox" class="mut" style="margin-bottom:10px">Загрузка...</div>
-      <div class="grid" style="margin-bottom:10px">
-        <div><label class="mut">GeoSite URL (.dat или .txt)</label><input id="geoSiteURLInput"></div>
-        <div><label class="mut">GeoIP URL (.dat или .txt)</label><input id="geoIPURLInput"></div>
+      <div class="row rule-toolbar">
+        <h2>Правила маршрутизации</h2>
+        <div class="row">
+          <span id="defPolDirty" class="badge warn hide">Черновик</span>
+          <button type="button" class="hide" id="discardRulesBtn" onclick="discardRulesDraft()">Сбросить черновик</button>
+          <button type="button" class="primary" id="saveRulesBtn" onclick="saveRules(this)" disabled>Сохранить и применить</button>
+        </div>
       </div>
-      <div class="row">
-        <button class="primary" id="btnGeoUpd" onclick="updateGeoDB(this)">Обновить Geo-базы</button>
-        <span class="mut" id="geoMsg"></span>
+      <div class="row" style="margin-bottom:10px">
+        <span class="mut" id="rulesMsg" role="status"></span>
+        <button type="button" class="sm hide" id="reloadRulesBtn" onclick="loadRules()">Повторить загрузку</button>
       </div>
-    </div>
 
-    <div class="card">
-      <div class="row" style="justify-content:space-between;margin-bottom:10px">
-        <h2 style="margin:0">Правила маршрутизации</h2>
-        <div class="row" style="gap:8px">
-          <span class="mut">По умолчанию:</span>
-          <select id="defPolSelect" style="width:auto" onchange="onDefPolQuickChange()">
+      <div class="rule-check">
+        <form class="rule-check-form" onsubmit="event.preventDefault(); testRuleQuery()">
+          <label class="rule-field"><span>Проверить домен или IP</span>
+            <input id="testRuleInput" placeholder="youtube.com или 77.88.8.8" autocomplete="off" spellcheck="false" aria-describedby="testRuleScope" required>
+          </label>
+          <button type="submit" id="testRuleBtn">Проверить</button>
+        </form>
+        <div class="mut" id="testRuleScope">Проверка по сохранённой политике AWG.</div>
+        <div class="rule-check-result" id="testRuleOut" role="status" aria-atomic="true"></div>
+      </div>
+
+      <div class="rule-editor-options">
+        <label class="rule-field"><span class="mut">Если ни одно правило не совпало</span>
+          <select id="defPolSelect" onchange="onDefPolQuickChange()" disabled>
             <option value="proxy">PROXY (через основной туннель)</option>
             <option value="direct">DIRECT (напрямую)</option>
           </select>
-          <span id="defPolDirty" class="badge dim hide" style="color:var(--warn);border-color:var(--warn)">не сохранено</span>
-        </div>
+        </label>
+        <details class="rule-options">
+          <summary>Готовые наборы правил</summary>
+          <fieldset id="rulePresets" class="row rule-presets" disabled>
+            <button type="button" class="sm" onclick="addPreset([{l:'DROP,geosite:category-ads-all,реклама'}])">+ Реклама → DROP</button>
+            <button type="button" class="sm" onclick="addPreset([{l:'DIRECT,geoip:private,локалка'}])">+ Private → DIRECT</button>
+            <button type="button" class="sm" onclick="addPreset([{l:'DIRECT,geosite:category-ru,РФ сервисы'},{l:'DIRECT,geosite:tld-ru,домены .ru'},{l:'DIRECT,geoip:ru,РФ IP'}])">+ РФ → DIRECT</button>
+            <button type="button" class="sm" onclick="addPreset([{l:'PROXY,geosite:youtube,YouTube'}])">+ YouTube → PROXY</button>
+            <button type="button" class="sm" onclick="addPreset([{l:'PROXY,geosite:telegram,Telegram'},{l:'PROXY,geoip:telegram,Telegram IP'}])">+ Telegram → PROXY</button>
+          </fieldset>
+        </details>
       </div>
 
-      <div class="row" style="margin-bottom:10px">
-        <span class="mut">Пресеты:</span>
-        <button class="sm" onclick="addPreset([{l:'DROP,geosite:category-ads-all,реклама'}])">+ Реклама → DROP</button>
-        <button class="sm" onclick="addPreset([{l:'DIRECT,geoip:private,локалка'}])">+ Private → DIRECT</button>
-        <button class="sm" onclick="addPreset([{l:'DIRECT,geosite:category-ru,РФ сервисы'},{l:'DIRECT,geosite:tld-ru,домены .ru'},{l:'DIRECT,geoip:ru,РФ IP'}])">+ РФ → DIRECT</button>
-        <button class="sm" onclick="addPreset([{l:'PROXY,geosite:youtube,YouTube'}])">+ YouTube → PROXY</button>
-        <button class="sm" onclick="addPreset([{l:'PROXY,geosite:telegram,Telegram'},{l:'PROXY,geoip:telegram,Telegram IP'}])">+ Telegram → PROXY</button>
-      </div>
-
-      <div class="row" style="margin-bottom:10px">
-        <select id="addAct" style="max-width:170px">
-          <option value="PROXY">PROXY (основной)</option>
-          <option value="DIRECT">DIRECT</option>
-          <option value="DROP">DROP</option>
-        </select>
-        <select id="addKind" style="max-width:190px" onchange="onKindChange()">
-          <option value="domain">Домен (domain:)</option>
-          <option value="wildcard">Wildcard (*.site.com)</option>
-          <option value="geosite">GeoSite (geosite:)</option>
-          <option value="geoip">GeoIP (geoip:)</option>
-          <option value="cidr">IP / CIDR (cidr:)</option>
-          <option value="full">Точно (full:)</option>
-          <option value="keyword">Подстрока (keyword:)</option>
-          <option value="regexp">Regex (regexp:)</option>
-        </select>
-        <input id="addMatcher" list="geoHints" placeholder="напр. youtube.com" style="flex:1;min-width:180px">
-        <input id="addComment" placeholder="комментарий" style="max-width:160px">
+      <form style="margin-bottom:10px" onsubmit="event.preventDefault(); addRuleFromBar()">
+        <fieldset id="ruleBuilder" class="rule-builder" disabled>
+          <label class="rule-field"><span class="mut">Действие</span>
+            <select id="addAct">
+              <option value="PROXY">PROXY (основной)</option>
+              <option value="DIRECT">DIRECT</option>
+              <option value="DROP">DROP</option>
+            </select>
+          </label>
+          <label class="rule-field"><span class="mut">Тип совпадения</span>
+            <select id="addKind" onchange="onKindChange()">
+              <option value="domain">Домен (domain:)</option>
+              <option value="wildcard">Wildcard (*.site.com)</option>
+              <option value="geosite">GeoSite (geosite:)</option>
+              <option value="geoip">GeoIP (geoip:)</option>
+              <option value="cidr">IP / CIDR (cidr:)</option>
+              <option value="full">Точно (full:)</option>
+              <option value="keyword">Подстрока (keyword:)</option>
+              <option value="regexp">Regex (regexp:)</option>
+            </select>
+          </label>
+          <label class="rule-field"><span class="mut">Условие</span><input id="addMatcher" list="geoHints" placeholder="youtube.com" spellcheck="false" required></label>
+          <label class="rule-field"><span class="mut">Комментарий</span><input id="addComment" placeholder="Например, YouTube"></label>
+          <button type="submit">Добавить правило</button>
+        </fieldset>
         <datalist id="geoHints"></datalist>
-        <button onclick="addRuleFromBar()">+ Добавить</button>
-      </div>
+      </form>
 
+      <p class="subhead" style="margin-top:0">Порядок правил важен. Срабатывает первое совпадение.</p>
       <div id="rulesVisual" style="margin-bottom:10px"></div>
 
-      <div style="margin-bottom:8px">
-        <button class="sm" onclick="toggleRawRules()">Показать / скрыть rules.conf</button>
-      </div>
-      <textarea id="rulesText" class="hide" style="min-height:180px" oninput="syncVisualFromText()" placeholder="DROP,geosite:category-ads-all&#10;DIRECT,geosite:category-ru&#10;PROXY,wildcard:*.pionex.com&#10;PROXY:awg1,domain:openai.com"></textarea>
-      <div class="row" style="margin-top:10px">
-        <button class="primary" onclick="saveRules(this)">Сохранить и применить</button>
-        <span class="mut" id="rulesMsg"></span>
-      </div>
-
-      <div class="row" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--bd)">
-        <input id="testRuleInput" placeholder="Тест домена или IP (youtube.com / 77.88.8.8)" style="max-width:330px" onkeydown="if(event.key==='Enter')testRuleQuery()">
-        <button onclick="testRuleQuery()">Проверить</button>
-        <span class="mut" id="testRuleOut"></span>
-      </div>
+      <details class="rule-options">
+        <summary>Текст правил (rules.conf)</summary>
+        <textarea id="rulesText" aria-label="Текст правил маршрутизации" style="min-height:180px" spellcheck="false" oninput="syncVisualFromText()" placeholder="DROP,geosite:category-ads-all&#10;DIRECT,geosite:category-ru&#10;PROXY,wildcard:*.pionex.com&#10;PROXY:awg1,domain:openai.com" disabled></textarea>
+      </details>
     </div>
 
     <div class="card">
-      <div class="row" style="justify-content:space-between;margin-bottom:8px;flex-wrap:wrap;gap:8px">
-        <h2 style="margin:0">Интеграция с RouterOS</h2>
-        <div class="row" style="gap:8px;flex-wrap:wrap">
-          <label class="mut" for="rosModeRules">Режим:</label>
-          <select id="rosModeRules" onchange="switchROSModeQuick(this.value)" style="min-width:260px">
-            <option value="gateway">Весь трафик через контейнер (шлюз)</option>
-            <option value="address_list">Address-List + Mangle + Route → в контейнер</option>
-            <option value="bgp">BGP (без mangle, FastTrack работает)</option>
-            <option value="manual">Ручной (domains.txt + AllowedIPs)</option>
-          </select>
+      <h2>Базы GeoSite и GeoIP</h2>
+      <div id="geoStatusBox" class="mut" style="margin-bottom:10px">Загрузка...</div>
+      <details class="rule-options">
+        <summary>Источники и обновление</summary>
+        <div class="grid" style="margin-bottom:10px">
+          <label class="rule-field"><span class="mut">URL GeoSite (.dat или .txt)</span><input type="url" id="geoSiteURLInput"></label>
+          <label class="rule-field"><span class="mut">URL GeoIP (.dat или .txt)</span><input type="url" id="geoIPURLInput"></label>
         </div>
-      </div>
-      <div class="mut" id="rosModeHint" style="margin-bottom:6px"></div>
-      <div class="mut" id="rosInfo" style="margin-bottom:10px"></div>
-
-      <div id="rosRulesManualBox" class="hide" style="margin-bottom:10px">
-        <textarea id="domText" style="min-height:95px" placeholder="ifconfig.me&#10;youtube.com"></textarea>
-        <div class="row" style="margin-top:8px">
-          <button class="primary" onclick="saveDomains(this)">Сохранить domains.txt и синхронизировать</button>
+        <div class="row">
+          <button id="btnGeoUpd" onclick="updateGeoDB(this)">Обновить базы</button>
+          <span class="mut" id="geoMsg" role="status"></span>
         </div>
-      </div>
-
-      <div id="rosRulesActions" class="row" style="gap:8px;flex-wrap:wrap">
-        <button id="btnRosRulesSync" onclick="syncROS(this, 'domMsg')">Синхронизировать</button>
-        <button onclick="checkROSSchema('rosSchemaRulesOut')">Проверить схему ROS</button>
-        <button class="primary" onclick="provisionROSSchema(this, 'rosSchemaRulesOut', false)">Применить схему на ROS</button>
-      </div>
-      <div class="mut" id="domMsg" style="margin-top:8px"></div>
-      <div id="rosSchemaRulesOut" class="hide" style="margin-top:10px"></div>
+      </details>
     </div>
+
+    <section class="card" aria-labelledby="rulesRouterTitle">
+      <div class="section-head" style="margin-bottom:0">
+        <div><h2 id="rulesRouterTitle">RouterOS</h2><div class="mut" id="rulesRouterMode"></div></div>
+        <button onclick="openSettingsSection('settingsRouterOS')">Настройки RouterOS</button>
+      </div>
+    </section>
   </div>
 
   <!-- SETTINGS -->
   <div id="tab-settings" class="tab-pane hide">
-    <div class="card">
+    <nav class="section-nav" aria-label="Настройки AWG">
+      <button onclick="jumpToSettingsSection('settingsRouterOS')">RouterOS</button>
+      <button onclick="jumpToSettingsSection('settingsRouting')">DNS и правила</button>
+      <button onclick="jumpToSettingsSection('settingsFailover')">Failover</button>
+      <button onclick="jumpToSettingsSection('subsCard')">Подписки</button>
+      <button onclick="jumpToSettingsSection('settingsTelegram')">Telegram</button>
+      <button onclick="jumpToSettingsSection('webAuthCard')">Доступ</button>
+      <button onclick="jumpToSettingsSection('backupCard')">Резервная копия</button>
+    </nav>
+
+    <section class="card settings-fields" id="settingsRouterOS" aria-labelledby="settingsRouterOSTitle" tabindex="-1" oninput="renderRouterSettingsDraft()" onchange="renderRouterSettingsDraft()">
+      <div class="section-head">
+        <div><h2 id="settingsRouterOSTitle">RouterOS</h2><p class="mut settings-note" id="rosSetInfo"></p></div>
+      </div>
+      <div class="grid" style="margin-bottom:12px">
+        <div>
+          <label class="mut" for="setRosMode">Режим маршрутизации</label>
+          <select id="setRosMode" aria-describedby="rosModeHint" onchange="onSettingsROSModeChange()">
+            <option value="gateway">Шлюз</option>
+            <option value="address_list">Address-list</option>
+            <option value="bgp">BGP</option>
+            <option value="manual">Ручные маршруты</option>
+          </select>
+        </div>
+        <p class="mut settings-note" id="rosModeHint"></p>
+      </div>
+      <p class="settings-note mut hide" id="rosModeDraft" role="status" style="color:var(--warn)"></p>
+
+      <div id="rosSetAddrListBox" class="grid" style="margin-bottom:12px">
+        <div><label class="mut" for="setRosAL">Список адресов</label><input id="setRosAL" placeholder="AmneziaWGRoS"></div>
+        <div><label class="mut" for="setRosAddressListSync">Синхронизация address-list</label><select id="setRosAddressListSync">
+          <option value="rsc">Импорт RSC (раз в 5 минут)</option>
+          <option value="paused">Приостановить записи AWG</option>
+          <option value="api">Построчная запись через API</option>
+        </select></div>
+      </div>
+
+      <div id="rosSetPolicyTable" class="grid">
+        <div><label class="mut" for="setRosTable">Таблица маршрутизации RouterOS</label><input id="setRosTable" placeholder="AmneziaWGRoS"></div>
+      </div>
+
+      <div id="rosSetBGPBox" class="grid hide" style="margin-bottom:12px">
+        <div><label class="mut" for="setRosBGPLocalAS">ASN контейнера</label><input id="setRosBGPLocalAS" type="number" min="1" placeholder="65511"></div>
+        <div><label class="mut" for="setRosBGPRemoteAS">ASN RouterOS</label><input id="setRosBGPRemoteAS" type="number" min="1" placeholder="65510"></div>
+        <div><label class="mut" for="setRosBGPPeerIP">IP BGP-соседа RouterOS</label><input id="setRosBGPPeerIP" placeholder="Из адреса REST API"></div>
+        <div><label class="mut" for="setRosBGPRouteTable">Таблица BGP на RouterOS</label><input id="setRosBGPRouteTable" placeholder="main"></div>
+      </div>
+
+      <div id="rosSetDynamicRouteLifetimeBox" class="row hide" style="margin-bottom:12px;flex-wrap:wrap">
+        <div>
+          <label class="mut" for="setRosDynamicRouteLifetime">Время жизни DNS-маршрута</label>
+          <input id="setRosDynamicRouteLifetime" placeholder="00:30:00" aria-describedby="rosDynamicRouteLifetimeHint">
+          <div class="mut" id="rosDynamicRouteLifetimeHint">От 1m до 30d. Отсчёт начинается после установки записи в address-list или отправки BGP-анонса.</div>
+        </div>
+        <button onclick="saveROSDynamicRouteLifetime(this)">Сохранить срок</button>
+        <span class="mut" id="rosDynamicRouteLifetimeMsg" role="status"></span>
+      </div>
+
+      <div id="rosSetModePolicyBox" class="grid hide">
+        <div><label class="mut" for="setRosPrefixLimit">Лимит статических PROXY CIDR</label><input id="setRosPrefixLimit" type="number" min="10" max="100000" placeholder="2500"></div>
+        <label class="chk" id="lblRosSyncPolicyCIDRs"><input type="checkbox" id="setRosSyncPolicyCIDRs"> Синхронизировать статические CIDR/GeoIP из правил</label>
+      </div>
+
+      <div id="rosSetManualBox" class="hide">
+        <div class="grid"><div><label class="mut" for="setRosFwd">DNS-сервер пересылки</label><input id="setRosFwd" placeholder="AmneziaWGRoS"></div></div>
+        <label class="mut" for="domText">Домены для DNS-пересылки</label>
+        <textarea id="domText" style="min-height:95px" placeholder="ifconfig.me&#10;youtube.com"></textarea>
+        <div class="row" style="margin-top:8px">
+          <button class="primary" onclick="saveDomains(this)">Сохранить домены и синхронизировать</button>
+          <span class="mut" id="domMsg" role="status"></span>
+        </div>
+      </div>
+
+      <div class="row">
+        <label class="chk" id="lblRosSyncRoutes"><input type="checkbox" id="setRosSyncRoutes"> Синхронизировать маршруты AllowedIPs</label>
+        <label class="chk" id="lblRosSyncDomains"><input type="checkbox" id="setRosSyncDomains"> <span id="lblRosSyncDomainsText">Синхронизировать домены domains.txt</span></label>
+      </div>
+
+      <details class="settings-group" id="rosConnectionDetails">
+        <summary>Подключение к RouterOS</summary>
+        <div class="grid">
+          <div><label class="mut" id="setRosURLLbl" for="setRosURL">Адрес REST API</label><input id="setRosURL" placeholder="http://172.18.0.1"></div>
+          <div><label class="mut" for="setRosUser">Пользователь RouterOS</label><input id="setRosUser" placeholder="awg-api"></div>
+          <div><label class="mut" id="setRosPassLbl" for="setRosPass">Пароль RouterOS</label><input id="setRosPass" type="password" placeholder="Пусто — оставить текущий" autocomplete="new-password"></div>
+          <div><label class="mut" id="setRosGWLbl" for="setRosGW">Резервный IP контейнера</label><input id="setRosGW" placeholder="Авто" oninput="updateRosGWWarning()"></div>
+          <div><label class="mut" for="setRosAPIPort">Порт Binary API</label><input id="setRosAPIPort" type="number" min="1" max="65535" placeholder="8728"></div>
+        </div>
+        <div id="rosGWWarning" class="mut hide settings-note" style="color:var(--warn)"></div>
+        <div class="row" style="margin-bottom:10px">
+          <label class="chk"><input type="checkbox" id="setRosUseBinAPI"> Использовать Binary API</label>
+          <label class="chk"><input type="checkbox" id="setRosAPITLS" onchange="onRosAPITLSChange()"> TLS для Binary API</label>
+          <label class="chk"><input type="checkbox" id="setRosTLS"> Пропускать проверку TLS</label>
+          <label class="chk"><input type="checkbox" id="setRosClearPass"> Очистить пароль RouterOS</label>
+        </div>
+        <div class="row">
+          <button onclick="testROS(this)">Проверить подключение</button>
+          <span class="mut" id="rosConnectionMsg" role="status"></span>
+        </div>
+      </details>
+      <details class="settings-group" id="rosServiceActions">
+        <summary>Служебные операции</summary>
+        <p class="mut settings-note" id="rosSavedConfigHint">Операции используют сохранённую конфигурацию AWG.</p>
+        <div class="row" style="margin-bottom:10px">
+          <button onclick="checkROSSchema('rosSchemaSetOut', this)">Проверить схему</button>
+          <button onclick="syncROS(this, 'rosTestMsg')">Синхронизировать сохранённое</button>
+          <button onclick="provisionROSSchema(this, 'rosSchemaSetOut')">Применить схему</button>
+          <button class="danger" onclick="cleanupROS(this)">Удалить записи AWG</button>
+        </div>
+        <label class="chk"><input type="checkbox" id="setRosProvisionDNS"> При «Применить схему» переключить DNS роутера на контейнер</label>
+        <p class="mut settings-note" id="rosTestMsg" role="status"></p>
+        <div id="rosSchemaSetOut" class="hide"></div>
+      </details>
+    </section>
+
+    <div class="card" id="settingsRouting" tabindex="-1">
       <h2>Маршрутизация и DNS</h2>
       <div class="grid" style="margin-bottom:12px">
         <div>
@@ -456,17 +642,14 @@
         <label class="chk"><input type="checkbox" id="setAutoRoute"> Auto-Route (NAT + policy FIB)</label>
         <label class="chk"><input type="checkbox" id="setKillSwitch"> Kill-Switch (blackhole при падении VPN)</label>
         <label class="chk"><input type="checkbox" id="setDNSBind"> Proxy DNS строго через туннель (fwmark)</label>
-        <label class="chk"><input type="checkbox" id="setTermEnabled"> Включить Web-терминал (root sh)</label>
-        <label class="chk"><input type="checkbox" id="setAllowConfigHooks"> Разрешить shell-хуки в .conf (PreUp/PostUp)</label>
       </div>
-      <div id="termEnvNote" class="mut hide" style="margin-bottom:10px;color:var(--warn)">TERM_ENABLE=off: Web-терминал принудительно отключён в SQLite-профиле контейнера.</div>
       <div class="grid">
         <div><label class="mut">GeoSite URL</label><input id="setGeoSiteURL"></div>
         <div><label class="mut">GeoIP URL</label><input id="setGeoIPURL"></div>
       </div>
     </div>
 
-    <div class="card">
+    <div class="card" id="settingsFailover" tabindex="-1">
       <h2>Multi-Tunnel и Авто-переключение (Failover)</h2>
       <div class="row" style="gap:16px;margin-bottom:12px">
         <label class="chk"><input type="checkbox" id="setMultiTunnel" onchange="onMultiToggle()"> Multi-Tunnel (поднимать все включённые .conf одновременно)</label>
@@ -507,7 +690,7 @@
       </div>
     </div>
 
-    <div class="card" id="subsCard">
+    <div class="card" id="subsCard" tabindex="-1">
       <h2>Синхронизация профилей с сервером AWG</h2>
       <p class="mut" style="margin-top:-6px;margin-bottom:12px">
         Ротация туннеля (смена порта, ключей, параметров обфускации и профиля маскировки QUIC/STUN/DNS) выполняется <strong>на сервере AWG</strong>. Роутер по постоянному токену и порту API <strong>8443</strong> регулярно проверяет статус сервера через HTTP (ETag/304) и автоматически подхватывает новые параметры сервера без разрыва связи.
@@ -515,7 +698,7 @@
       <div id="subsSettingsList" style="display:flex;flex-direction:column;gap:12px"></div>
     </div>
 
-    <div class="card">
+    <div class="card" id="settingsTelegram" tabindex="-1">
       <h2>Telegram: мониторинг и доставка конфигов</h2>
       <div class="row" style="gap:16px;margin-bottom:10px;flex-wrap:wrap">
         <label class="chk"><input type="checkbox" id="setTGEnabled"> Включить уведомления администратору</label>
@@ -592,83 +775,7 @@
       </div>
     </div>
 
-    <div class="card">
-      <h2>MikroTik RouterOS API и режим работы</h2>
-      <div class="grid" style="margin-bottom:12px">
-        <div>
-          <label class="mut">Режим интеграции (ROS_MODE)</label>
-          <select id="setRosMode" onchange="onSettingsROSModeChange()">
-            <option value="gateway">Весь трафик через контейнер (шлюз)</option>
-            <option value="address_list">Address-List + Mangle + Route → в контейнер</option>
-            <option value="bgp">BGP (без mangle, FastTrack работает)</option>
-            <option value="manual">Ручной (domains.txt + AllowedIPs)</option>
-          </select>
-        </div>
-        <div><label class="mut" id="setRosURLLbl">ROS_URL (REST API)</label><input id="setRosURL" placeholder="http://172.18.0.1"></div>
-        <div><label class="mut">ROS_USER (policy=read,write,api,rest-api)</label><input id="setRosUser" placeholder="awg-api"></div>
-        <div><label class="mut" id="setRosPassLbl">ROS_PASS</label><input id="setRosPass" type="password" placeholder="оставьте пустым, чтобы не менять"></div>
-        <div><label class="mut" id="setRosGWLbl">ROS_CONTAINER_IP (резерв при недоступном автоопределении)</label><input id="setRosGW" placeholder="auto" oninput="updateRosGWWarning()"></div>
-        <div><label class="mut">Binary API порт (:8728 / :8729 TLS)</label><input id="setRosAPIPort" type="number" min="1" max="65535" placeholder="8728"></div>
-      </div>
-
-      <div id="rosSetAddrListBox" class="grid" style="margin-bottom:12px">
-        <div><label class="mut">ROS_ADDRESS_LIST</label><input id="setRosAL" placeholder="AmneziaWGRoS"></div>
-        <div><label class="mut">ROS_ROUTE_TABLE (mangle / route)</label><input id="setRosTable" placeholder="AmneziaWGRoS"></div>
-        <div><label class="mut">Лимит статических PROXY CIDR</label><input id="setRosPrefixLimit" type="number" min="10" max="100000" placeholder="2500"></div>
-        <div><label class="mut" for="setRosAddressListSync">Синхронизация address-list</label><select id="setRosAddressListSync">
-          <option value="rsc">Импорт RSC (раз в 5 минут)</option>
-          <option value="paused">Приостановить записи AWG</option>
-          <option value="api">Построчная запись через API</option>
-        </select></div>
-      </div>
-
-      <div id="rosSetBGPBox" class="grid hide" style="margin-bottom:12px">
-        <div><label class="mut">BGP Local ASN (контейнер)</label><input id="setRosBGPLocalAS" type="number" min="1" placeholder="65511"></div>
-        <div><label class="mut">BGP Remote ASN (RouterOS)</label><input id="setRosBGPRemoteAS" type="number" min="1" placeholder="65510"></div>
-        <div><label class="mut">BGP Peer IP RouterOS (пусто = из ROS_URL)</label><input id="setRosBGPPeerIP" placeholder="auto"></div>
-        <div><label class="mut">BGP Routing Table на ROS</label><input id="setRosBGPRouteTable" placeholder="main"></div>
-      </div>
-
-      <div id="rosSetDynamicRouteLifetimeBox" class="row hide" style="margin-bottom:12px;flex-wrap:wrap">
-        <div>
-          <label class="mut" for="setRosDynamicRouteLifetime">Время жизни DNS-маршрута</label>
-          <input id="setRosDynamicRouteLifetime" placeholder="00:30:00" aria-describedby="rosDynamicRouteLifetimeHint">
-          <div class="mut" id="rosDynamicRouteLifetimeHint">От 1m до 30d. Отсчёт начинается после установки записи в address-list или отправки BGP-анонса.</div>
-        </div>
-        <button onclick="saveROSDynamicRouteLifetime(this)">Сохранить срок</button>
-        <span class="mut" id="rosDynamicRouteLifetimeMsg" role="status"></span>
-      </div>
-
-      <div id="rosSetManualBox" class="grid hide" style="margin-bottom:12px">
-        <div><label class="mut">ROS_FORWARD_DNS</label><input id="setRosFwd" placeholder="AmneziaWGRoS"></div>
-      </div>
-
-      <div id="rosGWWarning" class="mut hide" style="margin-bottom:10px;color:var(--warn)"></div>
-
-      <div class="row" style="gap:16px;margin-bottom:14px;flex-wrap:wrap">
-        <label class="chk"><input type="checkbox" id="setRosUseBinAPI"> Использовать Binary API (:8728)</label>
-        <label class="chk"><input type="checkbox" id="setRosAPITLS" onchange="onRosAPITLSChange()"> TLS для Binary API (:8729)</label>
-        <label class="chk"><input type="checkbox" id="setRosTLS"> Пропускать проверку TLS</label>
-        <label class="chk" id="lblRosSyncPolicyCIDRs"><input type="checkbox" id="setRosSyncPolicyCIDRs"> Синхронизировать статические CIDR/GeoIP из правил</label>
-        <label class="chk" id="lblRosSyncRoutes"><input type="checkbox" id="setRosSyncRoutes"> Синхронизировать маршруты AllowedIPs</label>
-        <label class="chk" id="lblRosSyncDomains"><input type="checkbox" id="setRosSyncDomains"> <span id="lblRosSyncDomainsText">Синхронизировать домены domains.txt</span></label>
-        <label class="chk"><input type="checkbox" id="setRosProvisionDNS"> При «Применить схему» переключить DNS роутера на контейнер</label>
-        <label class="chk"><input type="checkbox" id="setRosClearPass"> Очистить ROS_PASS</label>
-      </div>
-
-      <div class="row" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">
-        <button onclick="testROS(this)">Проверить подключение</button>
-        <button onclick="checkROSSchema('rosSchemaSetOut')">Проверить схему ROS</button>
-        <button class="primary" onclick="provisionROSSchema(this, 'rosSchemaSetOut', true)">Применить схему на ROS</button>
-        <button onclick="syncROS(this, 'rosTestMsg')">Синхронизировать сейчас</button>
-        <button class="danger" onclick="cleanupROS(this)">Удалить записи awg-ctl</button>
-      </div>
-      <div class="mut" id="rosTestMsg" style="margin-bottom:6px"></div>
-      <div class="mut" id="rosSetInfo" style="margin-bottom:10px"></div>
-      <div id="rosSchemaSetOut" class="hide" style="margin-bottom:6px"></div>
-    </div>
-
-    <div class="card" id="webAuthCard">
+    <div class="card" id="webAuthCard" tabindex="-1">
       <h2>Доступ к WebUI и безопасность</h2>
       <div class="mut" id="webAuthInfo" style="margin-bottom:10px">Проверка статуса аутентификации...</div>
       <div id="webAuthPassForm" class="hide">
@@ -682,10 +789,14 @@
           <span class="mut" id="webAuthMsg"></span>
         </div>
       </div>
-      <div class="mut" style="font-size:.78rem;margin-top:8px">Смена пароля выполняется отдельно от общей кнопки сохранения настроек ниже.</div>
+      <div class="row" style="gap:12px;margin-top:12px">
+        <label class="chk"><input type="checkbox" id="setTermEnabled"> Включить Web-терминал (root sh)</label>
+        <label class="chk"><input type="checkbox" id="setAllowConfigHooks"> Разрешить shell-хуки в .conf (PreUp/PostUp)</label>
+      </div>
+      <div id="termEnvNote" class="mut hide settings-note" style="color:var(--warn)">Web-терминал принудительно отключён в SQLite-профиле контейнера.</div>
     </div>
 
-    <div class="card" id="backupCard">
+    <div class="card" id="backupCard" tabindex="-1">
       <h2>Резервная копия и перенос всей конфигурации</h2>
       <div class="mut" style="margin-bottom:10px">Экспортирует и восстанавливает <b>всё целиком</b> в одном файле <code>.json</code>: все профили туннелей (<code>.conf</code>), активный туннель, все настройки (RouterOS, Telegram, DNS/DoH, Failover, Multi-Tunnel, подписки), правила маршрутизации, <code>domains.txt</code>, серверы/клиентов/контакты VPS Fleet, а также кэш DNS/wildcard.</div>
       <div class="row" style="gap:16px;margin-bottom:10px;flex-wrap:wrap">
@@ -705,10 +816,9 @@
 
     <div id="settingsSaveBar" class="settings-savebar">
       <div class="row" style="gap:10px;flex-wrap:wrap">
-        <button class="primary" onclick="saveSettings(this)">Сохранить все настройки и применить</button>
-        <span class="mut" id="setMsg"></span>
+        <button class="primary" onclick="saveSettings(this)">Сохранить и применить</button>
+        <span class="mut" id="setMsg" role="status"></span>
       </div>
-      <span class="mut" style="font-size:.78rem">Изменения применяются сразу без перезапуска контейнера</span>
     </div>
   </div>
 
@@ -718,9 +828,9 @@
       <div class="row" style="justify-content:space-between;align-items:center">
         <div>
           <strong>Web-терминал отключён политикой безопасности</strong>
-          <div class="mut" id="termDisabledText">Включите «Включить Web-терминал (root sh)» во вкладке «Настройки» или задайте TERM_ENABLE=on.</div>
+          <div class="mut" id="termDisabledText">Включите Web-терминал в настройках доступа.</div>
         </div>
-        <button id="btnGoSettingsTerm" class="sm" onclick="showTab('settings', document.querySelector('.tab[data-tab=settings]'))">Открыть Настройки</button>
+        <button id="btnGoSettingsTerm" class="sm" onclick="openSettingsSection('webAuthCard')">Настройки доступа</button>
       </div>
     </div>
     <div class="card">
@@ -1072,6 +1182,8 @@ let cfgDirty = false;
 let rulesDirty = false;
 let refreshInFlight = false;
 let lastStatus = null;
+let savedRouterMode = '';
+let routerSettingsBaseline = '';
 let lastGeoData = { geosite_categories: [], geoip_categories: [] };
 let lastROSPlan = null;
 let lastWildcardStats = {};
@@ -1094,17 +1206,35 @@ function fmtBytes(b) {
 
 function showTab(id, btn) {
   document.querySelectorAll('.tab-pane').forEach(el => el.classList.add('hide'));
-  document.querySelectorAll('.tab').forEach(el => el.classList.remove('active'));
+  document.querySelectorAll('.tab').forEach(el => {
+    el.classList.remove('active');
+    el.removeAttribute('aria-current');
+  });
   document.getElementById('tab-' + id).classList.remove('hide');
   const tbtn = btn || document.querySelector(`.tab[data-tab="${id}"]`);
-  if (tbtn) tbtn.classList.add('active');
+  if (tbtn) {
+    tbtn.classList.add('active');
+    tbtn.setAttribute('aria-current', 'page');
+  }
   document.body.classList.toggle('fullpane', id === 'logs' || id === 'term');
   if (id === 'configs') reloadActiveEditorIfClean();
   if (id === 'keygen') loadVPSFleet();
-  if (id === 'rules') { loadRules(); loadDomains(); loadSettingsIntoGeo(); }
-  if (id === 'settings') loadSettings();
+  if (id === 'rules') { loadRules(); loadSettingsIntoGeo(); }
+  if (id === 'settings' && !routerSettingsBaseline) loadSettings();
   if (id === 'logs') scrollLogsBottom();
   if (id === 'term') setTimeout(() => document.getElementById('termInput').focus(), 20);
+}
+
+function jumpToSettingsSection(id) {
+  const section = document.getElementById(id);
+  if (!section) return;
+  section.focus({preventScroll:true});
+  section.scrollIntoView({block:'start'});
+}
+
+function openSettingsSection(id) {
+  showTab('settings');
+  requestAnimationFrame(() => jumpToSettingsSection(id));
 }
 
 let authState = { ready: false, mode: 'login', source: '', authenticated: false, via: '', termEnabled: false };
@@ -1250,6 +1380,8 @@ async function logoutWeb(btn) {
     try { await fetch('/api/auth/logout', {method:'POST'}); } catch (_) {}
     authState.authenticated = false;
     authState.via = '';
+    savedRouterMode = '';
+    routerSettingsBaseline = '';
     document.getElementById('btnLogout')?.classList.add('hide');
     openAuthModal('login', 'Сессия завершена');
   });
@@ -1459,7 +1591,7 @@ function updateTermDisabledBanner(enabled, envDisabled = false) {
   const goBtn = document.getElementById('btnGoSettingsTerm');
   if (txt) {
     txt.textContent = envDisabled
-      ? 'TERM_ENABLE=off: Web-терминал принудительно отключён в SQLite-профиле контейнера.'
+      ? 'Web-терминал принудительно отключён в SQLite-профиле контейнера.'
       : 'Включите «Включить Web-терминал (root sh)» во вкладке «Настройки».';
   }
   if (goBtn) goBtn.classList.toggle('hide', !!envDisabled);
@@ -1543,6 +1675,64 @@ function findSub(subsMap, cfgName) {
   return subsMap[cfgName] || subsMap[base] || subsMap[base + '.conf'] || {};
 }
 
+function routerTime(value) {
+  if (!value) return '';
+  const time = new Date(value);
+  return Number.isNaN(time.getTime()) ? '' : time.toLocaleTimeString();
+}
+
+function renderRouterOverview(ros) {
+  const mode = ros.mode || 'gateway';
+  const modeLabel = rosModeNames[mode] || mode;
+  const router = [ros.router_name, ros.routeros_version && `ROS ${ros.routeros_version}`].filter(Boolean).join(' · ');
+  document.getElementById('rulesRouterMode').textContent = modeLabel;
+  document.getElementById('rosSetInfo').textContent = [modeLabel, router].filter(Boolean).join(' · ');
+
+  const facts = [
+    ['Режим', modeLabel],
+    ['Роутер', router || ros.url || (ros.enabled ? 'API настроен' : 'API не настроен')],
+    ['Шлюз AWG', ros.gateway_ip || '—'],
+  ];
+  const notices = [];
+  if (mode === 'bgp') {
+    const states = {established:'Установлена', connecting:'Подключение', error:'Ошибка', disabled:'Выключена', listening:'Ожидание', idle:'Ожидание'};
+    facts.push(['Сессия BGP', states[ros.bgp_state] || ros.bgp_state || '—']);
+    facts.push(['Анонсы отправлены', `${ros.bgp_routes ?? 0} из ${ros.bgp_desired_routes ?? 0}`]);
+    if (ros.bgp_peer) facts.push(['BGP-сосед', ros.bgp_peer]);
+    if (ros.bgp_pending && ros.bgp_state === 'established') notices.push('BGP отправляет изменения в RouterOS.');
+    if (ros.bgp_path_error) notices.push('Путь через AWG — ' + ros.bgp_path_error);
+    if (ros.bgp_last_error) notices.push('Сессия BGP — ' + ros.bgp_last_error);
+    if (ros.bgp_comment_error) notices.push('Комментарии BGP — ' + ros.bgp_comment_error);
+  } else if (mode === 'address_list') {
+    const methods = {rsc:'Импорт RSC', api:'Построчная запись API', paused:'Записи приостановлены'};
+    facts.push(['Список адресов', ros.address_list || '—']);
+    facts.push(['Синхронизация', methods[ros.address_list_sync] || '—']);
+    if (ros.address_list_sync === 'rsc') {
+      facts.push(['Следующая сверка', routerTime(ros.address_list_next_sync) || '—']);
+      facts.push(['Изменений по последней сверке', ros.address_list_pending ?? 0]);
+    }
+    facts.push(['CIDR / DNS при последней сверке', `${ros.static_cidrs_synced ?? 0} / ${ros.dynamic_ips_synced ?? 0}`]);
+  } else if (mode === 'manual' && ros.enabled) {
+    facts.push(['Маршруты / домены', `${ros.routes_synced ?? 0} / ${ros.domains_synced ?? 0}`]);
+  }
+  if (ros.routing_mode_pending) notices.push('Ожидается проверка сохранённого режима.');
+  if (ros.container_ip_sync_error) notices.push('IP контейнера — ' + ros.container_ip_sync_error);
+  if (ros.last_error && ros.last_error !== ros.bgp_last_error) notices.push('Синхронизация — ' + ros.last_error);
+  if (ros.static_dns_error) notices.push('Пересылка DNS — ' + ros.static_dns_error);
+  if (routerTime(ros.next_retry_at)) notices.push('Следующая попытка в ' + routerTime(ros.next_retry_at));
+  if (ros.dropped_by_limit) notices.push(`За пределом лимита CIDR: ${ros.dropped_by_limit}`);
+  if (ros.disabled_conflicts) notices.push(`Отключённых конфликтующих записей: ${ros.disabled_conflicts}`);
+  if (ros.skipped_rules?.length) notices.push('Пропущенные правила — ' + ros.skipped_rules.join(', '));
+
+  const html = '<dl class="dashboard-facts">' + facts.map(([label, value]) =>
+    `<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`
+  ).join('') + '</dl>' + (notices.length ? '<ul class="status-notices">' + notices.map(n => `<li>${esc(n)}</li>`).join('') + '</ul>' : '');
+  if (snap.router !== html) {
+    snap.router = html;
+    document.getElementById('routerStatusContent').innerHTML = html;
+  }
+}
+
 async function refresh(manual = false, btn = null) {
   if (!authState.authenticated || refreshInFlight || (!manual && document.hidden)) return;
   refreshInFlight = true;
@@ -1588,60 +1778,18 @@ async function refresh(manual = false, btn = null) {
       (st.applying ? `[${st.applying_op || 'Применение...'}] · ` : '') +
       `${(st.default_policy||'proxy').toUpperCase()} · ${st.lan_iface||'—'} (${ipStr}, gw ${gwStr}) · rules: ${pol.rules_count||0} · failover: ${fo.mode||'off'} · TG: ${tgMeta}`;
 
-    const rosMode = ros.mode || 'gateway';
-    const rosSelRules = document.getElementById('rosModeRules');
-    if (rosSelRules && document.activeElement !== rosSelRules) {
-      rosSelRules.value = rosMode;
+    renderRouterOverview(ros);
+    document.getElementById('tunnelUp').disabled = !!st.applying || !cfgs.some(c => !c.disabled);
+    document.getElementById('tunnelUp').classList.toggle('hide', ifaces.length > 0);
+    for (const id of ['tunnelRestart', 'tunnelDown']) {
+      const button = document.getElementById(id);
+      button.disabled = !!st.applying || ifaces.length === 0;
+      button.classList.toggle('hide', ifaces.length === 0);
     }
-    updateRulesROSModeUI(rosMode);
-
-    let rosText = '';
-    const rHead = (ros.router_name ? ros.router_name + (ros.routeros_version ? ' (ROS ' + ros.routeros_version + ')' : '') + ' · ' : '') + (ros.url || '');
-    const rosExtras = [];
-    if (ros.static_dns_synced) rosExtras.push(`FWD: ${ros.static_dns_synced}`);
-    if (ros.static_manual_covered) rosExtras.push(`+${ros.static_manual_covered} вручную`);
-    if (ros.static_excluded) rosExtras.push(`исключено DIRECT: ${ros.static_excluded}`);
-    if (ros.dropped_by_limit) rosExtras.push(`лимит: -${ros.dropped_by_limit}`);
-    if (ros.disabled_conflicts) rosExtras.push(`⚠ откл. конфликт: ${ros.disabled_conflicts}`);
-    if ((ros.skipped_rules || []).length) rosExtras.push(`пропущено: ${ros.skipped_rules.join(', ')}`);
-    const extraStr = rosExtras.length ? ` (${rosExtras.join(', ')})` : '';
     if (ros.wildcard_stats && typeof ros.wildcard_stats === 'object') {
+      const changed = JSON.stringify(ros.wildcard_stats) !== JSON.stringify(lastWildcardStats);
       lastWildcardStats = ros.wildcard_stats;
-      if (!rulesDirty && document.getElementById('tab-rules')?.classList.contains('active')) renderRulesVisual();
-    }
-    if (rosMode === 'gateway') {
-      rosText = `Режим Шлюза · контейнер ${ros.gateway_ip || '—'} обрабатывает правила внутри table 210 (синхронизация address-list на ROS не требуется)` + (rHead ? ' · ' + rHead : '');
-    } else if (rosMode === 'address_list') {
-      if (ros.enabled) {
-        const staticTarget = ros.address_list_sync === 'rsc' && ros.static_cidrs_desired ? `/${ros.static_cidrs_desired}` : '';
-        rosText = `${rHead} · лист ${ros.address_list || 'AmneziaWGRoS'} · статика CIDR: ${ros.static_cidrs_synced || 0}${staticTarget}${extraStr} · DNS /32: ${ros.dynamic_ips_synced || 0}` +
-          (ros.transport ? ` · ${ros.transport}` : '') +
-          (ros.address_list_sync === 'paused' ? ' · записи AWG приостановлены' : '') +
-          (ros.address_list_sync === 'rsc' && ros.address_list_next_sync ? ` · RSC: ${new Date(ros.address_list_next_sync).toLocaleTimeString()} · изменений при сверке: ${ros.address_list_pending || 0}` : '') +
-          ` · шлюз: ${ros.gateway_ip || '—'}` +
-          (ros.last_error ? ` · ОШИБКА: ${ros.last_error}` : '');
-      } else {
-        rosText = ros.last_error ? 'RouterOS ошибка: ' + ros.last_error : 'Укажите ROS_URL и ROS_USER во вкладке «Настройки» для синхронизации address-list.';
-      }
-    } else if (rosMode === 'bgp') {
-      const bSt = ros.bgp_state || 'disabled';
-      rosText = `BGP [${bSt}]` +
-        (ros.bgp_peer ? ` · peer ${ros.bgp_peer}` : '') +
-        ` · анонсировано маршрутов: ${ros.bgp_routes || 0} (статика: ${ros.static_cidrs_synced || 0}${extraStr}, DNS: ${ros.dynamic_ips_synced || 0})` +
-        ` · next-hop: ${ros.bgp_next_hop || ros.gateway_ip || '—'}` +
-        (ros.bgp_last_error ? ` · ОШИБКА: ${ros.bgp_last_error}` : '') +
-        (ros.bgp_comment_error ? ` · Комментарии маршрутов: ${ros.bgp_comment_error}` : '');
-    } else {
-      rosText = ros.enabled
-        ? `${rHead} · шлюз контейнера: ${ros.gateway_ip || '—'} · маршрутов: ${ros.routes_synced} · доменов: ${ros.domains_synced}${ros.last_error ? ' · ОШИБКА: ' + ros.last_error : ''}`
-        : (ros.last_error ? 'RouterOS REST ошибка конфигурации: ' + ros.last_error : 'RouterOS REST не настроен (укажите параметры во вкладке «Настройки»).');
-    }
-    if (ros.container_ip_sync_error) rosText += ` · Ошибка обновления IP: ${ros.container_ip_sync_error}`;
-    document.getElementById('rosInfo').textContent = rosText;
-    const rosSetInfo = document.getElementById('rosSetInfo');
-    if (rosSetInfo) {
-      rosSetInfo.textContent = rosText + (ros.next_retry_at ? ` · повтор: ${ros.next_retry_at}` : '');
-      rosSetInfo.style.color = (ros.last_error || ros.bgp_last_error || ros.bgp_comment_error || ros.container_ip_sync_error) ? 'var(--warn)' : '';
+      if (changed && !rulesDirty && !document.getElementById('tab-rules').classList.contains('hide')) renderRulesVisual();
     }
 
     // 1. Interfaces cards
@@ -1652,7 +1800,7 @@ async function refresh(manual = false, btn = null) {
       cfgs.forEach(c => { cfgByIface[c.interface] = c; });
       const ifDiv = document.getElementById('ifaces');
       ifDiv.innerHTML = !ifaces.length
-        ? '<div class="card"><span class="badge bad">Туннели остановлены</span> <span class="mut" style="margin-left:8px">Добавьте или выберите профиль во вкладке «Конфиги (.conf)».</span></div>'
+        ? '<div class="card"><span class="badge bad">Туннели остановлены</span> <span class="mut" style="margin-left:8px">Добавьте или выберите профиль во разделе «Туннели».</span></div>'
         : ifaces.map(i => {
             const c = cfgByIface[i.name];
             const h = c ? healthByName[c.name] : null;
@@ -1742,11 +1890,11 @@ async function refresh(manual = false, btn = null) {
           </div>
         </div>
         ${fo.last_switch_reason ? `<div class="mut" style="margin-bottom:8px">Посл. переключение: ${esc(fo.last_switch_reason)}</div>` : ''}
-        ${rows ? `<table class="tbl"><thead><tr><th>#</th><th>Профиль</th><th>Состояние</th><th>Handshake</th><th>Probe</th><th>Детали</th></tr></thead><tbody>${rows}</tbody></table>` : '<div class="mut">Нет данных по профилям.</div>'}`;
+        ${rows ? `<div class="table-scroll" tabindex="0" role="region" aria-label="Состояние туннелей"><table class="tbl"><thead><tr><th>#</th><th>Профиль</th><th>Состояние</th><th>Handshake</th><th>Probe</th><th>Детали</th></tr></thead><tbody>${rows}</tbody></table></div>` : '<div class="mut">Нет данных по профилям.</div>'}`;
     }
 
     // 3. Network card
-    const netKey = JSON.stringify([st.lan_iface, st.container_ip, st.container_ip6, st.gateway, st.gateway6, st.dns_upstreams, tg, ros.last_error]);
+    const netKey = JSON.stringify([st.lan_iface, st.container_ip, st.container_ip6, st.gateway, st.gateway6, st.dns_upstreams, tg]);
     if (netKey !== snap.net) {
       snap.net = netKey;
       document.getElementById('netCard').innerHTML = `
@@ -1763,8 +1911,7 @@ async function refresh(manual = false, btn = null) {
         </div>
         ${(tg.open_incidents||[]).length ? `<div class="mut" style="margin-top:8px;color:var(--warn)">Открытые инциденты TG: ${tg.open_incidents.map(x => `<span class="badge warn">${esc(x.title)}</span>`).join(' ')}</div>` : ''}
         ${tg.topic_error ? `<div class="mut" style="margin-top:6px;color:var(--warn)">Telegram форум: ${esc(tg.topic_error)}</div>` : ''}
-        ${tg.last_error ? `<div class="mut" style="margin-top:6px;color:var(--warn)">Telegram: ${esc(tg.last_error)}</div>` : ''}
-        ${ros.last_error ? `<div class="mut" style="margin-top:4px;color:var(--warn)">RouterOS: ${esc(ros.last_error)}</div>` : ''}`;
+        ${tg.last_error ? `<div class="mut" style="margin-top:6px;color:var(--warn)">Telegram: ${esc(tg.last_error)}</div>` : ''}`;
     }
 
     // 4. Policy card
@@ -1945,7 +2092,7 @@ async function runFailoverPing(btn) {
           <td class="mut">${esc(x.error || '—')}</td>
         </tr>`;
       }).join('');
-      out.innerHTML = `<table class="tbl"><thead><tr><th>Интерфейс / Профиль</th><th>Результат</th><th>Задержка (RTT)</th><th>Ошибка</th></tr></thead><tbody>${rows}</tbody></table>`;
+      out.innerHTML = `<div class="table-scroll" tabindex="0" role="region" aria-label="Результаты проверки хоста"><table class="tbl"><thead><tr><th>Интерфейс / Профиль</th><th>Результат</th><th>Задержка (RTT)</th><th>Ошибка</th></tr></thead><tbody>${rows}</tbody></table></div>`;
     } catch (e) {
       out.innerHTML = `<div style="color:var(--bad)">Ошибка: ${esc(e.message)}</div>`;
       toast(e.message, 'bad');
@@ -1953,28 +2100,18 @@ async function runFailoverPing(btn) {
   });
 }
 
-async function applyPingAsHealthy(btn) {
+async function stageProbeTarget(btn) {
   const hostInput = (document.getElementById('pingHostInput').value || '').trim();
   const method = document.getElementById('pingHostMethod').value || 'ping';
   const host = hostInput || (lastStatus?.failover?.probe_target || '1.1.1.1');
   await withBusy(btn, async () => {
-    try {
-      const cur = await api('/api/settings', { timeoutMs: 20000 });
-      const next = { ...cur, failover_probe_target: host, failover_probe_method: method };
-      await api('/api/settings', {
-        method: 'POST', headers: {'Content-Type':'application/json'},
-        body: JSON.stringify(next),
-        timeoutMs: 45000
-      });
-      await api('/api/failover/check', { method: 'POST', timeoutMs: 35000 });
-      if (document.getElementById('setFoProbeMethod')) {
-        document.getElementById('setFoProbeMethod').value = method;
-        document.getElementById('setFoProbe').value = host;
-        onFoProbeMethodChange();
-      }
-      toast(`HEALTHY probe обновлён: ${method.toUpperCase()} → ${host}`);
-      await refresh(true);
-    } catch (e) { toast(e.message, 'bad'); }
+    if (!routerSettingsBaseline) await loadSettings();
+    if (!routerSettingsBaseline) { toast('Настройки ещё не загружены', 'warn'); return; }
+    document.getElementById('setFoProbeMethod').value = method;
+    document.getElementById('setFoProbe').value = host;
+    onFoProbeMethodChange();
+    openSettingsSection('settingsFailover');
+    toast('Цель перенесена в настройки. Сохраните, чтобы применить.', 'warn');
   });
 }
 
@@ -2212,6 +2349,8 @@ async function deleteConfig(btn) {
 }
 
 async function tunnelAction(act, btn) {
+  if (act === 'restart' && !confirm('Перезапустить туннели AWG? Трафик через них временно прервётся.')) return;
+  if (act === 'down' && !confirm('Остановить туннели AWG? Трафик через них прервётся.')) return;
   await withBusy(btn, async () => {
     try {
       await api('/api/tunnel/' + act, {method:'POST', timeoutMs:60000});
@@ -2280,6 +2419,39 @@ async function applyGeneratedServer(btn) {
 }
 
 // --- Rules & Geo ---
+let rulesLoaded = false;
+let rulesSaving = false;
+let rulesRevision = 0;
+let ruleTestRequest = 0;
+
+function updateRulesControls() {
+  for (const id of ['ruleBuilder', 'rulePresets', 'defPolSelect', 'rulesText']) {
+    document.getElementById(id).disabled = !rulesLoaded;
+  }
+  document.getElementById('saveRulesBtn').disabled = !rulesLoaded || !rulesDirty || rulesSaving;
+  const discard = document.getElementById('discardRulesBtn');
+  discard.classList.toggle('hide', !rulesDirty);
+  discard.disabled = rulesSaving;
+  document.getElementById('defPolDirty').classList.toggle('hide', !rulesDirty);
+  document.getElementById('testRuleScope').textContent = rulesDirty
+    ? 'Проверка по сохранённой политике AWG. Примените черновик, чтобы проверить правки.'
+    : 'Проверка по сохранённой политике AWG.';
+}
+
+function markRulesDraft(message = 'Есть несохранённые изменения') {
+  rulesDirty = true;
+  rulesRevision++;
+  updateRulesControls();
+  const msg = document.getElementById('rulesMsg');
+  msg.style.color = 'var(--warn)';
+  msg.textContent = message;
+}
+
+function discardRulesDraft() {
+  if (!rulesDirty || rulesSaving || !confirm('Сбросить черновик и загрузить сохранённые правила?')) return;
+  return loadRules(true);
+}
+
 function renderGeoStatus(geo) {
   lastGeoData = geo || { geosite_categories: [], geoip_categories: [] };
   const sc = (geo.geosite_categories||[]).length;
@@ -2315,30 +2487,24 @@ function onKindChange() {
   rebuildGeoHintsIfNeeded();
 }
 
-function toggleRawRules() { document.getElementById('rulesText').classList.toggle('hide'); }
-
 function parseRulesClient(raw) {
   const out = [];
   (raw || '').split('\n').forEach((line, idx) => {
     const t = line.trim();
     if (!t || t.startsWith('#') || t.startsWith(';')) return;
-    let parts = t.includes(',') ? t.split(',') : t.split(/\s+/);
+    const commaSeparated = t.includes(',');
+    const parts = commaSeparated ? t.split(',') : t.split(/\s+/);
     const act = (parts[0] || '').trim();
     const matcher = (parts[1] || '').trim();
-    const comment = parts.slice(2).join(',').trim();
+    const comment = parts.slice(2).join(commaSeparated ? ',' : ' ').trim();
     if (act && matcher) out.push({idx, raw: t, act, matcher, comment});
   });
   return out;
 }
 
-function ruleInfoBadge(r) {
+function ruleInfoBadge(r, stat) {
   const m = (r.matcher || '').trim().toLowerCase();
   const geo = lastGeoData || {};
-  const planByLine = {};
-  if (!rulesDirty && lastROSPlan && Array.isArray(lastROSPlan.rule_stats)) {
-    lastROSPlan.rule_stats.forEach(s => { if (s && s.line) planByLine[s.line] = s; });
-  }
-  const stat = planByLine[r.idx + 1];
   if (m.startsWith('geoip:')) {
     const cat = m.slice(6).trim();
     if (geo.geoip_loaded && Array.isArray(geo.geoip_categories) && !geo.geoip_categories.includes(cat)) {
@@ -2397,6 +2563,7 @@ function ruleInfoBadge(r) {
 
 function renderRulesVisual() {
   const box = document.getElementById('rulesVisual');
+  if (!rulesLoaded) return;
   const list = parseRulesClient(document.getElementById('rulesText').value);
   if (!list.length) {
     box.innerHTML = '<div class="mut" style="padding:10px;background:var(--sub);border:1px solid var(--bd);border-radius:8px">Правил нет — действует политика «По умолчанию».</div>';
@@ -2409,79 +2576,108 @@ function renderRulesVisual() {
     if (u.includes(':') || u.includes('@')) return 'purp';
     return 'info';
   };
-  box.innerHTML = `<div style="border:1px solid var(--bd);border-radius:8px;overflow:hidden">` +
+  const planByLine = new Map();
+  if (!rulesDirty && Array.isArray(lastROSPlan?.rule_stats)) {
+    lastROSPlan.rule_stats.forEach(s => { if (s && s.line) planByLine.set(s.line, s); });
+  }
+  const focused = document.activeElement;
+  const focusRow = focused?.closest?.('[data-rule-line]')?.dataset.ruleLine;
+  const focusAction = focused?.dataset.ruleAction;
+  box.innerHTML = '<ol class="policy-list">' +
     list.map((r, pos) => `
-      <div class="row" style="justify-content:space-between;padding:6px 10px;background:var(--sub);border-bottom:1px solid var(--bd)">
-        <div class="row" style="gap:8px;flex-wrap:wrap">
+      <li class="policy-rule" data-rule-line="${r.idx}">
+        <div class="row policy-rule-name">
           <span class="mut" style="min-width:22px">#${pos+1}</span>
           <span class="badge ${cls(r.act)}">${esc(r.act.toUpperCase())}</span>
           <code>${esc(r.matcher)}</code>
-          ${ruleInfoBadge(r)}
+          ${ruleInfoBadge(r, planByLine.get(r.idx + 1))}
           ${r.comment ? `<span class="mut">— ${esc(r.comment)}</span>` : ''}
         </div>
-        <div class="row" style="gap:4px">
-          <button class="sm" onclick="moveRule(${r.idx},-1)">↑</button>
-          <button class="sm" onclick="moveRule(${r.idx},1)">↓</button>
-          <button class="sm danger" onclick="delRule(${r.idx})">✕</button>
+        <div class="row policy-rule-actions">
+          <button type="button" class="sm" data-rule-action="up" aria-label="Поднять правило ${esc(r.matcher)}" onclick="moveRule(${r.idx},-1)" ${pos === 0 ? 'disabled' : ''}>↑</button>
+          <button type="button" class="sm" data-rule-action="down" aria-label="Опустить правило ${esc(r.matcher)}" onclick="moveRule(${r.idx},1)" ${pos === list.length - 1 ? 'disabled' : ''}>↓</button>
+          <button type="button" class="sm" data-rule-action="delete" aria-label="Удалить правило ${esc(r.matcher)}" onclick="delRule(${r.idx})">✕</button>
         </div>
-      </div>`).join('') + `</div>`;
+      </li>`).join('') + '</ol>';
+  if (focusRow !== undefined && focusAction) focusRuleAction(focusRow, focusAction);
 }
 
-function syncVisualFromText() {
-  rulesDirty = true;
+function focusRuleAction(lineIdx, action) {
+  const row = document.querySelector(`#rulesVisual [data-rule-line="${lineIdx}"]`);
+  const btn = row?.querySelector(`[data-rule-action="${action}"]:enabled`)
+    || row?.querySelector('button:enabled')
+    || document.getElementById('addMatcher');
+  btn.focus();
+}
+
+function syncVisualFromText(message) {
+  if (!rulesLoaded) return;
+  markRulesDraft(message);
   renderRulesVisual();
-  const msg = document.getElementById('rulesMsg');
-  msg.style.color = 'var(--warn)';
-  msg.textContent = 'Есть несохранённые изменения — нажмите «Сохранить и применить»';
 }
 
 function moveRule(lineIdx, dir) {
+  if (!rulesLoaded) return;
   const lines = document.getElementById('rulesText').value.split('\n');
-  const activeIdxs = [];
-  lines.forEach((l, i) => { const t = l.trim(); if (t && !t.startsWith('#') && !t.startsWith(';')) activeIdxs.push(i); });
+  const activeIdxs = parseRulesClient(lines.join('\n')).map(rule => rule.idx);
   const pos = activeIdxs.indexOf(lineIdx);
   if (pos < 0 || pos + dir < 0 || pos + dir >= activeIdxs.length) return;
   const targetIdx = activeIdxs[pos + dir];
   [lines[lineIdx], lines[targetIdx]] = [lines[targetIdx], lines[lineIdx]];
   document.getElementById('rulesText').value = lines.join('\n');
   syncVisualFromText();
+  focusRuleAction(targetIdx, dir < 0 ? 'up' : 'down');
 }
 
 function delRule(lineIdx) {
+  if (!rulesLoaded) return;
   const lines = document.getElementById('rulesText').value.split('\n');
+  const pos = parseRulesClient(lines.join('\n')).findIndex(rule => rule.idx === lineIdx);
+  if (pos < 0) return;
   lines.splice(lineIdx, 1);
-  document.getElementById('rulesText').value = lines.join('\n');
+  const raw = lines.join('\n');
+  document.getElementById('rulesText').value = raw;
   syncVisualFromText();
+  const remaining = parseRulesClient(raw);
+  focusRuleAction(remaining[Math.min(pos, remaining.length - 1)]?.idx, 'delete');
 }
 
-async function loadRules() {
+async function loadRules(discard = false) {
+  const revision = rulesRevision;
+  const msg = document.getElementById('rulesMsg');
+  const retry = document.getElementById('reloadRulesBtn');
+  retry.classList.add('hide');
+  if (!rulesLoaded || discard) {
+    msg.style.color = '';
+    msg.textContent = 'Загрузка сохранённых правил…';
+  }
   try {
     const d = await api('/api/rules');
     lastROSPlan = d.ros_prefix_plan || null;
     if (d.wildcard_stats) lastWildcardStats = d.wildcard_stats;
     if (d.geo) renderGeoStatus(d.geo);
-    if (!rulesDirty) {
+    if (!rulesDirty || (discard && revision === rulesRevision && !rulesSaving)) {
       document.getElementById('rulesText').value = d.raw || '';
       if (d.stats && d.stats.default_policy) document.getElementById('defPolSelect').value = d.stats.default_policy;
-      document.getElementById('defPolDirty')?.classList.add('hide');
-      const msg = document.getElementById('rulesMsg');
-      if (msg && msg.textContent.includes('Есть несохранённые')) {
+      rulesDirty = false;
+      if (!rulesLoaded || discard || msg.textContent.includes('Есть несохранённые')) {
         msg.textContent = '';
         msg.style.color = '';
       }
     }
+    rulesLoaded = true;
+    updateRulesControls();
     renderRulesVisual();
-  } catch (e) { document.getElementById('rulesMsg').textContent = 'Ошибка: ' + e.message; }
+  } catch (e) {
+    msg.style.color = 'var(--bad)';
+    msg.textContent = 'Не удалось загрузить правила: ' + e.message;
+    retry.classList.remove('hide');
+  }
 }
 
 function onDefPolQuickChange() {
-  rulesDirty = true;
-  document.getElementById('defPolDirty')?.classList.remove('hide');
-  const msg = document.getElementById('rulesMsg');
-  if (msg) {
-    msg.style.color = 'var(--warn)';
-    msg.textContent = 'Политика по умолчанию изменена — нажмите «Сохранить и применить».';
-  }
+  if (!rulesLoaded) return;
+  syncVisualFromText('Политика по умолчанию изменена в черновике');
 }
 
 async function loadSettingsIntoGeo() {
@@ -2504,34 +2700,52 @@ function addRuleLine(line) {
 }
 
 function addPreset(items) {
+  if (!rulesLoaded) return;
   let added = 0;
   items.forEach(it => { if (addRuleLine(it.l)) added++; });
   if (added) {
-    syncVisualFromText();
-    document.getElementById('rulesMsg').textContent = `Добавлено: ${added}. Нажмите «Сохранить и применить».`;
+    syncVisualFromText(`Правил добавлено в черновик: ${added}`);
   } else {
-    renderRulesVisual();
-    document.getElementById('rulesMsg').textContent = 'Уже есть в списке.';
+    const msg = document.getElementById('rulesMsg');
+    msg.style.color = '';
+    msg.textContent = 'Правила из этого набора уже есть';
   }
 }
 
 function addRuleFromBar() {
+  if (!rulesLoaded) return;
   const act = document.getElementById('addAct').value;
   let kind = document.getElementById('addKind').value;
-  let m = document.getElementById('addMatcher').value.trim();
-  if (!m) return;
+  const matcher = document.getElementById('addMatcher');
+  let m = matcher.value.trim();
+  if (!m) {
+    matcher.focus();
+    return;
+  }
   if (!/^(geosite|geoip|domain|domain-suffix|suffix|full|keyword|domain-keyword|wildcard|glob|regexp|regex|cidr|ip-cidr):/i.test(m)) {
     if (kind === 'domain' && (m.includes('*') || m.includes('?'))) kind = 'wildcard';
     m = kind + ':' + m;
   }
-  const cmt = document.getElementById('addComment').value.trim().replace(/,/g, ' ');
-  addRuleLine(cmt ? `${act},${m},${cmt}` : `${act},${m}`);
-  document.getElementById('addMatcher').value = '';
-  document.getElementById('addComment').value = '';
-  syncVisualFromText();
+  const comment = document.getElementById('addComment');
+  const cmt = comment.value.trim();
+  if (!addRuleLine(cmt ? `${act},${m},${cmt}` : `${act},${m}`)) {
+    const msg = document.getElementById('rulesMsg');
+    msg.style.color = '';
+    msg.textContent = 'Такое правило уже есть';
+    matcher.focus();
+    return;
+  }
+  matcher.value = '';
+  comment.value = '';
+  syncVisualFromText('Правило добавлено в черновик');
+  matcher.focus();
 }
 
 async function saveRules(btn) {
+  if (!rulesLoaded || !rulesDirty || rulesSaving) return;
+  const revision = rulesRevision;
+  rulesSaving = true;
+  updateRulesControls();
   const msg = document.getElementById('rulesMsg');
   msg.style.color = '';
   msg.textContent = 'Применение и синхронизация...';
@@ -2553,8 +2767,8 @@ async function saveRules(btn) {
         msg.style.color = 'var(--bad)';
         msg.textContent = 'Ошибка применения: ' + r.apply_error;
       } else {
-        rulesDirty = false;
-        document.getElementById('defPolDirty')?.classList.add('hide');
+        rulesDirty = revision !== rulesRevision;
+        resetRuleTest();
         let info = `Применено: ${(r.rules||[]).length} правил · статика CIDR: ${(r.stats||{}).static_routes||0}`;
         const ros = r.ros;
         if (ros && (ros.enabled || ros.mode === 'bgp')) {
@@ -2570,13 +2784,17 @@ async function saveRules(btn) {
             if ((ros.skipped_rules || []).length) info += ` · ⚠ ${ros.skipped_rules.join(', ')}`;
           }
         }
-        msg.style.color = r.ros_apply_error ? 'var(--warn)' : 'var(--ok)';
+        if (rulesDirty) info += ' · Есть новые изменения в черновике';
+        msg.style.color = r.ros_apply_error || rulesDirty ? 'var(--warn)' : 'var(--ok)';
         msg.textContent = info;
       }
       renderRulesVisual();
       toast(r.apply_error || (r.ros_apply_error ? 'Правила сохранены. Ошибка RouterOS: ' + r.ros_apply_error : 'Правила применены'), r.apply_error ? 'bad' : (r.ros_apply_error ? 'warn' : 'ok'));
       await refresh(true);
     } catch (e) { msg.style.color = 'var(--bad)'; msg.textContent = 'Ошибка: ' + e.message; toast(e.message, 'bad'); }
+  }).finally(() => {
+    rulesSaving = false;
+    updateRulesControls();
   });
 }
 
@@ -2602,15 +2820,61 @@ async function updateGeoDB(btn) {
   });
 }
 
+function resetRuleTest() {
+  ruleTestRequest++;
+  const out = document.getElementById('testRuleOut');
+  out.textContent = '';
+  out.style.color = '';
+  document.getElementById('testRuleBtn').disabled = false;
+}
+
 async function testRuleQuery() {
   const q = document.getElementById('testRuleInput').value.trim();
-  if (!q) return;
+  const btn = document.getElementById('testRuleBtn');
   const out = document.getElementById('testRuleOut');
+  const request = ++ruleTestRequest;
+  if (!q || /[\s/*?#\\]/u.test(q)) {
+    out.style.color = 'var(--bad)';
+    out.textContent = 'Введите имя домена или IP-адрес';
+    btn.disabled = false;
+    return;
+  }
+  btn.disabled = true;
+  out.style.color = '';
+  out.textContent = 'Проверка правила…';
   try {
     const r = await api('/api/rules/test?q=' + encodeURIComponent(q));
-    const actLbl = r.target ? `${r.action}:${r.target}` : r.action;
-    out.innerHTML = `<strong>${esc(actLbl)}</strong> <span class="mut">(${esc(r.kind)}, ${esc(r.matched_by)})</span>`;
-  } catch (e) { out.textContent = 'Ошибка: ' + e.message; }
+    if (request !== ruleTestRequest) return;
+    if (!r.action) throw new Error('AWG не вернул действие правила');
+    const notes = [];
+    const match = r.matched_by || 'default';
+    const learned = /^(.*) \(dns:([^()]*)\)$/u.exec(match);
+    const matcher = learned ? learned[1] : match;
+    notes.push(matcher === 'default' ? 'Правило по умолчанию' : `Правило: ${matcher}`);
+    const dns = r.routeros_dns;
+    if (dns?.name && dns.address) {
+      notes.push(`DNS A: ${dns.name} → ${dns.address}`);
+      if (dns.rule && dns.rule !== matcher) notes.push(`Правило для RouterOS: ${dns.rule}`);
+      if (dns.state === 'pending') notes.push('AWG ожидает отправки маршрута');
+      if (dns.state === 'learned') {
+        const expires = new Date(dns.expires_at);
+        const when = Number.isFinite(expires.getTime()) ? ` до ${expires.toLocaleString()}` : '';
+        notes.push(`DNS-запись в AWG${when}`);
+      }
+    } else if (learned) {
+      notes.push(`DNS-имя: ${learned[2]}`);
+    }
+    const badge = { DIRECT: 'ok', DROP: 'bad', PROXY: 'info' }[r.action] || 'dim';
+    const label = r.target ? `${r.action} · ${r.target}` : r.action;
+    out.innerHTML = `<span class="badge ${badge}">${esc(label)}</span> <strong>${esc(r.query || q)}</strong>`
+      + `<div class="mut rule-result-details">${notes.map(note => `<div>${esc(note)}</div>`).join('')}</div>`;
+  } catch (e) {
+    if (request !== ruleTestRequest) return;
+    out.style.color = 'var(--bad)';
+    out.textContent = 'Не удалось проверить правило: ' + e.message;
+  } finally {
+    if (request === ruleTestRequest) btn.disabled = false;
+  }
 }
 
 // --- Settings ---
@@ -2725,16 +2989,18 @@ async function loadSettings() {
     document.getElementById('setTGSilent').checked = !!s.tg_silent;
     document.getElementById('setTGDeliveryMode').value = s.tg_delivery_mode || 'full_vpn';
 
-    document.getElementById('setRosMode').value = s.ros_mode || 'gateway';
+    const firstRouterLoad = !routerSettingsBaseline;
+    savedRouterMode = s.ros_mode || 'gateway';
+    document.getElementById('setRosMode').value = savedRouterMode;
     document.getElementById('setRosURL').value = s.ros_url || '';
-    const gwHint = (lastStatus && lastStatus.gateway) ? `ROS_URL (шлюз: http://${lastStatus.gateway})` : 'ROS_URL (REST API)';
+    const gwHint = (lastStatus && lastStatus.gateway) ? `Адрес REST API (шлюз ${lastStatus.gateway})` : 'Адрес REST API';
     document.getElementById('setRosURLLbl').textContent = gwHint;
     if (lastStatus && lastStatus.gateway) document.getElementById('setRosURL').placeholder = 'http://' + lastStatus.gateway;
     document.getElementById('setRosUser').value = s.ros_user || '';
     document.getElementById('setRosPass').value = '';
-    document.getElementById('setRosPassLbl').textContent = s.ros_pass_set ? 'ROS_PASS (задан)' : 'ROS_PASS (не задан)';
+    document.getElementById('setRosPassLbl').textContent = s.ros_pass_set ? 'Пароль RouterOS (задан)' : 'Пароль RouterOS';
     const autoRosIP = (lastStatus && lastStatus.ros && lastStatus.ros.auto_gateway_ip) || (lastStatus && lastStatus.container_ip ? String(lastStatus.container_ip).split('/')[0] : '');
-    document.getElementById('setRosGWLbl').textContent = autoRosIP ? `ROS_CONTAINER_IP (фактический: ${autoRosIP}, заданный — резерв)` : 'ROS_CONTAINER_IP (резерв при недоступном автоопределении)';
+    document.getElementById('setRosGWLbl').textContent = autoRosIP ? `Резервный IP контейнера (авто ${autoRosIP})` : 'Резервный IP контейнера';
     document.getElementById('setRosGW').placeholder = autoRosIP ? `auto (${autoRosIP})` : 'auto';
     document.getElementById('setRosGW').value = s.ros_container_ip || '';
     document.getElementById('setRosAPIPort').value = s.ros_api_port || 8728;
@@ -2755,6 +3021,8 @@ async function loadSettings() {
     document.getElementById('setRosSyncRoutes').checked = !!s.ros_sync_routes;
     document.getElementById('setRosSyncDomains').checked = !!s.ros_sync_domains;
     document.getElementById('setRosClearPass').checked = false;
+    if (firstRouterLoad && !s.ros_url && !s.ros_user) document.getElementById('rosConnectionDetails').open = true;
+    routerSettingsBaseline = snapshotRouterSettings();
     onSettingsROSModeChange();
     updateFoDependentFields();
     updateRosGWWarning(autoRosIP);
@@ -2942,6 +3210,9 @@ async function syncSubscription(cfgName, btn) {
 }
 
 async function saveSettings(btn) {
+  if (!routerSettingsBaseline) { toast('Настройки ещё не загружены', 'warn'); return; }
+  const selectedMode = document.getElementById('setRosMode').value;
+  if (selectedMode !== savedRouterMode && !confirm(`Сохранить режим «${rosModeNames[selectedMode]}» и начать синхронизацию RouterOS?`)) return;
   const msg = document.getElementById('setMsg');
   msg.textContent = 'Сохранение...';
   await withBusy(btn, async () => {
@@ -3081,6 +3352,7 @@ async function loadDomains() {
   } catch (_) {}
 }
 async function saveDomains(btn) {
+  if (!requireSavedRouterSettings()) return;
   const msg = document.getElementById('domMsg');
   msg.textContent = 'Сохранение...';
   await withBusy(btn, async () => {
@@ -3109,38 +3381,59 @@ function clearRosContainerIP() {
   document.getElementById('setRosGW').value = '';
   const autoIP = (lastStatus && lastStatus.ros && lastStatus.ros.auto_gateway_ip) || '';
   updateRosGWWarning(autoIP);
+  renderRouterSettingsDraft();
 }
+const rosModeNames = { gateway:'Шлюз', address_list:'Address-list', bgp:'BGP', manual:'Ручные маршруты' };
 const rosModeHints = {
-  gateway: 'Весь LAN-трафик поступает на шлюз контейнера; правила GeoSite/CIDR/GeoIP работают локально в контейнере (table 210) без синка списков на RouterOS.',
-  address_list: 'Статические CIDR/GeoIP и резолвленные DNS /32 (с RAM-таймаутом без износа flash) автоматически пушатся в address-list MikroTik для выборочного mangle.',
-  bgp: 'Чистый BGP-спикер в контейнере анонсирует статические CIDR и DNS /32 напрямую в маршруты RouterOS: mangle не нужен, FastTrack остаётся включённым.',
-  manual: 'Классический режим: синхронизация доменов из domains.txt (DNS type=FWD) и AllowedIPs подсетей туннелей в /ip/route.'
+  gateway: 'RouterOS передаёт трафик на шлюз AWG. Контейнер применяет правила локально.',
+  address_list: 'AWG наполняет список IP. RouterOS использует его в mangle для выборочной маршрутизации.',
+  bgp: 'AWG анонсирует префиксы в таблицу маршрутов RouterOS по BGP.',
+  manual: 'AWG синхронизирует DNS-пересылку для списка доменов и маршруты AllowedIPs.'
 };
 
-function updateRulesROSModeUI(mode) {
-  const hint = document.getElementById('rosModeHint');
-  if (hint) hint.textContent = rosModeHints[mode] || '';
-  const manBox = document.getElementById('rosRulesManualBox');
-  const syncBtn = document.getElementById('btnRosRulesSync');
-  if (manBox) manBox.classList.toggle('hide', mode !== 'manual');
-  if (syncBtn) syncBtn.classList.toggle('hide', mode === 'gateway');
+function snapshotRouterSettings() {
+  return JSON.stringify([...document.querySelectorAll('#settingsRouterOS input[id^=setRos], #settingsRouterOS select[id^=setRos]')]
+    .filter(el => !['setRosProvisionDNS', 'setRosDynamicRouteLifetime'].includes(el.id))
+    .map(el => el.type === 'checkbox' ? el.checked : el.value));
+}
+
+function routerSettingsDirty() {
+  return !!routerSettingsBaseline && routerSettingsBaseline !== snapshotRouterSettings();
+}
+
+function renderRouterSettingsDraft() {
+  const changed = routerSettingsDirty();
+  document.getElementById('rosSavedConfigHint').textContent = changed
+    ? 'Есть несохранённые параметры. Проверка схемы использует сохранённую конфигурацию AWG.'
+    : 'Операции используют сохранённую конфигурацию AWG.';
+  const draft = document.getElementById('rosModeDraft');
+  draft.classList.toggle('hide', !changed);
+  draft.textContent = changed ? `Несохранённые настройки RouterOS. Текущий режим — ${rosModeNames[savedRouterMode]}.` : '';
+}
+
+function requireSavedRouterSettings() {
+  if (!routerSettingsBaseline) { toast('Настройки RouterOS ещё не загружены', 'warn'); return false; }
+  if (!routerSettingsDirty()) return true;
+  toast('Сначала сохраните параметры RouterOS', 'warn');
+  return false;
 }
 
 function onSettingsROSModeChange() {
   const mode = document.getElementById('setRosMode').value;
-  document.getElementById('rosSetAddrListBox').classList.toggle('hide', mode === 'bgp' || mode === 'gateway');
+  const ruleMode = mode === 'address_list' || mode === 'bgp';
+  document.getElementById('rosSetAddrListBox').classList.toggle('hide', mode !== 'address_list');
+  document.getElementById('rosSetPolicyTable').classList.toggle('hide', mode !== 'address_list' && mode !== 'manual');
   document.getElementById('rosSetBGPBox').classList.toggle('hide', mode !== 'bgp');
-  document.getElementById('rosSetDynamicRouteLifetimeBox').classList.toggle('hide', mode !== 'address_list' && mode !== 'bgp');
+  document.getElementById('rosSetDynamicRouteLifetimeBox').classList.toggle('hide', !ruleMode);
+  document.getElementById('rosSetModePolicyBox').classList.toggle('hide', !ruleMode);
   document.getElementById('rosSetManualBox').classList.toggle('hide', mode !== 'manual');
-  document.getElementById('lblRosSyncPolicyCIDRs').classList.toggle('hide', mode !== 'address_list' && mode !== 'bgp');
   document.getElementById('lblRosSyncRoutes').classList.toggle('hide', mode !== 'manual');
   document.getElementById('lblRosSyncDomains').classList.toggle('hide', mode === 'gateway');
-  const dTxt = document.getElementById('lblRosSyncDomainsText');
-  if (dTxt) {
-    if (mode === 'address_list') dTxt.textContent = 'Перехватывать domain/wildcard на RouterOS (/ip/dns/static FWD → адрес-лист)';
-    else if (mode === 'bgp') dTxt.textContent = 'Перехватывать domain/wildcard на RouterOS (/ip/dns/static FWD → DNS контейнера)';
-    else dTxt.textContent = 'Синхронизировать домены domains.txt';
-  }
+  document.getElementById('lblRosSyncDomainsText').textContent = ruleMode
+    ? 'Пересылать DNS доменов из правил в AWG (FWD)'
+    : 'Синхронизировать DNS-пересылку для списка доменов';
+  document.getElementById('rosModeHint').textContent = rosModeHints[mode] || '';
+  renderRouterSettingsDraft();
 }
 
 async function saveROSDynamicRouteLifetime(btn) {
@@ -3161,30 +3454,6 @@ async function saveROSDynamicRouteLifetime(btn) {
   });
 }
 
-async function switchROSModeQuick(mode) {
-  const msg = document.getElementById('domMsg');
-  if (msg) { msg.textContent = 'Переключение режима...'; msg.style.color = ''; }
-  updateRulesROSModeUI(mode);
-  try {
-    const r = await api('/api/ros/mode', {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ ros_mode: mode }),
-      timeoutMs: 30000
-    });
-    const setSel = document.getElementById('setRosMode');
-    if (setSel) { setSel.value = mode; onSettingsROSModeChange(); }
-    const applyError = r.apply_error || '';
-    const pending = r.ros?.routing_mode_pending;
-    const detail = applyError ? 'Режим сохранён. RouterOS: ' + applyError : (pending ? 'Режим сохранён. Ожидается проверка RouterOS' : 'Режим: ' + mode);
-    if (msg) { msg.style.color = applyError || pending ? 'var(--warn)' : 'var(--ok)'; msg.textContent = detail; }
-    toast(detail, applyError || pending ? 'warn' : 'ok');
-    await refresh(true);
-  } catch (e) {
-    if (msg) { msg.style.color = 'var(--bad)'; msg.textContent = 'Ошибка: ' + e.message; }
-    toast(e.message, 'bad');
-  }
-}
-
 function renderROSSchemaBox(boxId, rep, applied) {
   const box = document.getElementById(boxId);
   if (!box || !rep) return;
@@ -3202,37 +3471,55 @@ function renderROSSchemaBox(boxId, rep, applied) {
     <div style="border:1px solid var(--bd);border-radius:8px;padding:10px;background:rgba(0,0,0,.18)">
       <div class="row" style="justify-content:space-between;margin-bottom:6px">
         <strong>Схема RouterOS (${esc(rep.mode)} · шлюз ${esc(rep.container_ip || '—')})</strong>
-        <button type="button" class="sm" onclick="copyROSCLIScript('${preId}')">Копировать CLI</button>
       </div>
       ${errHTML}${appHTML}${warnsHTML}${checksHTML}
-      ${rep.cli_script ? `<pre id="${preId}" style="margin:8px 0 0;max-height:220px;overflow:auto;font-size:.74rem;padding:8px;background:rgba(0,0,0,.3);border-radius:6px">${esc(rep.cli_script)}</pre>` : ''}
+      ${rep.cli_script ? `<details class="settings-group"><summary>CLI для RouterOS</summary>
+        <pre id="${preId}" style="max-height:220px">${esc(rep.cli_script)}</pre>
+        <button type="button" class="sm" style="margin-top:8px" onclick="copyROSCLIScript('${preId}')">Копировать CLI</button>
+      </details>` : ''}
     </div>`;
 }
 
-function copyROSCLIScript(preId) {
+async function copyROSCLIScript(preId) {
   const el = document.getElementById(preId);
   if (!el) return;
-  navigator.clipboard?.writeText(el.textContent).then(() => toast('CLI-скрипт скопирован')).catch(() => toast('Не удалось скопировать', 'bad'));
-}
-
-async function checkROSSchema(boxId) {
-  const box = document.getElementById(boxId);
-  if (box) { box.classList.remove('hide'); box.innerHTML = '<span class="mut">Проверка конфигурации RouterOS...</span>'; }
-  try {
-    const mode = boxId === 'rosSchemaSetOut' ? document.getElementById('setRosMode').value : document.getElementById('rosModeRules').value;
-    const rep = await api('/api/ros/schema?mode=' + encodeURIComponent(mode), { timeoutMs: 45000 });
-    renderROSSchemaBox(boxId, rep, null);
-  } catch (e) {
-    if (box) box.innerHTML = `<span style="color:var(--bad)">Ошибка проверки: ${esc(e.message)}</span>`;
-    toast(e.message, 'bad');
+  if (navigator.clipboard) {
+    try {
+      await navigator.clipboard.writeText(el.textContent);
+      toast('CLI-скрипт скопирован');
+      return;
+    } catch (_) {}
   }
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  const selection = window.getSelection();
+  selection.removeAllRanges();
+  selection.addRange(range);
+  toast('CLI выделен. Используйте команду копирования браузера.', 'warn');
 }
 
-async function provisionROSSchema(btn, boxId, includeSetupDNS) {
-  if (!confirm('Создать/обновить таблицу маршрутизации, маршруты, mangle/BGP и FastTrack compat (connection-mark=no-mark) на RouterOS?')) return;
+async function checkROSSchema(boxId, btn) {
+  const box = document.getElementById(boxId);
+  box.classList.remove('hide');
+  box.textContent = 'Проверка сохранённой конфигурации RouterOS…';
   await withBusy(btn, async () => {
     try {
-      const setupDNS = includeSetupDNS && document.getElementById('setRosProvisionDNS')?.checked;
+      const rep = await api('/api/ros/schema', { timeoutMs: 45000 });
+      renderROSSchemaBox(boxId, rep, null);
+    } catch (e) {
+      box.textContent = 'Ошибка проверки — ' + e.message;
+      toast(e.message, 'bad');
+    }
+  });
+}
+
+async function provisionROSSchema(btn, boxId) {
+  if (!requireSavedRouterSettings()) return;
+  const setupDNS = document.getElementById('setRosProvisionDNS').checked;
+  const dnsNote = setupDNS ? ' DNS роутера будет переключён на контейнер AWG.' : '';
+  if (!confirm(`Применить на RouterOS сохранённую схему «${rosModeNames[savedRouterMode]}»?${dnsNote}`)) return;
+  await withBusy(btn, async () => {
+    try {
       const r = await api('/api/ros/provision', {
         method: 'POST', headers: {'Content-Type':'application/json'},
         body: JSON.stringify({ setup_dns: !!setupDNS }),
@@ -3248,7 +3535,7 @@ async function provisionROSSchema(btn, boxId, includeSetupDNS) {
 }
 
 async function testROS(btn) {
-  const msg = document.getElementById('rosTestMsg');
+  const msg = document.getElementById('rosConnectionMsg');
   msg.textContent = 'Проверка...';
   msg.style.color = '';
   await withBusy(btn, async () => {
@@ -3287,21 +3574,9 @@ async function testROS(btn) {
     } catch (e) { msg.style.color = 'var(--bad)'; msg.textContent = 'Ошибка: ' + e.message; toast(e.message, 'bad'); }
   });
 }
-async function syncROS(btn, msgId = 'domMsg') {
-  if (rulesDirty) {
-    if (confirm('Есть несохранённые изменения в правилах маршрутизации. Сохранить и применить их перед синхронизацией RouterOS?')) {
-      await saveRules(btn);
-      if (rulesDirty) return;
-      const m = document.getElementById(msgId);
-      const r = lastStatus && lastStatus.ros;
-      if (m && r) {
-        m.style.color = r.last_error ? 'var(--bad)' : 'var(--ok)';
-        m.textContent = r.last_error ? ('Ошибка: ' + r.last_error) : `Правила сохранены, лист ${r.address_list || 'AmneziaWGRoS'}: статика=${r.static_cidrs_synced || 0}, DNS=${r.dynamic_ips_synced || 0}`;
-      }
-      return;
-    }
-    toast('Внимание: несохранённые правила не участвуют в синхронизации', 'warn');
-  }
+async function syncROS(btn, msgId) {
+  if (!requireSavedRouterSettings()) return;
+  if (rulesDirty) toast('Синхронизируются сохранённые правила. Черновик открыт на вкладке «Маршрутизация».', 'warn');
   const msg = document.getElementById(msgId);
   if (msg) { msg.textContent = 'Синхронизация (GeoIP/CIDR + DNS seed)...'; msg.style.color = ''; }
   await withBusy(btn, async () => {
@@ -3318,13 +3593,15 @@ async function syncROS(btn, msgId = 'domMsg') {
       if ((ros.skipped_rules || []).length) extras.push(`пропущено: ${ros.skipped_rules.join(', ')}`);
       const exStr = extras.length ? `, ${extras.join(', ')}` : '';
       const rscPending = ros.mode === 'address_list' &&
-        (ros.address_list_sync === 'paused' || ros.address_list_pending || ros.last_error);
+        (ros.address_list_sync === 'paused' || ros.address_list_sync === 'rsc' || ros.last_error);
       if (ros.mode === 'address_list') {
         txt = `Синхронизировано (лист ${ros.address_list || 'AmneziaWGRoS'}: статика=${ros.static_cidrs_synced || 0}${exStr}, DNS=${ros.dynamic_ips_synced || 0}, ${ros.transport || 'api'})`;
         if (ros.address_list_sync === 'paused') {
           txt = 'Записи AWG в address-list приостановлены';
-        } else if (ros.address_list_sync === 'rsc' && rscPending && ros.address_list_next_sync) {
-          txt = `Следующая сверка RSC в ${new Date(ros.address_list_next_sync).toLocaleTimeString()}`;
+        } else if (ros.address_list_sync === 'rsc') {
+          const next = routerTime(ros.address_list_next_sync);
+          txt = next ? `Следующая сверка RSC в ${next}` : 'Статус импорта RSC ожидает сверки';
+          if (ros.address_list_pending) txt += ` · изменений при сверке: ${ros.address_list_pending}`;
           if (ros.last_error) txt += ` · ${ros.last_error}`;
         }
       } else if (ros.mode === 'bgp') {
@@ -3346,6 +3623,7 @@ async function syncROS(btn, msgId = 'domMsg') {
   });
 }
 async function cleanupROS(btn) {
+  if (!requireSavedRouterSettings()) return;
   if (!confirm('Удалить все маршруты (awg-ctl:*), DNS (comment=awg-ctl) и управляемые address-list записи (awg-ctl:*) на RouterOS?')) return;
   const msg = document.getElementById('rosTestMsg');
   await withBusy(btn, async () => {
@@ -4134,7 +4412,7 @@ async function importCurrentClientToRouter(btn) {
         method:'POST', headers:{'Content-Type':'application/json'},
         body:JSON.stringify({local_name: localName, activate: false})
       });
-      toast(`Профиль ${res.name} сохранён с подпиской. Включите его во вкладке «Конфиги (.conf)».`, 'ok');
+      toast(`Профиль ${res.name} сохранён с подпиской. Включите его во разделе «Туннели».`, 'ok');
       await refresh(true);
     } catch (e) { toast(e.message, 'bad'); }
   });
