@@ -3,7 +3,7 @@
 #  Источники приложений: apps/*/app.yaml
 # =============================================================
 - name: A-amneziawg-mikrotik
-  descr: AmneziaWG 3.1 (v1.7.18) — Dynamic Dual-Stack IPv6, VPS Fleet & Client Manager,
+  descr: AmneziaWG 3.1 (v1.7.19) — Dynamic Dual-Stack IPv6, VPS Fleet & Client Manager,
     Full Backup Export/Import, Stateful Telegram Monitoring & Delivery, Multi-Tunnel,
     Failover, DoH, GeoSite/GeoIP, Wildcard/CT Discovery, RouterOS (Address-List/BGP/Binary
     API)

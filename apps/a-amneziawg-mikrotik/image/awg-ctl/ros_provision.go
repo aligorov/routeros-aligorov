@@ -13,6 +13,8 @@ import (
 	"time"
 )
 
+const rosBGPImportRule = "if (dst in 0.0.0.0/0 && dst-len > 0) { set comment AWG-BGP; accept; }"
+
 type ROSSchemaCheck struct {
 	Key    string `json:"key"`
 	Title  string `json:"title"`
@@ -270,11 +272,20 @@ func BuildROSSchemaCLIScript(s AppSettings, containerIP, peerIP string) string {
 		if bgpTable != "main" {
 			b.WriteString(fmt.Sprintf("/routing/table\n:if ([:len [find name=\"%s\"]] = 0) do={ add name=\"%s\" fib }\n", bgpTable, bgpTable))
 		}
-		b.WriteString(`/routing/filter/rule
-:if ([:len [find chain="awg-bgp-in" comment="awg-ctl:bgp-in"]] = 0) do={
-  add chain="awg-bgp-in" rule="if (dst in 0.0.0.0/0 && dst-len > 0) { accept }" comment="awg-ctl:bgp-in"
+		fmt.Fprintf(&b, `{
+  /routing/filter/rule
+  :local awgFilters [find chain="awg-bgp-in" comment="awg-ctl:bgp-in"]
+  :if ([:len $awgFilters] > 1) do={ :error "Multiple managed AWG BGP filters" }
+  :if ([:len $awgFilters] = 0) do={
+    add chain="awg-bgp-in" rule="%[1]s" comment="awg-ctl:bgp-in"
+  } else={
+    :local awgFilter [:pick $awgFilters 0]
+    :if ([get $awgFilter rule] != "%[1]s" || [get $awgFilter disabled]) do={
+      set $awgFilter rule="%[1]s" disabled=no
+    }
+  }
 }
-`)
+`, rosBGPImportRule)
 		b.WriteString(fmt.Sprintf(`/routing/bgp/instance
 :if ([:len [find name="default"]] = 0) do={
   :do { add name="default" as=%d } on-error={}
@@ -1233,22 +1244,26 @@ func (c *ROSClient) provisionSchemaLocked(s AppSettings, opts ROSProvisionOption
 			provErr = err
 			break
 		}
-		wantRule := "if (dst in 0.0.0.0/0 && dst-len > 0) { accept }"
 		var filterID string
 		var filterNeedsSet bool
 		for _, r := range filterRows {
-			if strField(r, "chain") == "awg-bgp-in" && (strField(r, "comment") == "awg-ctl:bgp-in" || strField(r, "rule") != "") {
-				filterID = strField(r, ".id")
-				if isTruthyROS(r["disabled"]) || strField(r, "rule") != wantRule {
-					filterNeedsSet = true
-				}
+			if strField(r, "chain") != "awg-bgp-in" || strField(r, "comment") != "awg-ctl:bgp-in" {
+				continue
+			}
+			if filterID != "" {
+				provErr = errors.New("multiple managed AWG BGP filters")
 				break
 			}
+			filterID = strField(r, ".id")
+			filterNeedsSet = isTruthyROS(r["disabled"]) || strField(r, "rule") != rosBGPImportRule
+		}
+		if provErr != nil {
+			break
 		}
 		if filterID == "" {
 			if err := c.rosAdd(ctx, conn, "/routing/filter/rule", map[string]string{
 				"chain":   "awg-bgp-in",
-				"rule":    wantRule,
+				"rule":    rosBGPImportRule,
 				"comment": "awg-ctl:bgp-in",
 			}); err != nil {
 				provErr = err
@@ -1257,7 +1272,7 @@ func (c *ROSClient) provisionSchemaLocked(s AppSettings, opts ROSProvisionOption
 			applied = append(applied, "added BGP input filter rule awg-bgp-in")
 		} else if filterNeedsSet {
 			if err := c.rosSet(ctx, conn, "/routing/filter/rule", filterID, map[string]string{
-				"rule":     wantRule,
+				"rule":     rosBGPImportRule,
 				"disabled": "no",
 				"comment":  "awg-ctl:bgp-in",
 			}); err != nil {

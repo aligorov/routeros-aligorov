@@ -724,6 +724,7 @@ func TestROSProvisionAddressListAndBGP(t *testing.T) {
 	}
 	mangles := []map[string]any{}
 	bgpFilters := map[string]map[string]any{}
+	bgpFilterPatches := 0
 	bgpInstances := map[string]map[string]any{}
 	bgpConns := map[string]map[string]any{}
 	nextID := 10
@@ -819,8 +820,13 @@ func TestROSProvisionAddressListAndBGP(t *testing.T) {
 
 		case r.Method == http.MethodPost && r.URL.Path == "/rest/routing/filter/rule/print":
 			out := make([]map[string]any, 0)
-			for _, v := range bgpFilters {
-				out = append(out, v)
+			if manual := bgpFilters["*manual"]; manual != nil {
+				out = append(out, manual)
+			}
+			for id, row := range bgpFilters {
+				if id != "*manual" {
+					out = append(out, row)
+				}
 			}
 			_ = json.NewEncoder(rw).Encode(out)
 		case r.Method == http.MethodPut && r.URL.Path == "/rest/routing/filter/rule":
@@ -828,6 +834,17 @@ func TestROSProvisionAddressListAndBGP(t *testing.T) {
 			body[".id"] = id
 			bgpFilters[id] = body
 			rw.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/rest/routing/filter/rule/"):
+			id := strings.TrimPrefix(r.URL.Path, "/rest/routing/filter/rule/")
+			if row := bgpFilters[id]; row != nil {
+				for key, value := range body {
+					row[key] = value
+				}
+				bgpFilterPatches++
+				rw.WriteHeader(http.StatusOK)
+			} else {
+				http.NotFound(rw, r)
+			}
 
 		case r.Method == http.MethodPost && r.URL.Path == "/rest/routing/bgp/instance/print":
 			out := make([]map[string]any, 0)
@@ -860,6 +877,16 @@ func TestROSProvisionAddressListAndBGP(t *testing.T) {
 			body[".id"] = id
 			bgpConns[id] = body
 			rw.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/rest/routing/bgp/connection/"):
+			id := strings.TrimPrefix(r.URL.Path, "/rest/routing/bgp/connection/")
+			if row := bgpConns[id]; row != nil {
+				for key, value := range body {
+					row[key] = value
+				}
+				rw.WriteHeader(http.StatusOK)
+			} else {
+				http.NotFound(rw, r)
+			}
 
 		default:
 			http.NotFound(rw, r)
@@ -951,7 +978,39 @@ func TestROSProvisionAddressListAndBGP(t *testing.T) {
 		t.Fatalf("expected bgp_filter and bgp_conn OK after provision, got %+v", provBGP.Report.Checks)
 	}
 
+	const importRule = "if (dst in 0.0.0.0/0 && dst-len > 0) { set comment AWG-BGP; accept; }"
+	const legacyRule = "if (dst in 0.0.0.0/0 && dst-len > 0) { accept }"
+	mu.Lock()
+	var managedID string
+	var createdRule string
+	for id, row := range bgpFilters {
+		managedID, createdRule = id, strField(row, "rule")
+		row["rule"] = legacyRule
+	}
+	bgpFilters["*manual"] = map[string]any{
+		".id": "*manual", "chain": "awg-bgp-in", "rule": "if (dst-len > 28) { reject; }", "comment": "manual",
+	}
+	mu.Unlock()
+	if createdRule != importRule {
+		t.Fatalf("unexpected managed BGP import rule: %q", createdRule)
+	}
+	ros.ProvisionSchema(sBGP, ROSProvisionOptions{})
+	ros.ProvisionSchema(sBGP, ROSProvisionOptions{})
+	mu.Lock()
+	upgradedRule := strField(bgpFilters[managedID], "rule")
+	manualComment := strField(bgpFilters["*manual"], "comment")
+	filterCount, patchCount := len(bgpFilters), bgpFilterPatches
+	mu.Unlock()
+	if upgradedRule != importRule || manualComment != "manual" || filterCount != 2 || patchCount != 1 {
+		t.Fatalf("expected one update to the old managed BGP filter, got rule=%q manual=%q count=%d patches=%d",
+			upgradedRule, manualComment, filterCount, patchCount)
+	}
+
 	cliScript := BuildROSSchemaCLIScript(sBGP, "172.18.0.99", "172.18.0.1")
+	if !strings.Contains(cliScript, `add chain="awg-bgp-in" rule="`+importRule+`"`) ||
+		!strings.Contains(cliScript, `set $awgFilter rule="`+importRule+`" disabled=no`) {
+		t.Fatalf("expected CLI script to create and upgrade the BGP import rule, got:\n%s", cliScript)
+	}
 	if !strings.Contains(cliScript, `/routing/bgp/instance`) {
 		t.Fatalf("expected CLI script to configure /routing/bgp/instance, got:\n%s", cliScript)
 	}
