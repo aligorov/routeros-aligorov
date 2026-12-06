@@ -103,11 +103,14 @@ type TGIncidentView struct {
 }
 
 type TGStatus struct {
-	Enabled         bool             `json:"enabled"`
-	AlertsEnabled   bool             `json:"alerts_enabled"`
-	DeliveryEnabled bool             `json:"delivery_enabled"`
-	DeliveryMode    string           `json:"delivery_mode,omitempty"`
-	ChatID          string           `json:"chat_id,omitempty"`
+	Enabled            bool             `json:"enabled"`
+	AlertsEnabled      bool             `json:"alerts_enabled"`
+	DeliveryEnabled    bool             `json:"delivery_enabled"`
+	DeliveryMode       string           `json:"delivery_mode,omitempty"`
+	BotCommandsEnabled bool             `json:"bot_commands_enabled"`
+	BotUsername        string           `json:"bot_username,omitempty"`
+	BotLastError       string           `json:"bot_last_error,omitempty"`
+	ChatID             string           `json:"chat_id,omitempty"`
 	ThreadID        int              `json:"thread_id,omitempty"`
 	AlertThread     int              `json:"alert_thread_id,omitempty"`
 	Via             string           `json:"via"`
@@ -180,8 +183,12 @@ type TGNotifier struct {
 	stopCh   chan struct{}
 	stateDir string
 
-	directClient *http.Client
-	tunClient    *http.Client
+	directClient     *http.Client
+	tunClient        *http.Client
+	pollDirectClient *http.Client
+	pollTunClient    *http.Client
+
+	bot *TGBot
 
 	mu            sync.Mutex
 	lastError     string
@@ -206,7 +213,7 @@ type TGNotifier struct {
 	forcePace         bool
 }
 
-func newTGDedicatedHTTPClient(mark int) *http.Client {
+func newTGDedicatedHTTPClientWithTimeout(mark int, timeout time.Duration) *http.Client {
 	dialer := sockBindDialer("", mark, 4*time.Second)
 	tr := &http.Transport{
 		DialContext:         dialer.DialContext,
@@ -216,7 +223,7 @@ func newTGDedicatedHTTPClient(mark int) *http.Client {
 	}
 	return &http.Client{
 		Transport: tr,
-		Timeout:   20 * time.Second,
+		Timeout:   timeout,
 	}
 }
 
@@ -232,8 +239,10 @@ func NewTGNotifier(settings *SettingsStore, mgr *TunnelManager, logger *RingLogg
 		queue:        make(chan tgEvent, 128),
 		stopCh:       make(chan struct{}),
 		stateDir:     stateDir,
-		directClient: newTGDedicatedHTTPClient(0),
-		tunClient:    newTGDedicatedHTTPClient(ProxyDNSFwmark),
+		directClient:     newTGDedicatedHTTPClientWithTimeout(0, 20*time.Second),
+		tunClient:        newTGDedicatedHTTPClientWithTimeout(ProxyDNSFwmark, 20*time.Second),
+		pollDirectClient: newTGDedicatedHTTPClientWithTimeout(0, 45*time.Second),
+		pollTunClient:    newTGDedicatedHTTPClientWithTimeout(ProxyDNSFwmark, 45*time.Second),
 		lastDedup:    map[string]time.Time{},
 		incidents:    map[string]*tgIncident{},
 		chatBuckets:  map[string]*tgChatBucket{},
@@ -276,11 +285,57 @@ func (n *TGNotifier) Stop() {
 	default:
 		close(n.stopCh)
 	}
+	if n.bot != nil {
+		n.bot.Stop()
+	}
 	if n.directClient != nil {
 		n.directClient.CloseIdleConnections()
 	}
 	if n.tunClient != nil {
 		n.tunClient.CloseIdleConnections()
+	}
+	if n.pollDirectClient != nil {
+		n.pollDirectClient.CloseIdleConnections()
+	}
+	if n.pollTunClient != nil {
+		n.pollTunClient.CloseIdleConnections()
+	}
+}
+
+func (n *TGNotifier) SetBotDeps(deps TGBotDeps) {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	if n.bot == nil {
+		n.bot = NewTGBot(n, deps)
+	} else {
+		n.bot.SetDeps(deps)
+	}
+	n.mu.Unlock()
+}
+
+func (n *TGNotifier) StartBot() {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	bot := n.bot
+	n.mu.Unlock()
+	if bot != nil {
+		bot.Start()
+	}
+}
+
+func (n *TGNotifier) WakeBot() {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	bot := n.bot
+	n.mu.Unlock()
+	if bot != nil {
+		bot.Wake()
 	}
 }
 
@@ -312,6 +367,14 @@ func (n *TGNotifier) Status() TGStatus {
 	delivOn := st.TGBotToken != "" && delivMode != "off"
 
 	n.mu.Lock()
+	bot := n.bot
+	n.mu.Unlock()
+	botUser, botErr := "", ""
+	if bot != nil {
+		botUser, botErr = bot.StatusInfo()
+	}
+
+	n.mu.Lock()
 	defer n.mu.Unlock()
 	sticky := ""
 	if n.stickyVia != "" && now.Sub(n.stickyAt) < 5*time.Minute {
@@ -328,11 +391,14 @@ func (n *TGNotifier) Status() TGStatus {
 	sort.Slice(incList, func(i, j int) bool { return incList[i].OpenedAt < incList[j].OpenedAt })
 
 	return TGStatus{
-		Enabled:         alertsOn,
-		AlertsEnabled:   alertsOn,
-		DeliveryEnabled: delivOn,
-		DeliveryMode:    delivMode,
-		ChatID:          st.TGChatID,
+		Enabled:            alertsOn,
+		AlertsEnabled:      alertsOn,
+		DeliveryEnabled:    delivOn,
+		DeliveryMode:       delivMode,
+		BotCommandsEnabled: st.TGBotCommands && st.TGBotToken != "",
+		BotUsername:        botUser,
+		BotLastError:       botErr,
+		ChatID:             st.TGChatID,
 		ThreadID:        st.TGThreadID,
 		AlertThread:     st.TGAlertThreadID,
 		Via:             st.TGVia,
@@ -1029,6 +1095,7 @@ func (n *TGNotifier) callMethodHTTP(ctx context.Context, via, apiURL, token, met
 	}
 	endpoint := strings.TrimRight(apiURL, "/") + "/bot" + token + "/" + strings.TrimLeft(method, "/")
 	isMedia := method == "sendPhoto" || method == "sendDocument"
+	isPoll := method == "getUpdates"
 
 	doPost := func(cli *http.Client, attemptTimeout time.Duration) (int, []byte, error) {
 		subCtx := ctx
@@ -1049,22 +1116,33 @@ func (n *TGNotifier) callMethodHTTP(ctx context.Context, via, apiURL, token, met
 			return 0, nil, errors.New(redactTelegramSecrets(err.Error(), token))
 		}
 		defer resp.Body.Close()
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 		return resp.StatusCode, b, nil
 	}
 
+	dirCli := n.directClient
+	tunCli := n.tunClient
 	dirTimeout := 7 * time.Second
 	tunTimeout := 10 * time.Second
 	if isMedia {
 		dirTimeout = 15 * time.Second
 		tunTimeout = 18 * time.Second
+	} else if isPoll {
+		if n.pollDirectClient != nil {
+			dirCli = n.pollDirectClient
+		}
+		if n.pollTunClient != nil {
+			tunCli = n.pollTunClient
+		}
+		dirTimeout = 35 * time.Second
+		tunTimeout = 38 * time.Second
 	}
 
 	switch via {
 	case "direct":
-		return doPost(n.directClient, dirTimeout)
+		return doPost(dirCli, dirTimeout)
 	case "tunnel":
-		return doPost(n.tunClient, tunTimeout)
+		return doPost(tunCli, tunTimeout)
 	default: // "auto": sticky-route aware + isolated attempt timeout so blocked direct doesn't starve tunnel
 		tunnelUp := n.mgr != nil && n.mgr.PrimaryInterface() != ""
 		n.mu.Lock()
@@ -1072,11 +1150,11 @@ func (n *TGNotifier) callMethodHTTP(ctx context.Context, via, apiURL, token, met
 		n.mu.Unlock()
 
 		firstVia, secondVia := "direct", "tunnel"
-		firstCli, secondCli := n.directClient, n.tunClient
+		firstCli, secondCli := dirCli, tunCli
 		firstTO, secondTO := dirTimeout, tunTimeout
 		if preferTun {
 			firstVia, secondVia = "tunnel", "direct"
-			firstCli, secondCli = n.tunClient, n.directClient
+			firstCli, secondCli = tunCli, dirCli
 			firstTO, secondTO = tunTimeout, dirTimeout
 		}
 
@@ -1223,13 +1301,29 @@ func (n *TGNotifier) SendClientConfigWithOptions(ctx context.Context, chatID str
 		return fmt.Errorf("settings unavailable")
 	}
 	st := n.settings.Get()
-	token := strings.TrimSpace(st.TGBotToken)
-	if token == "" {
-		return fmt.Errorf("не задан Bot Token в Настройки → Telegram")
-	}
 	mode := normalizeTGDeliveryMode(st.TGDeliveryMode)
 	if mode == "off" {
 		return fmt.Errorf("доставка конфигов клиентам отключена (Настройки → Telegram → Доставка клиентам)")
+	}
+	return n.sendClientConfigMode(ctx, st, mode, chatID, threadID, vpsName, clientName, reason, confText, vpnURL, subURL, isCreation)
+}
+
+func (n *TGNotifier) SendClientConfigInteractive(ctx context.Context, chatID string, threadID int, vpsName, clientName, reason, confText, vpnURL, subURL string, isCreation bool) error {
+	if n.settings == nil {
+		return fmt.Errorf("settings unavailable")
+	}
+	st := n.settings.Get()
+	mode := normalizeTGDeliveryMode(st.TGDeliveryMode)
+	if mode == "off" || mode == "notify_only" {
+		mode = "full"
+	}
+	return n.sendClientConfigMode(ctx, st, mode, chatID, threadID, vpsName, clientName, reason, confText, vpnURL, subURL, isCreation)
+}
+
+func (n *TGNotifier) sendClientConfigMode(ctx context.Context, st AppSettings, mode, chatID string, threadID int, vpsName, clientName, reason, confText, vpnURL, subURL string, isCreation bool) error {
+	token := strings.TrimSpace(st.TGBotToken)
+	if token == "" {
+		return fmt.Errorf("не задан Bot Token в Настройки → Telegram")
 	}
 	chatID = strings.TrimSpace(chatID)
 	if chatID == "" {
@@ -1433,8 +1527,22 @@ func (n *TGNotifier) SendBackupDocument(ctx context.Context, filename string, da
 		return fmt.Errorf("telegram notifier unavailable")
 	}
 	st := n.settings.Get()
-	token := strings.TrimSpace(st.TGBotToken)
 	chatID := strings.TrimSpace(st.TGChatID)
+	threadID := st.TGThreadID
+	if st.TGAlertThreadID > 0 {
+		threadID = st.TGAlertThreadID
+	}
+	return n.SendBackupDocumentTo(ctx, chatID, threadID, filename, data, captionHTML)
+}
+
+// SendBackupDocumentTo uploads a configuration JSON archive to a specified Telegram chat/topic.
+func (n *TGNotifier) SendBackupDocumentTo(ctx context.Context, chatID string, threadID int, filename string, data []byte, captionHTML string) error {
+	if n == nil || n.settings == nil {
+		return fmt.Errorf("telegram notifier unavailable")
+	}
+	st := n.settings.Get()
+	token := strings.TrimSpace(st.TGBotToken)
+	chatID = strings.TrimSpace(chatID)
 	if token == "" || chatID == "" {
 		return fmt.Errorf("укажите Bot Token и Chat ID в Настройки → Telegram")
 	}
@@ -1445,10 +1553,6 @@ func (n *TGNotifier) SendBackupDocument(ctx context.Context, filename string, da
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
-	}
-	threadID := st.TGThreadID
-	if st.TGAlertThreadID > 0 {
-		threadID = st.TGAlertThreadID
 	}
 	if len(captionHTML) > 1000 {
 		captionHTML = truncateUTF8(stripHTMLTags(captionHTML), 1000)

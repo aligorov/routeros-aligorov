@@ -769,6 +769,23 @@
           <div class="mut" style="font-size:.78rem">Конфигурации рассылаются пользователям с учётом лимитов Telegram (анти-429 и пауза при повторных ошибках доставки).</div>
         </div>
       </div>
+      <div class="peer" style="margin:0 0 12px 0;padding:10px 12px">
+        <div class="row" style="gap:16px;margin-bottom:10px;flex-wrap:wrap">
+          <label class="chk"><input type="checkbox" id="setTGBotCommands"> Включить интерактивного ТГ-бота (команды и кнопки: /menu, /rule, /vps, /newclient)</label>
+        </div>
+        <div class="grid">
+          <div><label class="mut">Администраторы бота (User ID или @username через запятую; пусто = админы группы/ЛС)</label><input id="setTGBotAdmins" placeholder="123456789, @admin"></div>
+          <div>
+            <label class="mut">Проверка прав в группах и топиках</label>
+            <select id="setTGBotAdminMode">
+              <option value="group_and_list">Админы группы + список выше (рекомендуется)</option>
+              <option value="list_only">Только явный список выше (строгий режим)</option>
+            </select>
+          </div>
+          <div><label class="mut">Доп. разрешённые группы/чаты (ID через запятую; кроме основного Chat ID)</label><input id="setTGBotAllowedChats" placeholder="-1001234567890"></div>
+          <div><label class="mut">Разрешённые топики (Thread ID через запятую; пусто = все топики, узнаётся командой /id)</label><input id="setTGBotTopics" placeholder="42, 108"></div>
+        </div>
+      </div>
       <div class="row">
         <button onclick="testTelegram(this)">Отправить тест (проверить топики)</button>
         <span class="mut" id="tgTestMsg"></span>
@@ -2988,6 +3005,11 @@ async function loadSettings() {
     document.getElementById('setTGSilentInfo').checked = !!s.tg_silent_info;
     document.getElementById('setTGSilent').checked = !!s.tg_silent;
     document.getElementById('setTGDeliveryMode').value = s.tg_delivery_mode || 'full_vpn';
+    document.getElementById('setTGBotCommands').checked = s.tg_bot_commands !== false;
+    document.getElementById('setTGBotAdmins').value = s.tg_bot_admins || '';
+    document.getElementById('setTGBotAdminMode').value = s.tg_bot_admin_mode || 'group_and_list';
+    document.getElementById('setTGBotAllowedChats').value = s.tg_bot_allowed_chats || '';
+    document.getElementById('setTGBotTopics').value = s.tg_bot_topics || '';
 
     const firstRouterLoad = !routerSettingsBaseline;
     savedRouterMode = s.ros_mode || 'gateway';
@@ -3264,6 +3286,11 @@ async function saveSettings(btn) {
         tg_silent_info: document.getElementById('setTGSilentInfo').checked,
         tg_silent: document.getElementById('setTGSilent').checked,
         tg_delivery_mode: document.getElementById('setTGDeliveryMode').value,
+        tg_bot_commands: document.getElementById('setTGBotCommands').checked,
+        tg_bot_admins: document.getElementById('setTGBotAdmins').value.trim(),
+        tg_bot_admin_mode: document.getElementById('setTGBotAdminMode').value,
+        tg_bot_allowed_chats: document.getElementById('setTGBotAllowedChats').value.trim(),
+        tg_bot_topics: document.getElementById('setTGBotTopics').value.trim(),
 
         ros_mode: document.getElementById('setRosMode').value,
         ros_url: document.getElementById('setRosURL').value.trim(),
@@ -3323,6 +3350,11 @@ async function testTelegram(btn) {
           tg_silent_info: document.getElementById('setTGSilentInfo').checked,
           tg_quiet_hours: document.getElementById('setTGQuietHours').value.trim(),
           tg_delivery_mode: document.getElementById('setTGDeliveryMode').value,
+        tg_bot_commands: document.getElementById('setTGBotCommands').checked,
+        tg_bot_admins: document.getElementById('setTGBotAdmins').value.trim(),
+        tg_bot_admin_mode: document.getElementById('setTGBotAdminMode').value,
+        tg_bot_allowed_chats: document.getElementById('setTGBotAllowedChats').value.trim(),
+        tg_bot_topics: document.getElementById('setTGBotTopics').value.trim(),
           tg_digest_tz_offset: parseInt(document.getElementById('setTGDigestTZ').value || '0', 10) || 0,
           test_alert_topic: true
         })

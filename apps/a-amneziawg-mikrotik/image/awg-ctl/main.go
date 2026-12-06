@@ -157,6 +157,21 @@ func main() {
 	web.SetIntegrations(failover, tg)
 	web.SetSubscriptionManager(subMgr)
 	web.SetVPSFleet(vpsFleet)
+	tg.SetBotDeps(TGBotDeps{
+		ConfigDir:  srcDir,
+		Settings:   settingsStore,
+		Mgr:        mgr,
+		Policy:     policy,
+		Geo:        geoStore,
+		Discoverer: discoverer,
+		DNS:        dnsFwd,
+		Failover:   failover,
+		ROS:        rosClient,
+		VPS:        vpsFleet,
+		SubMgr:     subMgr,
+		Logger:     logger,
+	})
+	tg.StartBot()
 	go func() {
 		if err := web.Start(); err != nil {
 			logger.Logf("ERROR WebUI server: %v", err)

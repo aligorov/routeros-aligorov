@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-const AppVersion = "1.7.22"
+const AppVersion = "1.7.23"
 
 const defaultROSDynamicRouteLifetime = "00:30:00"
 
@@ -81,6 +81,11 @@ type AppSettings struct {
 	TGDailyDigestHour int    `json:"tg_daily_digest_hour"` // -1 = off, 0..23 hour in configured TZ offset
 	TGDigestTZOffset  int    `json:"tg_digest_tz_offset"`  // minutes from UTC (-720..840)
 	TGDeliveryMode    string `json:"tg_delivery_mode"`     // "full_vpn" | "full" | "compact" | "notify_only" | "off"
+	TGBotCommands     bool   `json:"tg_bot_commands"`      // interactive Telegram operator bot (commands + inline menus)
+	TGBotAdmins       string `json:"tg_bot_admins"`        // comma-separated allowed admin User IDs or @usernames
+	TGBotAdminMode    string `json:"tg_bot_admin_mode"`    // "group_and_list" | "list_only"
+	TGBotAllowedChats string `json:"tg_bot_allowed_chats"` // optional extra group/chat IDs besides tg_chat_id
+	TGBotTopics       string `json:"tg_bot_topics"`        // optional comma-separated allowed message_thread_id list
 
 	ROSURL               string `json:"ros_url"`
 	ROSUser              string `json:"ros_user"`
@@ -258,6 +263,11 @@ func defaultSettings() AppSettings {
 		TGDailyDigestHour: -1,
 		TGDigestTZOffset:  0,
 		TGDeliveryMode:    "full_vpn",
+		TGBotCommands:     configValue("TG_BOT_COMMANDS", "on") != "off",
+		TGBotAdmins:       normalizeTGBotList(configValue("TG_BOT_ADMINS", "")),
+		TGBotAdminMode:    normalizeTGBotAdminMode(configValue("TG_BOT_ADMIN_MODE", "group_and_list")),
+		TGBotAllowedChats: normalizeTGBotChatList(configValue("TG_BOT_ALLOWED_CHATS", "")),
+		TGBotTopics:       normalizeTGBotTopicList(configValue("TG_BOT_TOPICS", "")),
 
 		ROSURL:               normalizeROSBaseURL(configValue("ROS_URL", "")),
 		ROSUser:              strings.TrimSpace(configValue("ROS_USER", "")),
@@ -355,6 +365,12 @@ func NewSettingsStore(cfgDir string) (*SettingsStore, error) {
 			}
 			if _, ok := rawKeys["tg_on_integrations"]; !ok {
 				loaded.TGOnIntegrations = true
+			}
+			if _, ok := rawKeys["tg_bot_commands"]; !ok {
+				loaded.TGBotCommands = st.val.TGBotCommands
+			}
+			if _, ok := rawKeys["tg_bot_admin_mode"]; !ok {
+				loaded.TGBotAdminMode = st.val.TGBotAdminMode
 			}
 		}
 		st.val = normalizeSettings(loaded, st.val)
@@ -497,6 +513,10 @@ func normalizeSettings(s, fallback AppSettings) AppSettings {
 	}
 	s.TGQuietHours = normalizeTGQuietHours(s.TGQuietHours)
 	s.TGDeliveryMode = normalizeTGDeliveryMode(s.TGDeliveryMode)
+	s.TGBotAdmins = normalizeTGBotList(s.TGBotAdmins)
+	s.TGBotAdminMode = normalizeTGBotAdminMode(s.TGBotAdminMode)
+	s.TGBotAllowedChats = normalizeTGBotChatList(s.TGBotAllowedChats)
+	s.TGBotTopics = normalizeTGBotTopicList(s.TGBotTopics)
 
 	s.ROSURL = normalizeROSBaseURL(s.ROSURL)
 	s.ROSUser = strings.TrimSpace(s.ROSUser)
@@ -581,6 +601,87 @@ func normalizeTGDeliveryMode(raw string) string {
 	default:
 		return "full_vpn"
 	}
+}
+
+func normalizeTGBotAdminMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "list_only", "whitelist", "strict":
+		return "list_only"
+	default:
+		return "group_and_list"
+	}
+}
+
+func splitTGTokenFields(raw string) []string {
+	return strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	})
+}
+
+func normalizeTGBotList(raw string) string {
+	var out []string
+	seen := map[string]bool{}
+	for _, tok := range splitTGTokenFields(raw) {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			continue
+		}
+		if _, err := strconv.ParseInt(tok, 10, 64); err != nil {
+			tok = "@" + strings.TrimPrefix(strings.ToLower(tok), "@")
+			if tok == "@" {
+				continue
+			}
+		}
+		key := strings.ToLower(tok)
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, tok)
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
+func normalizeTGBotChatList(raw string) string {
+	var out []string
+	seen := map[string]bool{}
+	for _, tok := range splitTGTokenFields(raw) {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			continue
+		}
+		if _, err := strconv.ParseInt(tok, 10, 64); err != nil {
+			continue
+		}
+		if !seen[tok] {
+			seen[tok] = true
+			out = append(out, tok)
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
+func normalizeTGBotTopicList(raw string) string {
+	var out []string
+	seen := map[string]bool{}
+	for _, tok := range splitTGTokenFields(raw) {
+		tok = strings.TrimSpace(strings.TrimPrefix(tok, "#"))
+		if tok == "" {
+			continue
+		}
+		if strings.EqualFold(tok, "general") {
+			tok = "0"
+		}
+		id, err := strconv.Atoi(tok)
+		if err != nil || id < 0 {
+			continue
+		}
+		norm := strconv.Itoa(id)
+		if !seen[norm] {
+			seen[norm] = true
+			out = append(out, norm)
+		}
+	}
+	return strings.Join(out, ", ")
 }
 
 func normalizeTGQuietHours(raw string) string {

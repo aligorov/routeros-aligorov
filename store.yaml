@@ -3,9 +3,10 @@
 #  Источники приложений: apps/*/app.yaml
 # =============================================================
 - name: A-amneziawg-mikrotik
-  descr: AmneziaWG 3.1 (v1.7.22) — DNS hostnames in RouterOS BGP route comments, RouterOS
-    dashboard, configurable DNS route lifetime, RSC address-list sync, dual-stack
-    IPv6, multi-tunnel failover, DoH, GeoSite/GeoIP, VPS management and backups
+  descr: AmneziaWG 3.1 (v1.7.23) — интерактивный Telegram-бот (группы, топики, учёт
+    админов, правила маршрутизации, статусы VPS, создание клиентов на разных VPS),
+    BGP-комментарии с DNS, RouterOS dashboard, RSC/Binary API, DoH, GeoSite/GeoIP
+    и бэкапы
   page: https://github.com/aligorov/routeros-aligorov/tree/main/apps/a-amneziawg-mikrotik
   category: networking
   icon: https://aligorov.github.io/routeros-aligorov/apps/a-amneziawg-mikrotik/icon.png

@@ -2,7 +2,7 @@
 
 Клиент и сервер **AmneziaWG 3.1** (`amneziawg-go v3.1.20260828` + `awg-quick v3.1.20260812`) для **MikroTik RouterOS (`/app`)** с современным **WebUI (`:8092`)**, одновременной работой нескольких туннелей (**Multi-Tunnel**), автоматическим переключением (**Auto-Failover**), маршрутизацией по **GeoSite / GeoIP**, встроенным **DoH DNS-форвардером (`:53`)**, **Telegram-уведомлениями** и 4-режимной синхронизацией с **RouterOS (Binary API `:8728/:8729`, REST API, Address-List + Mangle, BGP)**.
 
-- **Образ:** `ghcr.io/aligorov/routeros-aligorov/amneziawg-mikrotik:stable` (выпуск 1.7.22 для `linux/arm64` и `linux/amd64`). Образ выпуска доступен под тегом `:1.7.22`. Для отката доступен тег `:1.7.21`.
+- **Образ:** `ghcr.io/aligorov/routeros-aligorov/amneziawg-mikrotik:stable` (выпуск 1.7.23 для `linux/arm64` и `linux/amd64`). Образ выпуска доступен под тегом `:1.7.23`. Для отката доступен тег `:1.7.22`.
 - **WebUI:** `http://<ip-роутера>:8092` (кнопка **Open WebUI** в Winbox)
 - **Сеть:** `/app` автоматически создаёт выделенный `veth` (без ручной подготовки интерфейсов)
 - **Том:** `awg-config` → `/etc/amnezia/amneziawg` (настройки и профили в `awg-config.db`, служебные данные в `geo/` и `ros-dynamic.json`)
@@ -21,6 +21,11 @@
 - **Auto-Failover (`Cold Switch` и `Hot Standby`)** — контроль здоровья каждого профиля по `Hybrid` (`Handshake + Probe`), только `Handshake` или только `Probe` (`TCP connect`, реальный **ICMP Ping** через интерфейс/fwmark или комбинированные `any`/`both`); настройка интервала, порога ошибок, cooldown, авто-возврат (**Failback**) на приоритет `#1` и интерактивная проверка **Ping хоста (HEALTHY)** через все активные туннели + `Direct` прямо со вкладки статуса.
 - **Правила маршрутизации и GeoSite / GeoIP / Wildcard** — поддержка баз `geosite.dat` и `geoip.dat` (по умолчанию из `Loyalsoldier/v2ray-rules-dat`) с автообновлением по расписанию; политика по умолчанию (`PROXY` / `DIRECT`), правила `PROXY` (основной или конкретный туннель `PROXY:<iface>`), `DIRECT`, `DROP`, полный `wildcard:` (`*.pionex.com`, `*word*`) и `regexp:` с авто-поиском поддоменов (GeoSite, CT-логи `crt.sh`/`certspotter`/и др., DNS-словарь, кэш `/ip/dns/cache` и `/ip/dns/static FWD` на RouterOS), готовые пресеты (Реклама → `DROP`, РФ → `DIRECT`, YouTube/Telegram → `PROXY`) и проверка маршрута для любого домена или IP.
 - **DNS-форвардер + DoH (RFC 8484)** — локальный DNS на `:53` (UDP/TCP), раздельные **Proxy DNS** (строго через туннель с `fwmark`) и **Direct DNS**, плюс встроенный каталог из **179 DoH-серверов** (`dns.quic.best`, включая `w.quic.best`) с поддержкой fallback-цепочек.
+- **Интерактивный Telegram-бот (группы, топики, учёт админов)** — управление роутером и VPS прямо из ЛС, групп и форум-топиков (`message_thread_id`) с проверкой прав администраторов (`getChatAdministrators` + белый список `tg_bot_admins` и опциональный фильтр топиков):
+  - **Правила маршрутизации:** добавление/удаление/повышение приоритета (`/rule`, `/proxy`, `/direct`, `/drop`, `/delrule`, `/check`, интерактивный мастер для всех 8 типов правил и `PROXY:<туннель>`), переключение политики по умолчанию и немедленная синхронизация с RouterOS;
+  - **Статусы и управление туннелями (`/status`, `/ping`, `/switch`):** живой статус пиров, handshake, RX/TX, RTT проб Failover, переключение Primary и перезапуск туннелей;
+  - **VPS Fleet и мульти-создание клиентов (`/vps`, `/addvps`, `/newclient`, `/clients`):** добавление VPS (с автоудалением токена в группе), смена маскировки/Endpoint, ротация, а также создание клиента сразу на одном, нескольких или всех VPS с выдачей QR + `.conf` + `vpn://` в чат/топик, контакту или импортом в туннели роутера;
+  - **RouterOS / Geo / Бэкапы (`/ros`, `/geo`, `/backup`, `/id`):** ручная синхронизация и тест RouterOS, обновление GeoSite/GeoIP, выгрузка JSON-бэкапа в текущий чат/топик.
 - **Telegram-уведомления** — отправка алертов о старте, failover-переключениях, падениях и ежедневной сводки в ЛС, группу или топик форума (`message_thread_id`, с отдельным топиком для критических алертов); маршрут доставки до `api.telegram.org` (`Auto` / напрямую / через туннель) и поддержка зеркала Bot API.
 - **Генератор / QR, Web-терминал и Логи** — генерация ключей и параметров обфускации AWG 3.1 (`Jc`, `S1`, `S2`), экспорт клиентских конфигов и QR-кодов, встроенный shell-терминал (`awg show`, `ip route`, диагностика) и полноэкранный просмотр логов с фильтром.
 - **Интеграция с RouterOS (4 режима работы)** — health-эндпоинт `:8081` для `/tool/netwatch`, выбор режима `ROS_MODE` прямо в WebUI (`gateway` / `address_list` / `bgp` / `manual`), основной транспорт через MikroTik Binary API (`:8728` / TLS `:8729`) с автофоллбэком на REST API, а также проверка и пошаговый автопровижининг обвязки на роутере (`GET /api/ros/schema`, `POST /api/ros/provision`).
@@ -70,7 +75,7 @@ printf '%s\n' '{"UI_LISTEN":":8080","AWG_ENABLE_IPV6":"on"}' | /usr/bin/awg-ctl 
 
 Поддерживаются `UI_LISTEN`, `HEALTH_LISTEN`, `AWG_HEALTH_MAX_HANDSHAKE_SEC`, `TERM_ENABLE`, `DNS_ENABLE`, `DNS_LISTEN`, `AWG_LAN_IFACE`, `AWG_ENABLE_IPV6` и `AWG_EXIT_ON_ERROR`. Чтобы обновить адрес сервиса, согласуйте с ним проброс портов RouterOS. Для секретов используйте защищённый входной файл со стороны оператора и приватный том. Обычный процесс читает конфигурацию из БД.
 
-## Установка и обновление 1.7.22
+## Установка и обновление 1.7.23
 
 1. При переходе с прежней версии сначала выполните шаги раздела «Переход со старого тома». Для новой установки выберите **`A-amneziawg-mikrotik`** в **Winbox → App → App** и нажмите **Enable**.
 2. Проверьте установленный YAML: в `image` должен быть тег `:stable`. Тогда **Update** повторно загрузит образ текущего выпуска и перезапустит приложение. Автообновление в каталоге включено: RouterOS проверяет образ при старте после перезагрузки. Если установлен старый числовой тег, обновление каталога не гарантирует изменение установленного YAML. Перед переходом сохраните проверенную полную резервную копию: изменение YAML в некоторых версиях RouterOS может вызвать очистку данных. [Документация RouterOS](https://manual.mikrotik.com/docs/containers/apps/#update-restart-and-stop-apps).
@@ -167,11 +172,11 @@ printf '%s\n' '{"UI_LISTEN":":8080","AWG_ENABLE_IPV6":"on"}' | /usr/bin/awg-ctl 
 Из корня репозитория выпускайте образ и публикуйте каталог:
 
 ```sh
-./scripts/release-amneziawg.sh 1.7.22
+./scripts/release-amneziawg.sh 1.7.23
 ./scripts/build.sh
 ./scripts/validate.sh
 git add -- apps/a-amneziawg-mikrotik store.yaml default.yaml index.html
-git commit -m "release(a-amneziawg-mikrotik): 1.7.22"
+git commit -m "release(a-amneziawg-mikrotik): 1.7.23"
 git push
 ```
 

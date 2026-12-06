@@ -727,6 +727,10 @@ func (w *WebServer) applyBackupAndHotReload(raw []byte, opts BackupImportOptions
 		}
 	}
 
+	if w.tg != nil {
+		w.tg.WakeBot()
+	}
+
 	if restartTunnels && w.mgr != nil {
 		sum.RuntimePending = sum.ProfilesCount > 0
 		if sum.RuntimePending {
@@ -2123,6 +2127,7 @@ func (w *WebServer) handleSaveSettings(rw http.ResponseWriter, r *http.Request) 
 		w.failover.Wake()
 	}
 	if w.tg != nil {
+		w.tg.WakeBot()
 		w.tg.Notify(TGKindConfig, "settings", "Настройки сохранены",
 			fmt.Sprintf("policy=<code>%s</code>, failover=<code>%s</code>, multi=%v, ros=<code>%s</code>",
 				html.EscapeString(next.DefaultPolicy), html.EscapeString(next.FailoverMode), next.MultiTunnel, html.EscapeString(next.ROSMode)))
