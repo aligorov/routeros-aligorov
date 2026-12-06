@@ -1,32 +1,35 @@
 # A-mikrotik-mcp
 
-Полнофункциональный мульти-роутерный **MCP-шлюз (`mikrotik-mcp-server` 3.0.0, Rust `FROM scratch` Edition)** для **MikroTik RouterOS 7.24+** по протоколам **REST API** (`/rest`) и **Binary API** (`8728`/`8729`), без использования SSH.
+Полнофункциональный мульти-роутерный **MCP-шлюз (`mikrotik-mcp-server` 3.0.1, Rust `FROM scratch` Edition)** для **MikroTik RouterOS 7.24+** по протоколам **REST API** (`/rest`) и **Binary API** (`8728`/`8729`), без использования SSH.
 
-- Образ: `ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:3.0.0` (`linux/arm64`, `linux/amd64`)
-- База образа: `FROM scratch` + статический `musl`-бинарник (`mimalloc`, сжатый download ~3.74 MB, ~10 MiB RAM в простое)
+- Образ: `ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:3.0.1` (`linux/arm64`, `linux/amd64`)
+- База образа: `FROM scratch` + статический `musl`-бинарник с аллокатором `mimalloc`
 - Алиас последней версии: `ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:latest`
-- Web-интерфейс и bootstrap-настройка: `http://<router>:3000/dashboard`
-- MCP Endpoint (Streamable HTTP): `http://<router>:3000/mcp`
+- Web-интерфейс доступен по пути `/dashboard` на HTTPS-адресе приложения RouterOS.
+- MCP Endpoint (Streamable HTTP) доступен по пути `/mcp` на том же адресе.
 
-## Настройки в SQLite (`gateway.db`) и нулевая конфигурация при обновлении
+## Первый запуск через WinBox
 
-Манифест каталога больше не хранит пароли, токены и переменные окружения в `/app`. Единый источник истины — SQLite-база `/app/data/gateway.db`:
+1. В WinBox откройте **Files**, найдите папку `mcp-data` установленного приложения и скачайте `setup-code.txt`. Например, при установке на `usb2` файл находится в `usb2/apps/A-mikrotik-mcp/mcp-data/setup-code.txt`. Откройте его и скопируйте одноразовый код.
+2. Откройте `/dashboard` по HTTPS-адресу приложения и введите одноразовый код, IP-адрес управления роутером, имя и пароль пользователя RouterOS. Если адрес шлюза по умолчанию в контейнере принадлежит нужному роутеру, можно указать `auto`.
+3. Нажмите **Test connection**, затем **Save setup**. Скопируйте выданный Admin Bearer токен для входа в dashboard и подключения к `/mcp`.
+4. В **Settings & Routers** можно управлять роутерами, токенами и IP-фильтрами.
 
-1. При первом чистом запуске без `gateway.db` контейнер сразу стартует с веб-интерфейсом `/dashboard`, где доступен мастер первичной настройки (создание admin-токена и добавление роутеров).
-2. При обновлении с прежних версий или наличии `container-runtime.db` / унаследованных переменных окружения шлюз автоматически мигрирует профили роутеров, политики доступа и настройки в `gateway.db` без ручного входа в shell контейнера.
-3. При наличии `/app/config/ca.pem` или клиентских TLS-настроек они сохраняются в томах `mcp-config` и `mcp-data` между пересборками контейнера.
+## Данные и обновление
+
+Профили роутеров, настройки шлюза и хеши Bearer-токенов сохраняются в `/app/data/gateway.db`. При обновлении сохраните тома `mcp-data` и `mcp-config`. Настроенный шлюз продолжит принимать действующий Admin Bearer токен. Если в `3.0.0` был только автоматически созданный токен и ни одного роутера, после обновления откроется мастер настройки.
 
 Для локальной сборки из исходников используйте:
 
 ```bash
-./apps/mikrotik-mcp/build-image.sh ../mcp_mikrotik --load -t local/mikrotik-mcp:3.0.0
+./apps/mikrotik-mcp/build-image.sh ../mcp_mikrotik --load -t local/mikrotik-mcp:3.0.1
 ```
 
-## Основные возможности v3.0.0
+## Основные возможности v3.0.1
 
 - **56 MCP-инструментов**: полное управление RouterOS 7.24+ через REST API и Binary API, аудит безопасности (0-100), автодискавери, снапшоты и откат, диагностика `/routing/route`, BGP/OSPF и STP/LACP, анализ changelog прошивок, управление `/app` и контейнерами, а также IDS-ремедиация (`mikrotik_ids_remediate`).
 - **Guarded Auto-Ban и интеграция с Suricata / CrowdSec / EveBox**: выделенная SQLite-база `/app/data/incidents.db`, эндпоинт `POST /api/ingest/alerts` (токен с ролью `ingest` и `ingestAllowedIps`), дедупликация всплесков, автопровижининг цепочек `mcp-ids-raw` / `Suricata_Quarantine` (IPv4 + IPv6) и опциональный автономный auto-ban (`idsAutoBanEnabled`) с fail-closed проверками (`My_IP`, `BF_Allowlist`, анти-спуфинг UDP, удаление активных FastTrack-соединений строго после добавления RAM-TTL правила `Suricata_Drop`).
-- **SQLite SSOT (`gateway.db`)**: хранение профилей роутеров (включая раздельную учётную запись чтения), политик доступа (`admin` / `readonly` / `ingest`), audit log и состояния шлюза.
+- **SQLite SSOT (`gateway.db`)**: хранение профилей роутеров (включая раздельную учётную запись чтения), политик доступа (`admin` / `readonly` / `ingest`) и состояния шлюза. Аудит пишется в отдельный журнал.
 - **Контроль прав и аудит**: проверка Bearer-политики перед мутациями, выделенная очередь REST-запросов, опциональные маркеры `[MCP]` в логах RouterOS и отдельный `mcpdisk` лог.
 - **Graceful shutdown**: корректная обработка `SIGTERM` как PID 1, закрытие SQLite WAL без повреждения базы при обновлении контейнера в RouterOS.
 
