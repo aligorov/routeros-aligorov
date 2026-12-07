@@ -535,7 +535,7 @@ func (c *ROSClient) renewExpiringDynamicRoutes(ctx context.Context, mgr *TunnelM
 	}
 	c.mu.Unlock()
 
-	if store == nil || policy == nil || (resolver == nil && (dns == nil || policy.activeTunnelIface() == "")) {
+	if store == nil || policy == nil {
 		return false
 	}
 	if lifetime <= 0 {
@@ -564,6 +564,7 @@ func (c *ROSClient) renewExpiringDynamicRoutes(ctx context.Context, mgr *TunnelM
 	if c.lastRenewProbe == nil {
 		c.lastRenewProbe = make(map[string]time.Time)
 	}
+	canProbe := resolver != nil || (dns != nil && policy.activeTunnelIface() != "")
 
 	for addr, entry := range snap {
 		if !entry.DNSExpiresAt.IsZero() || entry.ExpiresAt.After(now.Add(renewWindow)) {
@@ -571,8 +572,8 @@ func (c *ROSClient) renewExpiringDynamicRoutes(ctx context.Context, mgr *TunnelM
 		}
 		hosts := mergeDynDomains(nil, entry.Domain)
 		hosts = mergeDynDomains(hosts, entry.Domains...)
-		if len(hosts) > 3 {
-			hosts = hosts[:3]
+		if len(hosts) > 5 {
+			hosts = hosts[:5]
 		}
 		var validHosts []string
 		for _, h := range hosts {
@@ -584,13 +585,15 @@ func (c *ROSClient) renewExpiringDynamicRoutes(ctx context.Context, mgr *TunnelM
 			continue
 		}
 		expiring = append(expiring, expItem{addr: addr, entry: entry, hosts: validHosts})
-		for _, h := range validHosts {
-			if last, ok := c.lastRenewProbe[h]; ok && now.Sub(last) < probeCooldown {
-				continue
-			}
-			if _, dup := hostSeen[h]; !dup && len(uniqueHosts) < 96 {
-				hostSeen[h] = struct{}{}
-				uniqueHosts = append(uniqueHosts, h)
+		if canProbe {
+			for _, h := range validHosts {
+				if last, ok := c.lastRenewProbe[h]; ok && now.Sub(last) < probeCooldown {
+					continue
+				}
+				if _, dup := hostSeen[h]; !dup && len(uniqueHosts) < 128 {
+					hostSeen[h] = struct{}{}
+					uniqueHosts = append(uniqueHosts, h)
+				}
 			}
 		}
 	}
@@ -599,14 +602,14 @@ func (c *ROSClient) renewExpiringDynamicRoutes(ctx context.Context, mgr *TunnelM
 	}
 
 	resolved := make(map[string][]DNSAddress, len(uniqueHosts))
-	if len(uniqueHosts) > 0 {
-		pCtx, pCancel := context.WithTimeout(ctx, 6*time.Second)
+	if canProbe && len(uniqueHosts) > 0 {
+		pCtx, pCancel := context.WithTimeout(ctx, 8*time.Second)
 		type res struct {
 			host  string
 			addrs []DNSAddress
 		}
 		ch := make(chan res, len(uniqueHosts))
-		sem := make(chan struct{}, 32)
+		sem := make(chan struct{}, 16)
 		var wg sync.WaitGroup
 		for _, h := range uniqueHosts {
 			c.lastRenewProbe[h] = now
@@ -622,7 +625,7 @@ func (c *ROSClient) renewExpiringDynamicRoutes(ctx context.Context, mgr *TunnelM
 				case <-pCtx.Done():
 					return
 				}
-				qCtx, qCancel := context.WithTimeout(pCtx, 1500*time.Millisecond)
+				qCtx, qCancel := context.WithTimeout(pCtx, 2*time.Second)
 				var addresses []DNSAddress
 				if resolver != nil {
 					addresses = legacyDNSObservations(resolver(qCtx, dom))
@@ -688,6 +691,14 @@ func (c *ROSClient) renewExpiringDynamicRoutes(ctx context.Context, mgr *TunnelM
 			}
 		}
 		if !probedAny {
+			// When tunnels are temporarily down or batch-limited near expiry, keep valid routes alive
+			// with grace instead of letting them vanish before the next DNS check completes.
+			if !canProbe || !item.entry.ExpiresAt.After(now.Add(max(2*time.Minute, lifetime/6))) {
+				if graced, chg := store.extendGraceRoute(item.addr, graceExpiry); chg {
+					changed = true
+					renewedLeases[item.addr] = graced
+				}
+			}
 			continue
 		}
 		switch {

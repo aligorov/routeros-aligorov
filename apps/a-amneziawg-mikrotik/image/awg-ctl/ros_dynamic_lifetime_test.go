@@ -184,3 +184,37 @@ func TestActiveRoutesNeverDropOnIdleOrTransientDNSFailureAndOnlyPruneOnChangeOrD
 		t.Fatalf("expected immediate removal after rule switched to DIRECT, still have %d entries", rem)
 	}
 }
+
+func TestRenewExpiringDynamicRoutesPreservesRoutesWhileTunnelOffline(t *testing.T) {
+	policy := NewPolicyEngine(t.TempDir(), nil, nil, nil, NewRingLogger(20))
+	if _, err := policy.SaveRules("PROXY,*.pionex.com\n"); err != nil {
+		t.Fatal(err)
+	}
+	// Deliberately leave tunnel inactive (activeTunnelIface() == "") and resolver nil.
+	store := NewDynIPStore("", nil)
+	defer store.Close()
+
+	now := time.Now()
+	nearExpiry := now.Add(2 * time.Minute)
+	ip := netip.MustParseAddr("104.18.2.190")
+	store.mu.Lock()
+	store.entries[ip.String()] = DynEntry{
+		Domain: "api.pionex.com", Domains: []string{"api.pionex.com", "ws.pionex.com"},
+		Rule: "wildcard:*.pionex.com", UpdatedAt: now.Add(-28 * time.Minute), ExpiresAt: nearExpiry,
+	}
+	store.mu.Unlock()
+
+	client := &ROSClient{
+		rosMode:         ROSModeBGP,
+		dynStore:        store,
+		policy:          policy,
+		dynamicLifetime: 30 * time.Minute,
+	}
+	if !client.renewExpiringDynamicRoutes(context.Background(), nil) {
+		t.Fatal("expected offline-tunnel expiring route to receive grace extension")
+	}
+	got, ok := store.Snapshot()[ip]
+	if !ok || !got.ExpiresAt.After(nearExpiry.Add(5*time.Minute)) {
+		t.Fatalf("expected active route preserved with grace while tunnel offline, got ok=%v entry=%+v", ok, got)
+	}
+}

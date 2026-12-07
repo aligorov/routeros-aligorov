@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-const AppVersion = "1.7.25"
+const AppVersion = "1.7.26"
 
 const defaultROSDynamicRouteLifetime = "00:30:00"
 

@@ -543,6 +543,8 @@ func getDoHClient(bootstrapUps []string, fwmark int) *http.Client {
 	tr := &http.Transport{
 		ForceAttemptHTTP2:   true,
 		TLSClientConfig:     tlsCfg,
+		MaxConnsPerHost:     4,
+		MaxIdleConnsPerHost: 4,
 		MaxIdleConns:        16,
 		IdleConnTimeout:     90 * time.Second,
 		TLSHandshakeTimeout: 4 * time.Second,

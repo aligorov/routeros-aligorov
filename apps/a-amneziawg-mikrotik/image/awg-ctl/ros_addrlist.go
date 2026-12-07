@@ -272,8 +272,15 @@ func (s *DynIPStore) recordObservations(observations []DNSAddress, domain, rule 
 			storeChanged = true
 		}
 		if changedRule || exp.Sub(cur.ExpiresAt).Abs() >= time.Second {
+			var nextDomains []string
+			if exists && cur.Rule == rule {
+				nextDomains = mergeDynDomains(cur.Domains, cur.Domain, domain)
+			} else {
+				nextDomains = mergeDynDomains(nil, domain)
+			}
 			cur = DynEntry{
 				Domain:    domain,
+				Domains:   nextDomains,
 				Rule:      rule,
 				ExpiresAt: exp,
 				UpdatedAt: now,
@@ -1582,7 +1589,9 @@ func (c *ROSClient) syncBackfillAndSeedDomains(ctx context.Context, mgr *TunnelM
 
 	var explicitTodo []string
 	if disc != nil {
-		explicitTodo, ruleSources, verifiedCounts = disc.DiscoverExplicitSeedCandidates(ctx, forceExternal, extraSeedHosts)
+		dCtx, dCancel := context.WithTimeout(ctx, 12*time.Second)
+		explicitTodo, ruleSources, verifiedCounts = disc.DiscoverExplicitSeedCandidates(dCtx, forceExternal, extraSeedHosts)
+		dCancel()
 	} else {
 		// Lightweight fallback when DomainDiscoverer is not attached: seed explicit domain/wildcard rules directly
 		for _, r := range pol.RulesSnapshot() {
@@ -1603,37 +1612,74 @@ func (c *ROSClient) syncBackfillAndSeedDomains(ctx context.Context, mgr *TunnelM
 	geoTodo := pol.RouterOSSeedDomains(160, alreadySeen)
 
 	todoSeen := make(map[string]struct{}, len(explicitTodo)+len(geoTodo))
-	todo := make([]string, 0, len(explicitTodo)+len(geoTodo))
-	for _, d := range explicitTodo {
-		nd := normalizeDomain(d)
-		if nd != "" {
-			if _, dup := todoSeen[nd]; !dup {
-				todoSeen[nd] = struct{}{}
-				todo = append(todo, nd)
+	unseededTodo := make([]string, 0, len(explicitTodo)+len(geoTodo))
+	refreshTodo := make([]string, 0, len(alreadySeen))
+	nowNeg := time.Now()
+	c.mu.Lock()
+	if c.seedNegativeAt == nil {
+		c.seedNegativeAt = make(map[string]time.Time)
+	} else {
+		for k, exp := range c.seedNegativeAt {
+			if !nowNeg.Before(exp) {
+				delete(c.seedNegativeAt, k)
 			}
 		}
+	}
+	skipNeg := !forceExternal
+	isNegLocked := func(dom string) bool {
+		if !skipNeg {
+			return false
+		}
+		exp, ok := c.seedNegativeAt[dom]
+		return ok && nowNeg.Before(exp)
+	}
+	appendTodo := func(d string) {
+		nd := normalizeDomain(d)
+		if nd == "" {
+			return
+		}
+		if _, dup := todoSeen[nd]; dup {
+			return
+		}
+		todoSeen[nd] = struct{}{}
+		if isNegLocked(nd) {
+			return
+		}
+		if _, known := alreadySeen[nd]; known {
+			refreshTodo = append(refreshTodo, nd)
+			return
+		}
+		unseededTodo = append(unseededTodo, nd)
+	}
+	for _, d := range explicitTodo {
+		appendTodo(d)
 	}
 	for _, d := range geoTodo {
-		nd := normalizeDomain(d)
-		if nd != "" {
-			if _, dup := todoSeen[nd]; !dup {
-				todoSeen[nd] = struct{}{}
-				todo = append(todo, nd)
-			}
-		}
+		appendTodo(d)
 	}
+	c.mu.Unlock()
 
+	todo := make([]string, 0, len(unseededTodo)+len(refreshTodo))
+	todo = append(todo, unseededTodo...)
+	todo = append(todo, refreshTodo...)
+
+	unseededLeft := false
 	if resolveDNS != nil && len(todo) > 0 {
 		type seedRes struct {
 			domain    string
 			addresses []DNSAddress
+			timedOut  bool
 		}
 		ch := make(chan seedRes, len(todo))
-		sem := make(chan struct{}, 48)
+		sem := make(chan struct{}, 16)
 		var wg sync.WaitGroup
+		dispatchedUnseeded := 0
 		for _, dom := range todo {
 			if ctx.Err() != nil {
 				break
+			}
+			if _, known := alreadySeen[dom]; !known {
+				dispatchedUnseeded++
 			}
 			wg.Add(1)
 			go func(d string) {
@@ -1642,22 +1688,40 @@ func (c *ROSClient) syncBackfillAndSeedDomains(ctx context.Context, mgr *TunnelM
 				case sem <- struct{}{}:
 					defer func() { <-sem }()
 				case <-ctx.Done():
+					ch <- seedRes{domain: d, timedOut: true}
 					return
 				}
-				rCtx, rCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+				rCtx, rCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 				addresses := resolveDNS(rCtx, d)
+				timedOut := len(addresses) == 0 && rCtx.Err() != nil
 				rCancel()
-				if len(addresses) > 0 {
-					ch <- seedRes{domain: d, addresses: addresses}
-				}
+				ch <- seedRes{domain: d, addresses: addresses, timedOut: timedOut}
 			}(dom)
 		}
 		wg.Wait()
 		close(ch)
+		if res := ctx.Err(); res != nil || dispatchedUnseeded < len(unseededTodo) {
+			unseededLeft = true
+		}
 
 		var seedBatch []BackfillDomainIPs
 		now := time.Now()
+		negUpdates := make(map[string]time.Time)
 		for res := range ch {
+			if len(res.addresses) == 0 {
+				if res.timedOut {
+					if ctx.Err() == nil {
+						// Transient single-host lookup timeout: retry sooner on next periodic window.
+						negUpdates[res.domain] = now.Add(2 * time.Minute)
+					} else if _, known := alreadySeen[res.domain]; !known {
+						unseededLeft = true
+					}
+				} else {
+					negUpdates[res.domain] = now.Add(15 * time.Minute)
+				}
+				continue
+			}
+			delete(negUpdates, res.domain)
 			pol.recordRecentDNSObservations(res.domain, res.addresses)
 			action, rule, _ := pol.MatchDomainTarget(res.domain)
 			if action != ActionProxy || rule == "default" {
@@ -1682,6 +1746,17 @@ func (c *ROSClient) syncBackfillAndSeedDomains(ctx context.Context, mgr *TunnelM
 			seededDomains++
 			seededIPs += len(filtered)
 		}
+		c.mu.Lock()
+		if c.seedNegativeAt == nil || len(c.seedNegativeAt) > 8192 {
+			c.seedNegativeAt = make(map[string]time.Time)
+		}
+		for dom, exp := range negUpdates {
+			c.seedNegativeAt[dom] = exp
+		}
+		for _, res := range seedBatch {
+			delete(c.seedNegativeAt, res.Domain)
+		}
+		c.mu.Unlock()
 		if len(seedBatch) > 0 {
 			// Use a short detached commit deadline so already-resolved domains are never
 			// discarded even if the upstream DNS scan hit the end of its budget.
@@ -1690,6 +1765,12 @@ func (c *ROSClient) syncBackfillAndSeedDomains(ctx context.Context, mgr *TunnelM
 			cCancel()
 		}
 	}
+	c.mu.Lock()
+	c.seedPending = unseededLeft
+	if disc != nil {
+		c.lastSeedDiscRev = disc.Revision()
+	}
+	c.mu.Unlock()
 	if bgpTouched && mode == ROSModeBGP {
 		c.refreshBGPDesiredPrefixes()
 	}

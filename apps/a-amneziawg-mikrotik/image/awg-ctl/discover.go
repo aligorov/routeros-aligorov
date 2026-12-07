@@ -118,6 +118,18 @@ type DomainDiscoverer struct {
 	buckets   map[string]discoveryCacheBucket
 	ruleStats map[string]WildcardRuleDiscoveryStat
 	lastRun   time.Time
+	revision  uint64
+}
+
+// Revision returns a monotonically increasing counter bumped whenever cached discovery buckets change.
+func (d *DomainDiscoverer) Revision() uint64 {
+	if d == nil {
+		return 0
+	}
+	d.mu.Lock()
+	rev := d.revision
+	d.mu.Unlock()
+	return rev
 }
 
 func NewDomainDiscoverer(cfgDir string, geo *GeoStore, pol *PolicyEngine, mgr *TunnelManager, dns *DNSForwarder, logger *RingLogger) *DomainDiscoverer {
@@ -668,15 +680,31 @@ func (d *DomainDiscoverer) mergeAndStoreBucket(key string, ok bool, prev discove
 	}
 	if len(doms) > 0 || !ok {
 		d.mu.Lock()
+		changed := !ok || !sameStringSlice(prev.Domains, doms)
 		d.buckets[key] = discoveryCacheBucket{
 			Domains:   doms,
 			Sources:   srcs,
 			UpdatedAt: now,
 		}
+		if changed && len(doms) > 0 {
+			d.revision++
+		}
 		d.saveCacheLocked()
 		d.mu.Unlock()
 	}
 	return doms, srcs
+}
+
+func sameStringSlice(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (d *DomainDiscoverer) getOrFetchBucket(ctx context.Context, key string, force bool, prevLastRun time.Time, fetchFn func(context.Context) ([]string, []string)) ([]string, []string) {

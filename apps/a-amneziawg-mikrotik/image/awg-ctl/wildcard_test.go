@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestWildcardAndRegexpParsingAndMatching(t *testing.T) {
@@ -524,5 +525,99 @@ func TestWildcardDiscoveryPromotesCoreProbesAndSharedCloudflareDomains(t *testin
 	}
 	if got := disc.RuleStats()["wildcard:*.pionex.com"]; got.ResolvedHosts < 4 || got.ResolvedIPs < 2 || got.DiscoveredDomains < verified["wildcard:*.pionex.com"] {
 		t.Fatalf("unexpected shared-IP wildcard stats: %+v (verified=%d)", got, verified["wildcard:*.pionex.com"])
+	}
+}
+
+func TestProgressiveSeedingPrioritizesUnseededAndSkipsCleanNegativesInBackground(t *testing.T) {
+	dir := t.TempDir()
+	logger := NewRingLogger(20)
+	pol := NewPolicyEngine(dir, nil, nil, nil, logger)
+	if _, err := pol.SaveRules("PROXY,*.example.test\n"); err != nil {
+		t.Fatal(err)
+	}
+	disc := NewDomainDiscoverer(dir, nil, pol, nil, nil, logger)
+	disc.EnableExternalDiscovery(true)
+
+	deadA, deadB := "nx1.example.test", "nx2.example.test"
+	liveAlready := "www.example.test"
+	liveNew := "ws.example.test"
+
+	disc.mu.Lock()
+	disc.buckets["root:example.test"] = discoveryCacheBucket{
+		Domains:   []string{"example.test", liveAlready, deadA, deadB, liveNew},
+		UpdatedAt: time.Now().UTC(),
+	}
+	disc.mu.Unlock()
+
+	revBefore := disc.Revision()
+	disc.mergeAndStoreBucket("root:example.test", true, disc.buckets["root:example.test"], []string{"example.test", liveAlready, deadA, deadB, liveNew, "api.example.test"}, []string{"test"})
+	if disc.Revision() <= revBefore {
+		t.Fatalf("expected DomainDiscoverer revision to increment on bucket change (%d -> %d)", revBefore, disc.Revision())
+	}
+
+	store := NewDynIPStore("", nil)
+	defer store.Close()
+	now := time.Now()
+	store.mu.Lock()
+	store.entries["203.0.113.10"] = DynEntry{
+		Domain: liveAlready, Domains: []string{liveAlready},
+		Rule: "wildcard:*.example.test", UpdatedAt: now, ExpiresAt: now.Add(30 * time.Minute),
+	}
+	store.mu.Unlock()
+
+	var probedBg []string
+	var probedMu sync.Mutex
+	allowNew := false
+	ros := &ROSClient{
+		rosMode:    ROSModeBGP,
+		policy:     pol,
+		dynStore:   store,
+		discoverer: disc,
+		resolveSeedFn: func(_ context.Context, domain string) []netip.Addr {
+			probedMu.Lock()
+			probedBg = append(probedBg, domain)
+			probedMu.Unlock()
+			switch domain {
+			case liveAlready, "example.test", "api.example.test":
+				return []netip.Addr{netip.MustParseAddr("203.0.113.10")}
+			case liveNew:
+				if allowNew {
+					return []netip.Addr{netip.MustParseAddr("203.0.113.20")}
+				}
+				return nil
+			default:
+				return nil
+			}
+		},
+	}
+
+	// Pass 1 (background): clean negatives recorded; www.example.test comes AFTER unseeded candidates.
+	ros.syncBackfillAndSeedDomains(context.Background(), nil, false)
+
+	probedMu.Lock()
+	firstRun := append([]string(nil), probedBg...)
+	probedBg = nil
+	probedMu.Unlock()
+	if len(firstRun) == 0 {
+		t.Fatal("expected probes in first background run")
+	}
+
+	// Pass 2 (background): clean NXDOMAINs (deadA, deadB, liveNew) are in negative cache and skipped.
+	allowNew = true
+	ros.syncBackfillAndSeedDomains(context.Background(), nil, false)
+	probedMu.Lock()
+	secondRun := append([]string(nil), probedBg...)
+	probedBg = nil
+	probedMu.Unlock()
+	for _, h := range secondRun {
+		if h == deadA || h == deadB || h == liveNew {
+			t.Fatalf("expected clean negative %q to be skipped in background continuation, probed=%v", h, secondRun)
+		}
+	}
+
+	// Pass 3 (forced manual/policy change): ignores negative cache and discovers newly resolving liveNew.
+	ros.syncBackfillAndSeedDomains(context.Background(), nil, true)
+	if _, ok := store.Snapshot()[netip.MustParseAddr("203.0.113.20")]; !ok {
+		t.Fatal("expected forced discovery pass to bypass negative cache and install ws.example.test IP")
 	}
 }

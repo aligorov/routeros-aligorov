@@ -286,6 +286,9 @@ type ROSClient struct {
 	lastAttemptedLiveIP     string
 	verifyManagedMode       bool
 	lastWildcardRefreshAt   time.Time
+	seedPending             bool
+	lastSeedDiscRev         uint64
+	seedNegativeAt          map[string]time.Time
 	consecutiveFailures     int
 	bgpDownStreak           int
 	nextRetryAt             time.Time
@@ -461,9 +464,12 @@ func (c *ROSClient) OnPolicyChangedSyncContext(ctx context.Context, mgr *TunnelM
 
 	if mode == ROSModeBGP || mode == ROSModeAddressList {
 		if mode != ROSModeAddressList || (addrListSync != rosAddrListSyncRSC && addrListSync != rosAddrListSyncPaused) {
-			seedCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
+			seedCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			c.syncBackfillAndSeedDomains(seedCtx, mgr, true)
 			cancel()
+			c.mu.Lock()
+			c.lastWildcardRefreshAt = time.Now()
+			c.mu.Unlock()
 		}
 		return c.syncLocked(ctx, mgr, false)
 	}
@@ -1210,7 +1216,10 @@ func (c *ROSClient) syncLocked(parent context.Context, mgr *TunnelManager, isPer
 		disc := c.discoverer
 		dynStore := c.dynStore
 		lastWC := c.lastWildcardRefreshAt
-		needWC := isPeriodic && time.Since(lastWC) >= 15*time.Minute
+		seedPending := c.seedPending
+		lastSeedRev := c.lastSeedDiscRev
+		discRev := disc.Revision()
+		needWC := isPeriodic && (seedPending || discRev != lastSeedRev || time.Since(lastWC) >= 15*time.Minute)
 		if needWC {
 			c.lastWildcardRefreshAt = time.Now()
 		}
@@ -1221,7 +1230,7 @@ func (c *ROSClient) syncLocked(parent context.Context, mgr *TunnelManager, isPer
 			rCancel()
 		}
 		if needWC && pol != nil {
-			bCtx, bCancel := context.WithTimeout(ctx, 20*time.Second)
+			bCtx, bCancel := context.WithTimeout(ctx, 25*time.Second)
 			c.syncBackfillAndSeedDomains(bCtx, mgr, false)
 			bCancel()
 		}
@@ -1314,7 +1323,9 @@ func (c *ROSClient) syncLocked(parent context.Context, mgr *TunnelManager, isPer
 		pol := c.policy
 		disc := c.discoverer
 		dynStore := c.dynStore
-		needWCRefresh := (isPeriodic || conn.addrListSync == rosAddrListSyncRSC) && now.Sub(c.lastWildcardRefreshAt) >= 15*time.Minute
+		discRev := disc.Revision()
+		needWCRefresh := (isPeriodic || conn.addrListSync == rosAddrListSyncRSC) &&
+			(c.seedPending || discRev != c.lastSeedDiscRev || now.Sub(c.lastWildcardRefreshAt) >= 15*time.Minute)
 		if needWCRefresh {
 			c.lastWildcardRefreshAt = now
 		}
@@ -1325,7 +1336,7 @@ func (c *ROSClient) syncLocked(parent context.Context, mgr *TunnelManager, isPer
 			rCancel()
 		}
 		if needWCRefresh && pol != nil {
-			bCtx, bCancel := context.WithTimeout(ctx, 20*time.Second)
+			bCtx, bCancel := context.WithTimeout(ctx, 25*time.Second)
 			c.syncBackfillAndSeedDomains(bCtx, mgr, false)
 			bCancel()
 		} else if pol != nil {
