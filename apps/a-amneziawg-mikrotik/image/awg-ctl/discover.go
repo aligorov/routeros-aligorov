@@ -21,11 +21,25 @@ const (
 	wildcardCacheFile      = "wildcard-cache.json"
 	wildcardCacheTTL       = 6 * time.Hour
 	wildcardForcedMinGap   = 45 * time.Second
-	maxDiscoveryPerRoot    = 260
-	maxDiscoveryTotalHosts = 480
+	maxDiscoveryPerRoot    = 400
+	maxDiscoveryTotalHosts = 960
 	maxDiscoveryBodyBytes  = 4 << 20
 	maxWebScanBodyBytes    = 512 << 10
 )
+
+var coreSubdomainPriority = map[string]int{
+	"www": 1, "api": 2, "api2": 3, "api-v2": 4, "ws": 5, "wss": 6,
+	"app": 7, "m": 8, "mobile": 9, "web": 10, "h5": 11,
+	"cdn": 12, "static": 13, "assets": 14, "img": 15, "images": 16, "media": 17,
+	"files": 18, "dl": 19, "download": 20,
+	"auth": 21, "login": 22, "sso": 23, "oauth": 24, "account": 25, "accounts": 26,
+	"pay": 27, "payments": 28, "wallet": 29, "trade": 30, "trading": 31,
+	"socket": 32, "stream": 33, "live": 34, "feed": 35,
+	"docs": 36, "doc": 37, "help": 38, "support": 39, "status": 40,
+	"gateway": 41, "edge": 42, "portal": 43, "mail": 44, "shop": 45, "store": 46,
+}
+
+var webEscapeCleanupRe = regexp.MustCompile(`(?i)(?:\\?u00(?:22|26|27|2f|3c|3d|3e)|&(?:lt|gt|amp|quot);)`)
 
 var commonSubdomainPrefixes = []string{
 	"www", "api", "api2", "api-v2", "openapi", "v1", "v2", "v3",
@@ -162,10 +176,18 @@ func (d *DomainDiscoverer) loadCache() {
 		return
 	}
 	now := time.Now().UTC()
-	for k, b := range disk.Buckets {
+	for _, k := range keysSorted(disk.Buckets) {
+		b := disk.Buckets[k]
 		if b.UpdatedAt.IsZero() || now.Sub(b.UpdatedAt) > wildcardCacheTTL*2 {
 			continue
 		}
+		cleaned := make([]string, 0, len(b.Domains))
+		for _, dom := range b.Domains {
+			if isValidDiscoveryHostname(dom) {
+				cleaned = append(cleaned, normalizeDomain(dom))
+			}
+		}
+		b.Domains = cleaned
 		d.buckets[k] = b
 	}
 }
@@ -220,6 +242,11 @@ func isValidDiscoveryHostname(h string) bool {
 		if lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
 			return false
 		}
+		if len(lbl) > 5 && (strings.HasPrefix(lbl, "u003e") || strings.HasPrefix(lbl, "u003c") ||
+			strings.HasPrefix(lbl, "u002f") || strings.HasPrefix(lbl, "u0026") ||
+			strings.HasPrefix(lbl, "u003d") || strings.HasPrefix(lbl, "u0022")) {
+			return false
+		}
 		for i := 0; i < len(lbl); i++ {
 			c := lbl[i]
 			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
@@ -230,11 +257,34 @@ func isValidDiscoveryHostname(h string) bool {
 	return true
 }
 
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func coreSubdomainRank(h string) int {
+	dot := strings.IndexByte(h, '.')
+	if dot <= 0 {
+		return 0
+	}
+	if strings.Count(h, ".") != 2 {
+		return 0
+	}
+	return coreSubdomainPriority[h[:dot]]
+}
+
 func isNoisySubdomainCandidate(h string) bool {
 	if isNoisySeedPrefix(h) {
 		return true
 	}
-	for _, pfx := range []string{"cpanel.", "webdisk.", "whm.", "autodiscover.", "autoconfig.", "cpcontacts.", "cpcalendars."} {
+	for _, pfx := range []string{"cpanel.", "webdisk.", "whm.", "autodiscover.", "autoconfig.", "cpcontacts.", "cpcalendars.", "localhost."} {
 		if strings.HasPrefix(h, pfx) {
 			return true
 		}
@@ -242,6 +292,19 @@ func isNoisySubdomainCandidate(h string) bool {
 	first := h
 	if dot := strings.IndexByte(h, '.'); dot > 0 {
 		first = h[:dot]
+	}
+	if isAllDigits(first) {
+		return true
+	}
+	if len(first) == 1 && first != "m" && first != "x" {
+		return true
+	}
+	if strings.HasPrefix(first, "dhcp") && len(first) > 4 && isAllDigits(first[4:]) {
+		return true
+	}
+	if strings.Contains(first, "test") || strings.Contains(first, "staging") || strings.HasPrefix(first, "dev") ||
+		strings.HasPrefix(first, "internal") || strings.HasPrefix(first, "intranet") {
+		return true
 	}
 	if len(first) >= 28 && !strings.Contains(first, "-") {
 		return true
@@ -264,6 +327,13 @@ func rankDiscoveredDomains(list []string, root string) []string {
 		na, nb := isNoisySubdomainCandidate(a), isNoisySubdomainCandidate(b)
 		if na != nb {
 			return !na
+		}
+		ca, cb := coreSubdomainRank(a), coreSubdomainRank(b)
+		if (ca > 0) != (cb > 0) {
+			return ca > 0
+		}
+		if ca > 0 && cb > 0 && ca != cb {
+			return ca < cb
 		}
 		da, db := strings.Count(a, "."), strings.Count(b, ".")
 		if da != db {
@@ -494,7 +564,8 @@ func (d *DomainDiscoverer) fetchCTSubdomainsForRoot(ctx context.Context, root st
 						}
 					}
 				}
-				for _, m := range hostExtractRe.FindAll(b, 500) {
+				cleanBody := webEscapeCleanupRe.ReplaceAll(b, []byte(" "))
+				for _, m := range hostExtractRe.FindAll(cleanBody, 500) {
 					addRaw(string(m))
 				}
 			})
@@ -572,25 +643,14 @@ func (d *DomainDiscoverer) fetchCTKeywordDomains(ctx context.Context, kw string)
 	return list, []string{"crt.sh-kw"}
 }
 
-func (d *DomainDiscoverer) getOrFetchBucket(ctx context.Context, key string, force bool, fetchFn func() ([]string, []string)) ([]string, []string) {
+func (d *DomainDiscoverer) mergeAndStoreBucket(key string, ok bool, prev discoveryCacheBucket, doms, srcs []string) ([]string, []string) {
 	now := time.Now().UTC()
-	d.mu.Lock()
-	b, ok := d.buckets[key]
-	recentForceGap := now.Sub(d.lastRun) < wildcardForcedMinGap
-	d.mu.Unlock()
-
-	if ok && now.Sub(b.UpdatedAt) < wildcardCacheTTL && (!force || recentForceGap || len(b.Domains) > 0 && now.Sub(b.UpdatedAt) < 10*time.Minute) {
-		return append([]string(nil), b.Domains...), append([]string(nil), b.Sources...)
-	}
-
-	doms, srcs := fetchFn()
-	// Merge with cached live entries so a transient CT API rate-limit does not erase previously discovered hosts.
-	if ok && len(b.Domains) > 0 {
-		merged := make(map[string]struct{}, len(doms)+len(b.Domains))
+	if ok && len(prev.Domains) > 0 {
+		merged := make(map[string]struct{}, len(doms)+len(prev.Domains))
 		for _, h := range doms {
 			merged[h] = struct{}{}
 		}
-		for _, h := range b.Domains {
+		for _, h := range prev.Domains {
 			merged[h] = struct{}{}
 		}
 		doms = make([]string, 0, len(merged))
@@ -617,6 +677,30 @@ func (d *DomainDiscoverer) getOrFetchBucket(ctx context.Context, key string, for
 		d.mu.Unlock()
 	}
 	return doms, srcs
+}
+
+func (d *DomainDiscoverer) getOrFetchBucket(ctx context.Context, key string, force bool, prevLastRun time.Time, fetchFn func(context.Context) ([]string, []string)) ([]string, []string) {
+	now := time.Now().UTC()
+	d.mu.Lock()
+	b, ok := d.buckets[key]
+	recentForceGap := !prevLastRun.IsZero() && now.Sub(prevLastRun) < wildcardForcedMinGap
+	d.mu.Unlock()
+
+	if ok && len(b.Domains) > 0 && now.Sub(b.UpdatedAt) < wildcardCacheTTL {
+		// Return warm CT cache immediately so DNS seeding isn't stalled by external CT HTTP latency.
+		if force && !recentForceGap && now.Sub(b.UpdatedAt) >= 15*time.Minute {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			go func() {
+				defer cancel()
+				doms, srcs := fetchFn(bgCtx)
+				d.mergeAndStoreBucket(key, true, b, doms, srcs)
+			}()
+		}
+		return append([]string(nil), b.Domains...), append([]string(nil), b.Sources...)
+	}
+
+	doms, srcs := fetchFn(ctx)
+	return d.mergeAndStoreBucket(key, ok, b, doms, srcs)
 }
 
 // RecordLiveDiscovery merges freshly observed matching hosts (from DNS/RouterOS cache) into cache.
@@ -690,6 +774,7 @@ func (d *DomainDiscoverer) DiscoverExplicitSeedCandidates(ctx context.Context, f
 
 	d.mu.Lock()
 	extEnabled := d.enableExternal
+	prevLastRun := d.lastRun
 	d.lastRun = time.Now().UTC()
 	d.mu.Unlock()
 
@@ -772,8 +857,8 @@ func (d *DomainDiscoverer) DiscoverExplicitSeedCandidates(ctx context.Context, f
 			wg.Add(1)
 			go func(root string) {
 				defer wg.Done()
-				doms, srcs := d.getOrFetchBucket(ctx, "root:"+root, forceExternal, func() ([]string, []string) {
-					return d.fetchCTSubdomainsForRoot(ctx, root)
+				doms, srcs := d.getOrFetchBucket(ctx, "root:"+root, forceExternal, prevLastRun, func(fCtx context.Context) ([]string, []string) {
+					return d.fetchCTSubdomainsForRoot(fCtx, root)
 				})
 				ctMu.Lock()
 				for _, h := range doms {
@@ -796,8 +881,8 @@ func (d *DomainDiscoverer) DiscoverExplicitSeedCandidates(ctx context.Context, f
 				wg.Add(1)
 				go func(token string) {
 					defer wg.Done()
-					doms, _ := d.getOrFetchBucket(ctx, "kw:"+token, forceExternal, func() ([]string, []string) {
-						return d.fetchCTKeywordDomains(ctx, token)
+					doms, _ := d.getOrFetchBucket(ctx, "kw:"+token, forceExternal, prevLastRun, func(fCtx context.Context) ([]string, []string) {
+						return d.fetchCTKeywordDomains(fCtx, token)
 					})
 					ctMu.Lock()
 					for _, h := range doms {
@@ -853,18 +938,34 @@ func (d *DomainDiscoverer) DiscoverExplicitSeedCandidates(ctx context.Context, f
 		} else if strings.HasPrefix(rn, "wildcard:") {
 			rootHint = extractWildcardRootDomain(strings.TrimPrefix(rn, "wildcard:"))
 		}
-		var verList, probeList []string
+		var verClean, verNoisy, probeCore, probeOther []string
 		for _, h := range list {
 			if verifiedHost[h] {
-				verList = append(verList, h)
+				if isNoisySubdomainCandidate(h) {
+					verNoisy = append(verNoisy, h)
+				} else {
+					verClean = append(verClean, h)
+				}
+			} else if coreSubdomainRank(h) > 0 {
+				probeCore = append(probeCore, h)
 			} else {
-				probeList = append(probeList, h)
+				probeOther = append(probeOther, h)
 			}
 		}
-		rankDiscoveredDomains(verList, rootHint)
-		rankDiscoveredDomains(probeList, rootHint)
-		verifiedCounts[rn] = len(verList)
-		combined := append(verList, probeList...)
+		rankDiscoveredDomains(verClean, rootHint)
+		rankDiscoveredDomains(verNoisy, rootHint)
+		rankDiscoveredDomains(probeCore, rootHint)
+		rankDiscoveredDomains(probeOther, rootHint)
+		verifiedCounts[rn] = len(verClean) + len(verNoisy)
+		// Interleave canonical service probes (ws, wss, api, www, app, mobile...) right after
+		// top clean CT domains so large CT logs never starve core uncertified subdomains.
+		head := min(24, len(verClean))
+		combined := make([]string, 0, len(list))
+		combined = append(combined, verClean[:head]...)
+		combined = append(combined, probeCore...)
+		combined = append(combined, verClean[head:]...)
+		combined = append(combined, probeOther...)
+		combined = append(combined, verNoisy...)
 		if len(combined) > maxDiscoveryPerRoot {
 			combined = combined[:maxDiscoveryPerRoot]
 		}
@@ -927,7 +1028,41 @@ func (d *DomainDiscoverer) UpdateStats(pol *PolicyEngine, dynStore *DynIPStore, 
 			if ent.Domain != "" {
 				a.hosts[normalizeDomain(ent.Domain)] = struct{}{}
 			}
+			for _, dName := range ent.Domains {
+				if nd := normalizeDomain(dName); nd != "" {
+					a.hosts[nd] = struct{}{}
+				}
+			}
 			a.ips[ipAddr.String()] = struct{}{}
+		}
+	}
+
+	var cachedByRule map[string]int
+	if discoveredByRule == nil {
+		d.mu.Lock()
+		var bucketHosts []string
+		for k, b := range d.buckets {
+			if strings.HasPrefix(k, "root:") || strings.HasPrefix(k, "live:") {
+				bucketHosts = append(bucketHosts, b.Domains...)
+			}
+		}
+		d.mu.Unlock()
+		if len(bucketHosts) > 0 {
+			cachedByRule = make(map[string]int)
+			seenHost := make(map[string]struct{}, len(bucketHosts))
+			for _, raw := range bucketHosts {
+				h := normalizeDomain(raw)
+				if h == "" {
+					continue
+				}
+				if _, dup := seenHost[h]; dup {
+					continue
+				}
+				seenHost[h] = struct{}{}
+				if act, by, _ := pol.MatchDomainTarget(h); act == ActionProxy && by != "" && by != "default" && !strings.HasPrefix(by, "geosite:") {
+					cachedByRule[by]++
+				}
+			}
 		}
 	}
 
@@ -951,6 +1086,8 @@ func (d *DomainDiscoverer) UpdateStats(pol *PolicyEngine, dynStore *DynIPStore, 
 			}
 			if discoveredByRule != nil {
 				st.DiscoveredDomains = discoveredByRule[rk]
+			} else if cachedByRule != nil && cachedByRule[rk] > 0 {
+				st.DiscoveredDomains = cachedByRule[rk]
 			}
 			if a != nil {
 				st.ResolvedHosts = len(a.hosts)
@@ -964,11 +1101,14 @@ func (d *DomainDiscoverer) UpdateStats(pol *PolicyEngine, dynStore *DynIPStore, 
 	}
 
 	d.mu.Lock()
-	// Preserve DiscoveredDomains/Sources if called on lightweight refresh without full discovery map
+	// Preserve higher DiscoveredDomains/Sources if called on lightweight refresh without full discovery map
 	for rk, st := range nextStats {
 		if prev, ok := d.ruleStats[rk]; ok {
-			if st.DiscoveredDomains == 0 && prev.DiscoveredDomains > st.ResolvedHosts {
+			if st.DiscoveredDomains < prev.DiscoveredDomains && discoveredByRule == nil {
 				st.DiscoveredDomains = prev.DiscoveredDomains
+			}
+			if st.DiscoveredDomains < st.ResolvedHosts {
+				st.DiscoveredDomains = st.ResolvedHosts
 			}
 			if len(st.Sources) == 0 && len(prev.Sources) > 0 {
 				st.Sources = append([]string(nil), prev.Sources...)

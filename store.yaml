@@ -3,7 +3,7 @@
 #  Источники приложений: apps/*/app.yaml
 # =============================================================
 - name: A-amneziawg-mikrotik
-  descr: AmneziaWG 3.1 (v1.7.24) — интерактивный Telegram-бот (группы, топики, учёт
+  descr: AmneziaWG 3.1 (v1.7.25) — интерактивный Telegram-бот (группы, топики, учёт
     админов, правила маршрутизации, статусы VPS, создание клиентов на разных VPS),
     BGP-комментарии с DNS, RouterOS dashboard, RSC/Binary API, DoH, GeoSite/GeoIP
     и бэкапы

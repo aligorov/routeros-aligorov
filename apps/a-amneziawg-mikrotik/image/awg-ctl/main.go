@@ -199,6 +199,9 @@ func main() {
 
 	subMgr.Start()
 	vpsFleet.Start()
+	if rosSt := rosClient.Status(); rosSt.Enabled || rosSt.Mode == ROSModeBGP {
+		rosClient.OnPolicyChanged()
+	}
 
 	// Periodic RouterOS sync, Telegram digest & optional Geo auto-update
 	go func() {

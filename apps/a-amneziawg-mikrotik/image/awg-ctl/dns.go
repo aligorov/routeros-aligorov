@@ -913,22 +913,9 @@ func (d *DNSForwarder) resolveSeedDNS(ctx context.Context, domain string) []DNSA
 		return nil
 	}
 	upstreams := d.getProxyUpstreams()
-	results := make(chan []DNSAddress, 2)
-	for _, rrType := range []uint16{1, 28} {
-		go func() {
-			results <- resolveDNSAddressChain(ctx, host, rrType, upstreams, ProxyDNSFwmark)
-		}()
-	}
-	var addresses []DNSAddress
-	for range 2 {
-		select {
-		case result := <-results:
-			addresses = append(addresses, result...)
-		case <-ctx.Done():
-			return addresses
-		}
-	}
-	return addresses
+	// RouterOS address-list and BGP route seeding only publish IPv4 prefixes;
+	// avoid doubling upstream DoH/UDP pressure with unused AAAA seed lookups.
+	return resolveDNSAddressChain(ctx, host, 1, upstreams, ProxyDNSFwmark)
 }
 
 // NewMarkedHTTPClient builds an HTTP client bound to fwmark (0 = direct, ProxyDNSFwmark = tunnel)

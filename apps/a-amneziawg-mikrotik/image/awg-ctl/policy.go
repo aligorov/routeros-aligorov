@@ -707,6 +707,39 @@ func (p *PolicyEngine) recordDNSRoutes(ctx context.Context, domain string, actio
 	return p.installLearnedRoutes(ctx, updates)
 }
 
+// recordDNSRoutesBatch installs learned container routes for multiple domains with a single ApplyRouting pass.
+func (p *PolicyEngine) recordDNSRoutesBatch(ctx context.Context, items []BackfillDomainIPs) error {
+	if p == nil || len(items) == 0 {
+		return nil
+	}
+	updates := make(map[netip.Addr]learnedEntry, len(items)*2)
+	for _, it := range items {
+		if len(it.Addresses) == 0 {
+			continue
+		}
+		action, matchedRule, targetTun := p.MatchDomainTarget(it.Domain)
+		if action != ActionProxy || matchedRule == "" || matchedRule == "default" {
+			continue
+		}
+		for _, addr := range it.Addresses {
+			cur, exists := updates[addr.Addr]
+			if !exists || addr.ExpiresAt.After(cur.ExpiresAt) {
+				updates[addr.Addr] = learnedEntry{
+					Action:    action,
+					TargetTun: targetTun,
+					Rule:      matchedRule,
+					Domain:    it.Domain,
+					ExpiresAt: addr.ExpiresAt,
+				}
+			}
+		}
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+	return p.installLearnedRoutes(ctx, updates)
+}
+
 func (p *PolicyEngine) installRouterOSDNSRoutes(ctx context.Context, entries map[netip.Addr]DynEntry, lifetime time.Duration) error {
 	now := time.Now()
 	updates := make(map[netip.Addr]learnedEntry, len(entries))

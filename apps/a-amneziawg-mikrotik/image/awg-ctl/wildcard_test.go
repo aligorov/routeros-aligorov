@@ -430,3 +430,99 @@ func TestDomainDiscovererFullPipelineWithROSStaticDNSAndCache(t *testing.T) {
 		t.Fatalf("expected /ip/dns/static FWD rule to include address-list=zapresenka when no DIRECT conflict exists, got %+v", updatedFWD)
 	}
 }
+
+func TestWildcardDiscoveryPromotesCoreProbesAndSharedCloudflareDomains(t *testing.T) {
+	dir := t.TempDir()
+	logger := NewRingLogger(50)
+	geo := NewGeoStore(dir, logger)
+	pol := NewPolicyEngine(dir, nil, geo, nil, logger)
+	if _, err := pol.SaveRules("PROXY,*.pionex.com\nPROXY,*.x.com\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	var ctNames []string
+	for i := 1; i <= 180; i++ {
+		ctNames = append(ctNames, strconv.Itoa(i)+".pionex.com")
+	}
+	ctNames = append(ctNames, "api.pionex.com", "www.pionex.com") // Intentionally omit ws.pionex.com from CT!
+
+	ctSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/certspotter" && strings.Contains(r.URL.RawQuery, "pionex.com"):
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"dns_names": ctNames}})
+		case strings.HasPrefix(r.URL.Path, "/"):
+			// Include escaped HTML/JSON artifact like u003ewww.pionex.com to confirm cleanup.
+			_, _ = w.Write([]byte(`{"url":"https:\/\/api.pionex.com\u003ewww.pionex.com"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ctSrv.Close()
+
+	disc := NewDomainDiscoverer(dir, geo, pol, nil, nil, logger)
+	disc.enableExternal = true
+	disc.directClient = ctSrv.Client()
+	disc.certSpotterTmpl = ctSrv.URL + "/certspotter?d=%s"
+	disc.crtShTmpl = ""
+	disc.subCenterTmpl = ""
+	disc.anubisTmpl = ""
+	disc.pageScanTmpl = ctSrv.URL + "/?h=%s"
+
+	candidates, _, verified := disc.DiscoverExplicitSeedCandidates(context.Background(), true)
+	for _, c := range candidates {
+		if strings.Contains(c, "u003e") {
+			t.Fatalf("escaped HTML junk leaked into candidates: %q", c)
+		}
+	}
+	wsIdx := -1
+	apiIdx := -1
+	noisyIdx := -1
+	for i, c := range candidates {
+		switch c {
+		case "ws.pionex.com":
+			wsIdx = i
+		case "api.pionex.com":
+			apiIdx = i
+		case "2.pionex.com":
+			if noisyIdx < 0 {
+				noisyIdx = i
+			}
+		}
+	}
+	if wsIdx < 0 || apiIdx < 0 {
+		t.Fatalf("expected both ws.pionex.com (%d) and api.pionex.com (%d) in candidates", wsIdx, apiIdx)
+	}
+	if noisyIdx >= 0 && (wsIdx > noisyIdx || apiIdx > noisyIdx) {
+		t.Fatalf("expected core service domains (ws=%d, api=%d) before numeric CT noise (2.pionex.com=%d)", wsIdx, apiIdx, noisyIdx)
+	}
+
+	// Simulate shared Cloudflare IPv4s returned for pionex.com, www.pionex.com, api.pionex.com, ws.pionex.com.
+	store := NewDynIPStore("", nil)
+	defer store.Close()
+	ros := &ROSClient{
+		rosMode:  ROSModeBGP,
+		policy:   pol,
+		dynStore: store,
+		discoverer: disc,
+		resolveSeedFn: func(_ context.Context, domain string) []netip.Addr {
+			switch domain {
+			case "pionex.com", "www.pionex.com", "api.pionex.com", "ws.pionex.com":
+				return []netip.Addr{netip.MustParseAddr("104.18.2.190"), netip.MustParseAddr("104.18.3.190")}
+			case "docs.pionex.com":
+				return []netip.Addr{netip.MustParseAddr("104.18.40.47")}
+			default:
+				return nil
+			}
+		},
+	}
+	ros.syncBackfillAndSeedDomains(context.Background(), nil, true)
+
+	snap := store.Snapshot()
+	shared, ok := snap[netip.MustParseAddr("104.18.2.190")]
+	if !ok || len(shared.Domains) < 4 {
+		t.Fatalf("expected all 4 shared Cloudflare hostnames preserved on 104.18.2.190, got %+v", shared)
+	}
+	if got := disc.RuleStats()["wildcard:*.pionex.com"]; got.ResolvedHosts < 4 || got.ResolvedIPs < 2 || got.DiscoveredDomains < verified["wildcard:*.pionex.com"] {
+		t.Fatalf("unexpected shared-IP wildcard stats: %+v (verified=%d)", got, verified["wildcard:*.pionex.com"])
+	}
+}

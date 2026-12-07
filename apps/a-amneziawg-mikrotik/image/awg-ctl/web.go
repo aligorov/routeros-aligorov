@@ -2206,7 +2206,7 @@ func (w *WebServer) handleSaveRules(rw http.ResponseWriter, r *http.Request) {
 			// not be cancelled by the WebUI deadline for saving the rules.
 			w.ros.OnPolicyChanged()
 		} else {
-			ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(r.Context(), 22*time.Second)
 			if err := w.ros.OnPolicyChangedSyncContext(ctx, w.mgr); err != nil {
 				resp["ros_apply_error"] = err.Error()
 			}

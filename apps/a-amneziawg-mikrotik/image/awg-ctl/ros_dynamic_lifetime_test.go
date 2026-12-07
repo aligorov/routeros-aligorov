@@ -86,3 +86,101 @@ func TestBGPFirstWriteStartsDNSRouteLifetime(t *testing.T) {
 		t.Fatalf("BGP reannouncement extended the active lease: %+v", replay)
 	}
 }
+
+func TestActiveRoutesNeverDropOnIdleOrTransientDNSFailureAndOnlyPruneOnChangeOrDelete(t *testing.T) {
+	store := NewDynIPStore("", nil)
+	defer store.Close()
+	policy := NewPolicyEngine(t.TempDir(), nil, nil, nil, NewRingLogger(20))
+	if _, err := policy.SaveRules("PROXY,*.pionex.com\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	const lifetime = 30 * time.Minute
+	now := time.Now()
+	nearExpiry := now.Add(2 * time.Minute)
+	keepIP := netip.MustParseAddr("104.18.2.190")
+	tempFailIP := netip.MustParseAddr("198.51.100.77")
+	oldIP := netip.MustParseAddr("198.51.100.55")
+	newIP := netip.MustParseAddr("198.51.100.88")
+
+	store.mu.Lock()
+	store.entries[keepIP.String()] = DynEntry{
+		Domain: "api.pionex.com", Domains: []string{"api.pionex.com", "ws.pionex.com"},
+		Rule: "wildcard:*.pionex.com", UpdatedAt: now.Add(-28 * time.Minute), ExpiresAt: nearExpiry,
+	}
+	store.entries[tempFailIP.String()] = DynEntry{
+		Domain: "tempfail.pionex.com", Domains: []string{"tempfail.pionex.com"},
+		Rule: "wildcard:*.pionex.com", UpdatedAt: now.Add(-28 * time.Minute), ExpiresAt: nearExpiry,
+	}
+	store.entries[oldIP.String()] = DynEntry{
+		Domain: "old.pionex.com", Domains: []string{"old.pionex.com"},
+		Rule: "wildcard:*.pionex.com", UpdatedAt: now.Add(-28 * time.Minute), ExpiresAt: nearExpiry,
+	}
+	store.mu.Unlock()
+
+	var failDNS = true
+	client := &ROSClient{
+		rosMode:         ROSModeBGP,
+		dynStore:        store,
+		policy:          policy,
+		dynamicLifetime: lifetime,
+		resolveSeedFn: func(_ context.Context, domain string) []netip.Addr {
+			switch domain {
+			case "api.pionex.com", "ws.pionex.com":
+				return []netip.Addr{keepIP}
+			case "tempfail.pionex.com":
+				if failDNS {
+					return nil
+				}
+				return []netip.Addr{tempFailIP}
+			case "old.pionex.com":
+				return []netip.Addr{newIP}
+			default:
+				return nil
+			}
+		},
+	}
+
+	if !client.renewExpiringDynamicRoutes(context.Background(), nil) {
+		t.Fatal("expected expiring active routes to be processed")
+	}
+
+	snap := store.Snapshot()
+	// 1. Valid IP seamlessly extended without dropping
+	if got := snap[keepIP]; !got.ExpiresAt.After(nearExpiry.Add(20 * time.Minute)) || got.MissCount != 0 {
+		t.Fatalf("valid active route was not extended cleanly: %+v", got)
+	}
+	// 2. Transient DNS failure got grace instead of dropping
+	if got, ok := snap[tempFailIP]; !ok || !got.ExpiresAt.After(nearExpiry.Add(3*time.Minute)) || got.MissCount != 0 {
+		t.Fatalf("transient DNS failure dropped or harmed valid route: ok=%v entry=%+v", ok, got)
+	}
+	// 3. New IP added immediately; old IP preserved on 1st miss (anti-flap)
+	if _, ok := snap[newIP]; !ok {
+		t.Fatal("new IP from DNS change was not queued immediately")
+	}
+	if got, ok := snap[oldIP]; !ok || got.MissCount != 1 {
+		t.Fatalf("expected 1st-miss grace on oldIP, got ok=%v entry=%+v", ok, got)
+	}
+
+	// Simulate 2nd DNS check after cooldown where oldIP is still missing from old.pionex.com
+	client.lastRenewProbe["old.pionex.com"] = now.Add(-10 * time.Minute)
+	client.renewExpiringDynamicRoutes(context.Background(), nil)
+	snap = store.Snapshot()
+	if _, stillOld := snap[oldIP]; stillOld {
+		t.Fatal("old IP should retire after 2nd consecutive DNS check omitting it")
+	}
+	if _, hasNew := snap[newIP]; !hasNew {
+		t.Fatal("replacement IP missing after retirement of old IP")
+	}
+
+	// 4. Deleting/changing the rule immediately removes its learned entries
+	if _, err := policy.SaveRules("DIRECT,*.pionex.com\n"); err != nil {
+		t.Fatal(err)
+	}
+	store.Revalidate(func(domain string, ip netip.Addr) (bool, string) {
+		return policy.RevalidateDynamicHostIP(domain, ip)
+	})
+	if rem := len(store.Snapshot()); rem != 0 {
+		t.Fatalf("expected immediate removal after rule switched to DIRECT, still have %d entries", rem)
+	}
+}

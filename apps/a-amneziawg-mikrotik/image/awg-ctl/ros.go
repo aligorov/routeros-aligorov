@@ -274,9 +274,10 @@ type ROSClient struct {
 	bgpCommentRuleNextCheck time.Time // guarded by syncMu
 	bgpCommentPolicyKey     string    // guarded by syncMu
 	bgpDNSCommentNextWrite  time.Time // guarded by syncMu
-	rscNext                 time.Time // guarded by syncMu
-	rscBlockedUntil         time.Time // guarded by syncMu
-	rscJournalError         error     // guarded by syncMu
+	rscNext                 time.Time            // guarded by syncMu
+	rscBlockedUntil         time.Time            // guarded by syncMu
+	rscJournalError         error                // guarded by syncMu
+	lastRenewProbe          map[string]time.Time // guarded by syncMu
 	mu                      sync.Mutex
 	status                  ROSSyncStatus
 	lastFingerprint         string
@@ -460,7 +461,7 @@ func (c *ROSClient) OnPolicyChangedSyncContext(ctx context.Context, mgr *TunnelM
 
 	if mode == ROSModeBGP || mode == ROSModeAddressList {
 		if mode != ROSModeAddressList || (addrListSync != rosAddrListSyncRSC && addrListSync != rosAddrListSyncPaused) {
-			seedCtx, cancel := context.WithTimeout(ctx, 14*time.Second)
+			seedCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
 			c.syncBackfillAndSeedDomains(seedCtx, mgr, true)
 			cancel()
 		}
@@ -1214,8 +1215,13 @@ func (c *ROSClient) syncLocked(parent context.Context, mgr *TunnelManager, isPer
 			c.lastWildcardRefreshAt = time.Now()
 		}
 		c.mu.Unlock()
+		if isPeriodic && pol != nil {
+			rCtx, rCancel := context.WithTimeout(ctx, 8*time.Second)
+			c.renewExpiringDynamicRoutes(rCtx, mgr)
+			rCancel()
+		}
 		if needWC && pol != nil {
-			bCtx, bCancel := context.WithTimeout(ctx, 15*time.Second)
+			bCtx, bCancel := context.WithTimeout(ctx, 20*time.Second)
 			c.syncBackfillAndSeedDomains(bCtx, mgr, false)
 			bCancel()
 		}
@@ -1313,8 +1319,13 @@ func (c *ROSClient) syncLocked(parent context.Context, mgr *TunnelManager, isPer
 			c.lastWildcardRefreshAt = now
 		}
 		c.mu.Unlock()
+		if isPeriodic && pol != nil {
+			rCtx, rCancel := context.WithTimeout(ctx, 8*time.Second)
+			c.renewExpiringDynamicRoutes(rCtx, mgr)
+			rCancel()
+		}
 		if needWCRefresh && pol != nil {
-			bCtx, bCancel := context.WithTimeout(ctx, 14*time.Second)
+			bCtx, bCancel := context.WithTimeout(ctx, 20*time.Second)
 			c.syncBackfillAndSeedDomains(bCtx, mgr, false)
 			bCancel()
 		} else if pol != nil {

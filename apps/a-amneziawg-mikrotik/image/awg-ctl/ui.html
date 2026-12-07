@@ -2571,7 +2571,13 @@ function ruleInfoBadge(r, stat) {
   const wcStat = !rulesDirty && lastWildcardStats ? lastWildcardStats[canonicalRule] : null;
   if (wcStat) {
     const bits = [];
-    if (wcStat.discovered_domains) bits.push(`дом.: ${wcStat.discovered_domains}`);
+    const disc = Number(wcStat.discovered_domains || 0);
+    const live = Number(wcStat.resolved_hosts || 0);
+    if (live > 0 && disc > live) {
+      bits.push(`дом.: ${live}/${disc}`);
+    } else if (disc || live) {
+      bits.push(`дом.: ${disc || live}`);
+    }
     bits.push(`/32: ${wcStat.resolved_ips || 0}`);
     return `<span class="mut" style="font-size:.76rem">(${esc(bits.join(', '))})</span>`;
   }

@@ -30,11 +30,13 @@ const (
 // DynEntry represents one DNS-learned IPv4 host persisted in ros-dynamic.json.
 type DynEntry struct {
 	Domain    string    `json:"domain"`
+	Domains   []string  `json:"domains,omitempty"`
 	Rule      string    `json:"rule"`
 	ExpiresAt time.Time `json:"expires_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 	// While DNSExpiresAt is set, ExpiresAt bounds the time this entry can wait for publication.
 	DNSExpiresAt time.Time `json:"dns_expires_at,omitzero"`
+	MissCount    int       `json:"miss_count,omitempty"`
 }
 
 // DynIPStore persists dynamic DNS-learned IPv4 -> domain/rule entries for
@@ -43,14 +45,15 @@ type DynIPStore struct {
 	path   string
 	logger *RingLogger
 
-	mu           sync.Mutex
-	entries      map[string]DynEntry
-	appliedUntil map[string]time.Time
-	dirty        bool
-	saveTimer    *time.Timer
-	expiryTimer  *time.Timer
-	onExpiry     func()
-	closed       bool
+	mu               sync.Mutex
+	entries          map[string]DynEntry
+	appliedUntil     map[string]time.Time
+	staleSeedDomains []string
+	dirty            bool
+	saveTimer        *time.Timer
+	expiryTimer      *time.Timer
+	onExpiry         func()
+	closed           bool
 }
 
 func NewDynIPStore(path string, logger *RingLogger) *DynIPStore {
@@ -79,16 +82,39 @@ func (s *DynIPStore) load() {
 		return
 	}
 	now := time.Now().UTC()
+	staleSeen := make(map[string]struct{})
 	for k, v := range loaded {
 		addr, parseErr := netip.ParseAddr(strings.TrimSpace(k))
 		if parseErr != nil || !isSyncableIPv4Addr(addr) {
 			continue
 		}
 		if !v.ExpiresAt.IsZero() && now.After(v.ExpiresAt) {
+			for _, dom := range mergeDynDomains(v.Domains, v.Domain) {
+				if _, seen := staleSeen[dom]; !seen && len(s.staleSeedDomains) < 1024 {
+					staleSeen[dom] = struct{}{}
+					s.staleSeedDomains = append(s.staleSeedDomains, dom)
+				}
+			}
 			continue
 		}
+		v.Domain = normalizeDomain(v.Domain)
+		v.Domains = mergeDynDomains(v.Domains, v.Domain)
 		s.entries[addr.String()] = v
 	}
+}
+
+func (s *DynIPStore) consumeStaleSeedDomains() []string {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.staleSeedDomains) == 0 {
+		return nil
+	}
+	out := append([]string(nil), s.staleSeedDomains...)
+	s.staleSeedDomains = nil
+	return out
 }
 
 func (s *DynIPStore) saveLocked() error {
@@ -368,7 +394,7 @@ func (s *DynIPStore) lookupDNSRoute(addr netip.Addr) (DynEntry, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry, ok := s.entries[addr.String()]
-	return entry, ok && (entry.ExpiresAt.IsZero() || entry.ExpiresAt.After(time.Now()))
+	return cloneDynEntry(entry), ok && (entry.ExpiresAt.IsZero() || entry.ExpiresAt.After(time.Now()))
 }
 
 func (s *DynIPStore) Snapshot() map[netip.Addr]DynEntry {
@@ -386,7 +412,7 @@ func (s *DynIPStore) Snapshot() map[netip.Addr]DynEntry {
 			continue
 		}
 		if addr, err := netip.ParseAddr(k); err == nil && isSyncableIPv4Addr(addr) {
-			out[addr] = v
+			out[addr] = cloneDynEntry(v)
 		}
 	}
 	if pruned {
@@ -395,7 +421,7 @@ func (s *DynIPStore) Snapshot() map[netip.Addr]DynEntry {
 	return out
 }
 
-// Revalidate prunes expired entries and asks fn whether each entry still matches current rules.
+// Revalidate prunes expired entries and asks fn whether each entry's hostnames still match current rules.
 func (s *DynIPStore) Revalidate(fn func(domain string, ip netip.Addr) (keep bool, newRule string)) (removed int) {
 	now := time.Now().UTC()
 	s.mu.Lock()
@@ -419,19 +445,43 @@ func (s *DynIPStore) Revalidate(fn func(domain string, ip netip.Addr) (keep bool
 			continue
 		}
 		if fn != nil {
-			keep, newRule := fn(v.Domain, addr)
-			if !keep {
+			allHosts := mergeDynDomains(nil, v.Domain)
+			allHosts = mergeDynDomains(allHosts, v.Domains...)
+			var keptHosts []string
+			var primary, primaryRule string
+			for _, h := range allHosts {
+				keep, rName := fn(h, addr)
+				if !keep {
+					continue
+				}
+				if primary == "" {
+					primary = h
+					primaryRule = rName
+				}
+				if rName == primaryRule {
+					keptHosts = append(keptHosts, h)
+				}
+			}
+			if primary == "" {
 				delete(s.entries, k)
 				delete(s.appliedUntil, k)
 				removed++
 				changed = true
 				continue
 			}
-			if newRule != "" && newRule != v.Rule {
-				v.Rule = newRule
-				v.UpdatedAt = now
+			ruleChanged := primaryRule != "" && primaryRule != v.Rule
+			domainChanged := primary != v.Domain || !dynDomainsEqual(v.Domains, keptHosts)
+			if ruleChanged || domainChanged {
+				if primary != v.Domain || ruleChanged {
+					v.UpdatedAt = now
+					delete(s.appliedUntil, k)
+				}
+				v.Domain = primary
+				v.Domains = keptHosts
+				if ruleChanged {
+					v.Rule = primaryRule
+				}
 				s.entries[k] = v
-				delete(s.appliedUntil, k)
 				changed = true
 			}
 		}
@@ -1230,6 +1280,12 @@ func (c *ROSClient) ensureDNSObservations(ctx context.Context, domain, matchedRu
 	}
 
 	toPush, storeChanged := dynStore.queueDNSRoutes(observations, domain, matchedRule)
+	if lifetime <= 0 {
+		lifetime = dynamicRouteLifetime("")
+	}
+	if dynStore.touchActiveRoutes(observations, domain, matchedRule, time.Now().Add(lifetime)) {
+		storeChanged = true
+	}
 	if mode == ROSModeBGP {
 		if storeChanged {
 			c.refreshBGPDesiredPrefixes()
@@ -1472,16 +1528,35 @@ func (c *ROSClient) syncBackfillAndSeedDomains(ctx context.Context, mgr *TunnelM
 	backfilled := pol.ReevaluateRecentDNSForRouterOS(12*time.Hour, exclude...)
 	alreadySeen := make(map[string]struct{}, len(backfilled))
 	extraSeedHosts := make([]string, 0, len(backfilled)+64)
+	if dynStore != nil {
+		extraSeedHosts = append(extraSeedHosts, dynStore.consumeStaleSeedDomains()...)
+	}
 	backfilledIPs := 0
+	var bgpTouched bool
+	dynLifetime := c.dynamicLifetime
+	if dynLifetime <= 0 {
+		dynLifetime = dynamicRouteLifetime("")
+	}
 	for _, bf := range backfilled {
 		alreadySeen[bf.Domain] = struct{}{}
 		if !strings.HasPrefix(bf.Rule, "geosite:") {
 			extraSeedHosts = append(extraSeedHosts, bf.Domain)
 		}
-		_, _, target := pol.MatchDomainTarget(bf.Domain)
-		_ = pol.recordDNSRoutes(ctx, bf.Domain, ActionProxy, bf.Rule, target, bf.Addresses)
-		_ = c.ensureDNSObservations(ctx, bf.Domain, bf.Rule, bf.Addresses, false)
+		if dynStore != nil && len(bf.Addresses) > 0 {
+			_, chg := dynStore.queueDNSRoutes(bf.Addresses, bf.Domain, bf.Rule)
+			if dynStore.touchActiveRoutes(bf.Addresses, bf.Domain, bf.Rule, time.Now().Add(dynLifetime)) {
+				chg = true
+			}
+			if chg {
+				bgpTouched = true
+			}
+		}
 		backfilledIPs += len(bf.Addresses)
+	}
+	if len(backfilled) > 0 {
+		bCtx, bCancel := context.WithTimeout(ctx, 3*time.Second)
+		_ = pol.recordDNSRoutesBatch(bCtx, backfilled)
+		bCancel()
 	}
 
 	// 2. Harvest any matching A / CNAME entries currently cached in RouterOS /ip/dns/cache.
@@ -1489,10 +1564,10 @@ func (c *ROSClient) syncBackfillAndSeedDomains(ctx context.Context, mgr *TunnelM
 
 	if dynStore != nil {
 		for _, ent := range dynStore.Snapshot() {
-			if nd := normalizeDomain(ent.Domain); nd != "" {
-				alreadySeen[nd] = struct{}{}
+			for _, dom := range mergeDynDomains(ent.Domains, ent.Domain) {
+				alreadySeen[dom] = struct{}{}
 				if !strings.HasPrefix(ent.Rule, "geosite:") {
-					extraSeedHosts = append(extraSeedHosts, nd)
+					extraSeedHosts = append(extraSeedHosts, dom)
 				}
 			}
 		}
@@ -1554,7 +1629,7 @@ func (c *ROSClient) syncBackfillAndSeedDomains(ctx context.Context, mgr *TunnelM
 			addresses []DNSAddress
 		}
 		ch := make(chan seedRes, len(todo))
-		sem := make(chan struct{}, 28)
+		sem := make(chan struct{}, 48)
 		var wg sync.WaitGroup
 		for _, dom := range todo {
 			if ctx.Err() != nil {
@@ -1569,7 +1644,7 @@ func (c *ROSClient) syncBackfillAndSeedDomains(ctx context.Context, mgr *TunnelM
 				case <-ctx.Done():
 					return
 				}
-				rCtx, rCancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+				rCtx, rCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 				addresses := resolveDNS(rCtx, d)
 				rCancel()
 				if len(addresses) > 0 {
@@ -1580,21 +1655,43 @@ func (c *ROSClient) syncBackfillAndSeedDomains(ctx context.Context, mgr *TunnelM
 		wg.Wait()
 		close(ch)
 
+		var seedBatch []BackfillDomainIPs
+		now := time.Now()
 		for res := range ch {
 			pol.recordRecentDNSObservations(res.domain, res.addresses)
-			action, rule, target := pol.MatchDomainTarget(res.domain)
+			action, rule, _ := pol.MatchDomainTarget(res.domain)
 			if action != ActionProxy || rule == "default" {
 				continue
 			}
-			_ = pol.recordDNSRoutes(ctx, res.domain, action, rule, target, res.addresses)
-			_, filtered := pol.routerOSDNSObservations(res.domain, res.addresses, time.Now(), exclude...)
-			_ = c.ensureDNSObservations(ctx, res.domain, rule, filtered, false)
+			_, filtered := pol.routerOSDNSObservations(res.domain, res.addresses, now, exclude...)
+			if len(filtered) > 0 {
+				seedBatch = append(seedBatch, BackfillDomainIPs{Domain: res.domain, Rule: rule, Addresses: filtered})
+			}
+			if dynStore != nil && len(filtered) > 0 {
+				_, chg := dynStore.queueDNSRoutes(filtered, res.domain, rule)
+				if dynStore.touchActiveRoutes(filtered, res.domain, rule, now.Add(dynLifetime)) {
+					chg = true
+				}
+				if chg {
+					bgpTouched = true
+				}
+			}
 			if disc != nil {
 				disc.RecordLiveDiscovery(res.domain)
 			}
 			seededDomains++
 			seededIPs += len(filtered)
 		}
+		if len(seedBatch) > 0 {
+			// Use a short detached commit deadline so already-resolved domains are never
+			// discarded even if the upstream DNS scan hit the end of its budget.
+			cCtx, cCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = pol.recordDNSRoutesBatch(cCtx, seedBatch)
+			cCancel()
+		}
+	}
+	if bgpTouched && mode == ROSModeBGP {
+		c.refreshBGPDesiredPrefixes()
 	}
 
 	if disc != nil {

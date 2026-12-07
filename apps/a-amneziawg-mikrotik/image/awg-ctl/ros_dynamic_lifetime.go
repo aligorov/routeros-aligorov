@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"net/netip"
+	"sync"
 	"time"
 )
 
@@ -21,8 +22,61 @@ func (c *ROSClient) SetDynamicRouteLifetime(raw string) {
 	c.mu.Unlock()
 }
 
+func mergeDynDomains(existing []string, add ...string) []string {
+	const maxDynDomainsPerIP = 24
+	seen := make(map[string]struct{}, len(existing)+len(add))
+	out := make([]string, 0, len(existing)+len(add))
+	for _, list := range [][]string{existing, add} {
+		for _, raw := range list {
+			h := normalizeDomain(raw)
+			if h == "" {
+				continue
+			}
+			if _, ok := seen[h]; ok {
+				continue
+			}
+			seen[h] = struct{}{}
+			out = append(out, h)
+			if len(out) >= maxDynDomainsPerIP {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+func dynDomainsEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (e DynEntry) same(other DynEntry) bool {
+	return e.Domain == other.Domain &&
+		e.Rule == other.Rule &&
+		e.ExpiresAt.Equal(other.ExpiresAt) &&
+		e.UpdatedAt.Equal(other.UpdatedAt) &&
+		e.DNSExpiresAt.Equal(other.DNSExpiresAt) &&
+		e.MissCount == other.MissCount &&
+		dynDomainsEqual(e.Domains, other.Domains)
+}
+
+func cloneDynEntry(e DynEntry) DynEntry {
+	if len(e.Domains) > 0 {
+		e.Domains = append([]string(nil), e.Domains...)
+	}
+	return e
+}
+
 func (s *DynIPStore) queueDNSRoutes(observations []DNSAddress, domain, rule string) (map[netip.Addr]DynEntry, bool) {
 	now := time.Now()
+	domain = normalizeDomain(domain)
 	selected := make(map[netip.Addr]DynEntry)
 	changed := false
 	s.mu.Lock()
@@ -40,29 +94,169 @@ func (s *DynIPStore) queueDNSRoutes(observations []DNSAddress, domain, rule stri
 			}
 			delete(s.appliedUntil, key)
 			entry = DynEntry{
-				Domain: domain, Rule: rule, UpdatedAt: now,
+				Domain: domain, Domains: mergeDynDomains(nil, domain), Rule: rule, UpdatedAt: now,
 				ExpiresAt: now.Add(dynamicRouteQueueLifetime), DNSExpiresAt: item.ExpiresAt,
 			}
 			changed = true
-		case entry.Domain != domain || entry.Rule != rule:
+		case entry.Rule != rule:
 			entry.Domain, entry.Rule, entry.UpdatedAt = domain, rule, now
+			entry.Domains = mergeDynDomains(nil, domain)
+			entry.MissCount = 0
 			if !entry.DNSExpiresAt.IsZero() {
 				entry.DNSExpiresAt = item.ExpiresAt
 			}
 			delete(s.appliedUntil, key)
 			changed = true
-		case !entry.DNSExpiresAt.IsZero() && (!entry.DNSExpiresAt.After(now) || item.ExpiresAt.After(entry.DNSExpiresAt.Add(time.Second))):
-			entry.DNSExpiresAt = item.ExpiresAt
-			changed = true
+		default:
+			if entry.Domain == "" {
+				entry.Domain = domain
+				changed = true
+			}
+			merged := mergeDynDomains(entry.Domains, entry.Domain, domain)
+			if !dynDomainsEqual(entry.Domains, merged) {
+				entry.Domains = merged
+				changed = true
+			}
+			if !entry.DNSExpiresAt.IsZero() && (!entry.DNSExpiresAt.After(now) || item.ExpiresAt.After(entry.DNSExpiresAt.Add(time.Second))) {
+				entry.DNSExpiresAt = item.ExpiresAt
+				changed = true
+			}
 		}
 		s.entries[key] = entry
-		selected[item.Addr] = entry
+		selected[item.Addr] = cloneDynEntry(entry)
 	}
 	if changed {
 		s.scheduleSaveLocked()
 		s.scheduleExpiryLocked()
 	}
 	return selected, changed
+}
+
+// touchActiveRoutes refreshes active confirmed leases when live DNS or seeding
+// re-confirms an already-installed IP under its active rule.
+func (s *DynIPStore) touchActiveRoutes(observations []DNSAddress, domain, rule string, newExpiry time.Time) bool {
+	if s == nil || len(observations) == 0 || newExpiry.IsZero() {
+		return false
+	}
+	now := time.Now()
+	domain = normalizeDomain(domain)
+	if !newExpiry.After(now) {
+		return false
+	}
+	changed := false
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, item := range observations {
+		if !isSyncableIPv4Addr(item.Addr) {
+			continue
+		}
+		key := item.Addr.String()
+		entry, exists := s.entries[key]
+		if !exists || !entry.DNSExpiresAt.IsZero() || entry.Rule != rule || !entry.ExpiresAt.After(now) {
+			continue
+		}
+		merged := mergeDynDomains(entry.Domains, entry.Domain, domain)
+		if !dynDomainsEqual(entry.Domains, merged) {
+			entry.Domains = merged
+			changed = true
+		}
+		if entry.MissCount != 0 {
+			entry.MissCount = 0
+			changed = true
+		}
+		if newExpiry.After(entry.ExpiresAt.Add(time.Minute)) {
+			entry.ExpiresAt = newExpiry
+			changed = true
+		}
+		s.entries[key] = entry
+	}
+	if changed {
+		s.scheduleSaveLocked()
+		s.scheduleExpiryLocked()
+	}
+	return changed
+}
+
+func (s *DynIPStore) renewActiveRoute(addr netip.Addr, newExpiry time.Time) (DynEntry, bool) {
+	if s == nil || !addr.IsValid() || !newExpiry.After(time.Now()) {
+		return DynEntry{}, false
+	}
+	key := addr.String()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.entries[key]
+	if !ok || !entry.DNSExpiresAt.IsZero() {
+		return DynEntry{}, false
+	}
+	changed := false
+	if newExpiry.After(entry.ExpiresAt) {
+		entry.ExpiresAt = newExpiry
+		changed = true
+	}
+	if entry.MissCount != 0 {
+		entry.MissCount = 0
+		changed = true
+	}
+	if changed {
+		s.entries[key] = entry
+		s.scheduleSaveLocked()
+		s.scheduleExpiryLocked()
+	}
+	return cloneDynEntry(entry), changed
+}
+
+func (s *DynIPStore) extendGraceRoute(addr netip.Addr, graceExpiry time.Time) (DynEntry, bool) {
+	if s == nil || !addr.IsValid() || !graceExpiry.After(time.Now()) {
+		return DynEntry{}, false
+	}
+	key := addr.String()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.entries[key]
+	if !ok || !entry.DNSExpiresAt.IsZero() {
+		return DynEntry{}, false
+	}
+	if graceExpiry.After(entry.ExpiresAt) {
+		entry.ExpiresAt = graceExpiry
+		s.entries[key] = entry
+		s.scheduleSaveLocked()
+		s.scheduleExpiryLocked()
+		return cloneDynEntry(entry), true
+	}
+	return DynEntry{}, false
+}
+
+// recordDNSMiss increments the miss counter when DNS returned valid alternate IPs without addr;
+// returns true if addr was retired cleanly after maxMisses consecutive misses.
+func (s *DynIPStore) recordDNSMiss(addr netip.Addr, graceExpiry time.Time, maxMisses int) (retired bool) {
+	if s == nil || !addr.IsValid() {
+		return false
+	}
+	if maxMisses <= 0 {
+		maxMisses = 2
+	}
+	key := addr.String()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.entries[key]
+	if !ok || !entry.DNSExpiresAt.IsZero() {
+		return false
+	}
+	entry.MissCount++
+	if entry.MissCount >= maxMisses {
+		delete(s.entries, key)
+		delete(s.appliedUntil, key)
+		s.scheduleSaveLocked()
+		s.scheduleExpiryLocked()
+		return true
+	}
+	if graceExpiry.After(entry.ExpiresAt) {
+		entry.ExpiresAt = graceExpiry
+	}
+	s.entries[key] = entry
+	s.scheduleSaveLocked()
+	s.scheduleExpiryLocked()
+	return false
 }
 
 // activate records the first successful publication of a pending DNS route.
@@ -91,7 +285,7 @@ func (s *DynIPStore) needsPublish(addr netip.Addr, entry DynEntry) bool {
 	defer s.mu.Unlock()
 	key := addr.String()
 	current, ok := s.entries[key]
-	if !ok || current != entry || !entry.ExpiresAt.After(time.Now()) {
+	if !ok || !current.same(entry) || !entry.ExpiresAt.After(time.Now()) {
 		return false
 	}
 	return !entry.DNSExpiresAt.IsZero() || time.Until(s.appliedUntil[key]) < time.Until(entry.ExpiresAt)/2
@@ -101,7 +295,7 @@ func (s *DynIPStore) discardPending(addr netip.Addr, candidate DynEntry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := addr.String()
-	if entry, ok := s.entries[key]; ok && entry == candidate {
+	if entry, ok := s.entries[key]; ok && entry.same(candidate) {
 		delete(s.entries, key)
 		delete(s.appliedUntil, key)
 		s.scheduleSaveLocked()
@@ -325,4 +519,202 @@ func filterStaticRSCChanges(changes []addressListRSCChange) []addressListRSCChan
 		}
 	}
 	return kept
+}
+
+// renewExpiringDynamicRoutes re-verifies active confirmed routes approaching expiry
+// so routes for active PROXY rules never disappear on an idle timeout unless DNS
+// genuinely removes the IP or the rule is modified/deleted.
+func (c *ROSClient) renewExpiringDynamicRoutes(ctx context.Context, mgr *TunnelManager) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	store, policy, resolver, dns, lifetime := c.dynStore, c.policy, c.resolveSeedFn, c.dns, c.dynamicLifetime
+	if mgr == nil {
+		mgr = c.mgr
+	}
+	c.mu.Unlock()
+
+	if store == nil || policy == nil || (resolver == nil && (dns == nil || policy.activeTunnelIface() == "")) {
+		return false
+	}
+	if lifetime <= 0 {
+		lifetime = dynamicRouteLifetime("")
+	}
+
+	now := time.Now()
+	renewWindow := max(2*time.Minute, min(15*time.Minute, lifetime/2))
+	probeCooldown := min(3*time.Minute, max(30*time.Second, lifetime/4))
+
+	snap := store.Snapshot()
+	if len(snap) == 0 {
+		return false
+	}
+	conn := c.connSnapshot()
+	exclude := rosExcludedHostAddrs(conn, mgr)
+
+	type expItem struct {
+		addr  netip.Addr
+		entry DynEntry
+		hosts []string
+	}
+	var expiring []expItem
+	uniqueHosts := make([]string, 0, 64)
+	hostSeen := make(map[string]struct{}, 64)
+	if c.lastRenewProbe == nil {
+		c.lastRenewProbe = make(map[string]time.Time)
+	}
+
+	for addr, entry := range snap {
+		if !entry.DNSExpiresAt.IsZero() || entry.ExpiresAt.After(now.Add(renewWindow)) {
+			continue
+		}
+		hosts := mergeDynDomains(nil, entry.Domain)
+		hosts = mergeDynDomains(hosts, entry.Domains...)
+		if len(hosts) > 3 {
+			hosts = hosts[:3]
+		}
+		var validHosts []string
+		for _, h := range hosts {
+			if ok, _ := policy.RevalidateDynamicHostIP(h, addr, exclude...); ok {
+				validHosts = append(validHosts, h)
+			}
+		}
+		if len(validHosts) == 0 {
+			continue
+		}
+		expiring = append(expiring, expItem{addr: addr, entry: entry, hosts: validHosts})
+		for _, h := range validHosts {
+			if last, ok := c.lastRenewProbe[h]; ok && now.Sub(last) < probeCooldown {
+				continue
+			}
+			if _, dup := hostSeen[h]; !dup && len(uniqueHosts) < 96 {
+				hostSeen[h] = struct{}{}
+				uniqueHosts = append(uniqueHosts, h)
+			}
+		}
+	}
+	if len(expiring) == 0 {
+		return false
+	}
+
+	resolved := make(map[string][]DNSAddress, len(uniqueHosts))
+	if len(uniqueHosts) > 0 {
+		pCtx, pCancel := context.WithTimeout(ctx, 6*time.Second)
+		type res struct {
+			host  string
+			addrs []DNSAddress
+		}
+		ch := make(chan res, len(uniqueHosts))
+		sem := make(chan struct{}, 32)
+		var wg sync.WaitGroup
+		for _, h := range uniqueHosts {
+			c.lastRenewProbe[h] = now
+			if pCtx.Err() != nil {
+				break
+			}
+			wg.Add(1)
+			go func(dom string) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-pCtx.Done():
+					return
+				}
+				qCtx, qCancel := context.WithTimeout(pCtx, 1500*time.Millisecond)
+				var addresses []DNSAddress
+				if resolver != nil {
+					addresses = legacyDNSObservations(resolver(qCtx, dom))
+				} else {
+					addresses = dns.resolveSeedDNS(qCtx, dom)
+				}
+				qCancel()
+				ch <- res{host: dom, addrs: addresses}
+			}(h)
+		}
+		wg.Wait()
+		close(ch)
+		pCancel()
+		for r := range ch {
+			resolved[r.host] = r.addrs
+		}
+	}
+
+	var changed bool
+	var newBatch []BackfillDomainIPs
+	renewedLeases := make(map[netip.Addr]DynEntry)
+	newExpiry := now.Add(lifetime)
+	graceExpiry := now.Add(min(15*time.Minute, max(5*time.Minute, lifetime/2)))
+	missGraceExpiry := now.Add(min(5*time.Minute, max(2*time.Minute, lifetime/3)))
+
+	for dom, addrs := range resolved {
+		if len(addrs) == 0 {
+			continue
+		}
+		policy.recordRecentDNSObservations(dom, addrs)
+		rule, eligible := policy.routerOSDNSObservations(dom, addrs, now, exclude...)
+		if len(eligible) == 0 {
+			continue
+		}
+		_, chg := store.queueDNSRoutes(eligible, dom, rule)
+		if store.touchActiveRoutes(eligible, dom, rule, newExpiry) {
+			chg = true
+		}
+		if chg {
+			changed = true
+		}
+		newBatch = append(newBatch, BackfillDomainIPs{Domain: dom, Rule: rule, Addresses: eligible})
+	}
+
+	for _, item := range expiring {
+		probedAny := false
+		hadNonEmpty := false
+		foundAddr := false
+		for _, h := range item.hosts {
+			addrs, ok := resolved[h]
+			if !ok {
+				continue
+			}
+			probedAny = true
+			if len(addrs) > 0 {
+				hadNonEmpty = true
+				for _, ans := range addrs {
+					if ans.Addr == item.addr {
+						foundAddr = true
+						break
+					}
+				}
+			}
+		}
+		if !probedAny {
+			continue
+		}
+		switch {
+		case foundAddr:
+			if renewed, chg := store.renewActiveRoute(item.addr, newExpiry); chg {
+				changed = true
+				renewedLeases[item.addr] = renewed
+			}
+		case hadNonEmpty:
+			if store.recordDNSMiss(item.addr, missGraceExpiry, 2) {
+				changed = true
+			}
+		default:
+			if graced, chg := store.extendGraceRoute(item.addr, graceExpiry); chg {
+				changed = true
+				renewedLeases[item.addr] = graced
+			}
+		}
+	}
+
+	if len(newBatch) > 0 {
+		bCtx, bCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = policy.recordDNSRoutesBatch(bCtx, newBatch)
+		bCancel()
+	}
+	if len(renewedLeases) > 0 {
+		_ = c.primeDynamicRoutes(ctx, renewedLeases, lifetime)
+	}
+	return changed
 }
