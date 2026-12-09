@@ -2,7 +2,7 @@
 
 Клиент и сервер **AmneziaWG 3.1** (`amneziawg-go v3.1.20260828` + `awg-quick v3.1.20260812`) для **MikroTik RouterOS (`/app`)** с современным **WebUI (`:8092`)**, одновременной работой нескольких туннелей (**Multi-Tunnel**), автоматическим переключением (**Auto-Failover**), маршрутизацией по **GeoSite / GeoIP**, встроенным **DoH DNS-форвардером (`:53`)**, **Telegram-уведомлениями** и 4-режимной синхронизацией с **RouterOS (Binary API `:8728/:8729`, REST API, Address-List + Mangle, BGP)**.
 
-- **Образ:** `ghcr.io/aligorov/routeros-aligorov/amneziawg-mikrotik:stable` (выпуск 1.7.26 для `linux/arm64` и `linux/amd64`). Образ выпуска доступен под тегом `:1.7.26`. Для отката доступен тег `:1.7.25`.
+- **Образ:** `ghcr.io/aligorov/routeros-aligorov/amneziawg-mikrotik:stable` (выпуск 1.7.27 для `linux/arm64` и `linux/amd64`). Образ выпуска доступен под тегом `:1.7.27`. Для отката доступен тег `:1.7.26`.
 - **WebUI:** `http://<ip-роутера>:8092` (кнопка **Open WebUI** в Winbox)
 - **Сеть:** `/app` автоматически создаёт выделенный `veth` (без ручной подготовки интерфейсов)
 - **Том:** `awg-config` → `/etc/amnezia/amneziawg` (настройки и профили в `awg-config.db`, служебные данные в `geo/` и `ros-dynamic.json`)
