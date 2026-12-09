@@ -167,6 +167,47 @@ printf '%s\n' '{"UI_LISTEN":":8080","AWG_ENABLE_IPV6":"on"}' | /usr/bin/awg-ctl 
 
 ---
 
+## Установка в обычный Docker (x64 / ARM64) из Git
+
+Образ `ghcr.io/aligorov/routeros-aligorov/amneziawg-mikrotik:stable` собирается сразу под `linux/amd64` (x64) и `linux/arm64`. Для обычного Linux Docker / Docker Compose (без RouterOS) предусмотрены [`docker-compose.yml`](docker-compose.yml), [`docker-compose.ipv6.yml`](docker-compose.ipv6.yml) и скрипт [`install-docker.sh`](install-docker.sh).
+
+### Быстрая установка из Git одной командой
+
+Сборка локального образа напрямую из исходников репозитория (подходит для x64 и ARM64; при отсутствии IPv6 на хосте автоматически выставляет `AWG_ENABLE_IPV6=off` и сохраняет volume `awg-config` при повторном запуске для обновления):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/aligorov/routeros-aligorov/main/apps/a-amneziawg-mikrotik/install-docker.sh | bash
+```
+
+Быстрый вариант без локальной компиляции (подтягивает готовый multi-arch образ с GHCR):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/aligorov/routeros-aligorov/main/apps/a-amneziawg-mikrotik/install-docker.sh | bash -s -- --mode pull
+```
+
+Дополнительные полезные флаги:
+
+- `--platform linux/amd64` — принудительно указать платформу x64
+- `--no-ipv6` — отключить IPv6 sysctl и `AWG_ENABLE_IPV6` (для серверов с `ipv6.disable=1`)
+- `--dns-port 53` (или `5353`) — опубликовать встроенный DNS-форвардер контейнера на хост
+- `--health-port 8081` — опубликовать строгий эндпоинт `:8081/health` (возвращает `503`, пока не поднят хотя бы один туннель; `:8092/health` отвечает `200` как readiness check)
+- `--web-port 8092 --wg-port 51821` — сменить порты Web UI и UDP-туннеля
+- `--dir /opt/amneziawg-docker` — каталог установки (по умолчанию `/opt/amneziawg-docker` от `root`, иначе `~/amneziawg-docker`)
+
+### Ручной запуск через Docker Compose из клона
+
+```sh
+git clone https://github.com/aligorov/routeros-aligorov.git
+cd routeros-aligorov/apps/a-amneziawg-mikrotik
+docker compose -f docker-compose.yml -f docker-compose.ipv6.yml up -d --build
+```
+
+Если на хосте отключён IPv6 (`ipv6.disable=1`), запускайте только `docker compose -f docker-compose.yml up -d --build` и отключите `AWG_ENABLE_IPV6=off` (или используйте `install-docker.sh --no-ipv6`).
+
+> **Важно:** не запускайте контейнер на обычном Linux-сервере с `network_mode: host`, так как `awg-ctl` управляет `ip rule` / `iptables MASQUERADE` и слушает `:53` / `:8080`. Штатный `bridge` (по умолчанию в `docker-compose.yml`) или выделенный `macvlan` изолируют сеть контейнера от хоста.
+
+---
+
 ## Сборка и публикация в MikroTik App Store
 
 Из корня репозитория выпускайте образ и публикуйте каталог:

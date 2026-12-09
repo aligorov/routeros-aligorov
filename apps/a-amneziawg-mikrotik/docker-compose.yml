@@ -1,0 +1,32 @@
+services:
+  amneziawg:
+    image: ${AWG_IMAGE:-ghcr.io/aligorov/routeros-aligorov/amneziawg-mikrotik:stable}
+    build:
+      context: ./image
+      dockerfile: Dockerfile
+    container_name: ${AWG_CONTAINER_NAME:-amneziawg-mikrotik}
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      net.ipv4.ip_forward: "1"
+      net.ipv4.conf.all.src_valid_mark: "1"
+    ports:
+      - "${AWG_BIND_ADDR:+${AWG_BIND_ADDR}:}${AWG_WEB_PORT:-8092}:8080/tcp"
+      - "${AWG_BIND_ADDR:+${AWG_BIND_ADDR}:}${AWG_WG_PORT:-51821}:51820/udp"
+    volumes:
+      - awg-config:/etc/amnezia/amneziawg
+    environment:
+      TZ: ${TZ:-UTC}
+    healthcheck:
+      test: ["CMD-SHELL", 'url=$$(/usr/bin/awg-ctl config health-url) && wget -q -T 3 -O /dev/null "$$url"']
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  awg-config: {}
