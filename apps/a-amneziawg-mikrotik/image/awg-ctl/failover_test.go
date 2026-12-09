@@ -545,3 +545,58 @@ func TestNoRunningCandidateAfterFailedProbe(t *testing.T) {
 		}
 	}
 }
+
+func TestFailoverSkipsInboundServerProfile(t *testing.T) {
+	dir := t.TempDir()
+	logger := NewRingLogger(20)
+	st, err := NewSettingsStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.Update(SettingsUpdate{AppSettings: AppSettings{
+		FailoverMode:            "switch",
+		FailoverTrigger:         "handshake",
+		FailoverIntervalSec:     15,
+		FailoverThreshold:       1,
+		FailoverHandshakeMaxAge: 180,
+		FailoverProbeTarget:     "1.1.1.1:443",
+		FailoverProbeMethod:     "tcp",
+		MultiTunnel:             true,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fo := NewFailoverMonitor(nil, st, nil, logger)
+	defer fo.Stop()
+	fo.startedAtFn = func(string) time.Time { return time.Now().Add(-5 * time.Minute) }
+	fo.configsFn = func() ([]ConfigMeta, error) {
+		return []ConfigMeta{
+			{Name: "vps.conf", Interface: "vps", Endpoint: "198.51.100.1:443", Primary: true, Enabled: true},
+			{Name: "server.conf", Interface: "server", ListenPort: "51820", Enabled: true},
+		}, nil
+	}
+	fo.ifacesFn = func() ([]InterfaceStatus, error) {
+		return []InterfaceStatus{
+			{Name: "vps", Peers: []PeerStatus{{HandshakeAgeSec: 999}}},
+			{Name: "server", ListenPort: 51820},
+		}, nil
+	}
+	switched := ""
+	fo.switchFn = func(target string, _ bool) error {
+		switched = target
+		return nil
+	}
+	stOut := fo.CheckNow(false)
+	if switched != "" {
+		t.Fatalf("failover must never switch to inbound server profile, switched to %q", switched)
+	}
+	var srvHealth *TunnelHealth
+	for i := range stOut.Tunnels {
+		if stOut.Tunnels[i].Name == "server.conf" {
+			srvHealth = &stOut.Tunnels[i]
+		}
+	}
+	if srvHealth == nil || srvHealth.State != "standby" || srvHealth.Primary {
+		t.Fatalf("unexpected server health entry: %+v", srvHealth)
+	}
+}

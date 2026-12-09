@@ -358,6 +358,7 @@
           <div><label class="mut">IP клиента</label><input id="kgCliIP" value="10.8.0.2/24"></div>
           <div><label class="mut">ListenPort сервера</label><input id="kgPort" value="51820"></div>
         </div>
+        <label class="chk" style="margin-bottom:10px"><input type="checkbox" id="kgPlainWG"> Обычный WireGuard (без AWG-обфускации — для MikroTik / стандартных клиентов)</label>
         <button class="primary" onclick="generatePair(this)">Сгенерировать</button>
         <div class="grid" style="margin-top:12px">
           <div>
@@ -2414,10 +2415,11 @@ async function generatePair(btn) {
       const ep = document.getElementById('kgEndpoint').value.trim();
       const srvIP = document.getElementById('kgSrvIP').value.trim();
       const cliIP = document.getElementById('kgCliIP').value.trim();
+      const plainWG = document.getElementById('kgPlainWG').checked;
       const cliHost = cliIP.split('/')[0] + '/32';
-      const awgBlock = `Jc = ${a.jc}\nJmin = ${a.jmin}\nJmax = ${a.jmax}\nS1 = ${a.s1}\nS2 = ${a.s2}\nH1 = ${a.h1}\nH2 = ${a.h2}\nH3 = ${a.h3}\nH4 = ${a.h4}`;
-      document.getElementById('kgSrvOut').value = `[Interface]\nAddress = ${srvIP}\nListenPort = ${port}\nPrivateKey = ${k.server_private}\n${awgBlock}\n\n[Peer]\nPublicKey = ${k.client_public}\nPresharedKey = ${k.preshared_key}\nAllowedIPs = ${cliHost}\n`;
-      document.getElementById('kgCliOut').value = `[Interface]\nPrivateKey = ${k.client_private}\nAddress = ${cliIP}\nDNS = 1.1.1.1\nMTU = 1280\n${awgBlock}\n\n[Peer]\nPublicKey = ${k.server_public}\nPresharedKey = ${k.preshared_key}\nAllowedIPs = 0.0.0.0/0\nEndpoint = ${ep}\nPersistentKeepalive = 25\n`;
+      const awgBlock = plainWG ? '' : `\nJc = ${a.jc}\nJmin = ${a.jmin}\nJmax = ${a.jmax}\nS1 = ${a.s1}\nS2 = ${a.s2}\nH1 = ${a.h1}\nH2 = ${a.h2}\nH3 = ${a.h3}\nH4 = ${a.h4}`;
+      document.getElementById('kgSrvOut').value = `[Interface]\nAddress = ${srvIP}\nListenPort = ${port}\nPrivateKey = ${k.server_private}${awgBlock}\n\n[Peer]\nPublicKey = ${k.client_public}\nPresharedKey = ${k.preshared_key}\nAllowedIPs = ${cliHost}\n`;
+      document.getElementById('kgCliOut').value = `[Interface]\nPrivateKey = ${k.client_private}\nAddress = ${cliIP}\nDNS = 1.1.1.1\nMTU = 1280${awgBlock}\n\n[Peer]\nPublicKey = ${k.server_public}\nPresharedKey = ${k.preshared_key}\nAllowedIPs = 0.0.0.0/0\nEndpoint = ${ep}\nPersistentKeepalive = 25\n`;
     } catch (e) { toast(e.message, 'bad'); }
   });
 }

@@ -354,21 +354,21 @@ func (f *FailoverMonitor) CheckNow(forceProbe bool) FailoverStatus {
 	var enabled []ConfigMeta
 	for idx := range cfgs {
 		c := cfgs[idx]
-		if c.Enabled {
+		if c.Enabled && !isServerConfig(c) {
 			enabled = append(enabled, c)
 			if topEnabledCfg == nil {
 				cc := c
 				topEnabledCfg = &cc
 			}
 		}
-		if c.Primary {
+		if c.Primary && !isServerConfig(c) {
 			cc := c
 			primaryCfg = &cc
 		}
 	}
 	if primaryCfg == nil {
 		for idx := range cfgs {
-			if cfgs[idx].Selected {
+			if cfgs[idx].Selected && !isServerConfig(cfgs[idx]) {
 				cc := cfgs[idx]
 				primaryCfg = &cc
 				break
@@ -412,7 +412,7 @@ func (f *FailoverMonitor) CheckNow(forceProbe bool) FailoverStatus {
 		}
 
 		if !isUp {
-			isExpectedUp := h.Primary || st.MultiTunnel || st.FailoverMode == "standby"
+			isExpectedUp := h.Primary || st.MultiTunnel || st.FailoverMode == "standby" || isServerConfig(c)
 			if !isExpectedUp {
 				if inCD {
 					h.State = "cooldown"
@@ -448,6 +448,13 @@ func (f *FailoverMonitor) CheckNow(forceProbe bool) FailoverStatus {
 			}
 		}
 		h.HandshakeAgeSec = bestHS
+
+		if isServerConfig(c) {
+			h.State = "standby"
+			h.Reason = "WG-сервер (входящий шлюз)"
+			newHealth[c.Name] = h
+			continue
+		}
 
 		f.mu.Lock()
 		prevTX := f.lastTX[c.Name]

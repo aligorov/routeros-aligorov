@@ -143,3 +143,93 @@ func TestDisruptiveGuardStaysUntilExplicitRelease(t *testing.T) {
 		t.Fatalf("kill-switch disabled should leave forwarding unchanged, got %+v", kernelGuard)
 	}
 }
+
+func TestInboundWGServerIngressRoutingAndCleanup(t *testing.T) {
+	clientCfg := ConfigMeta{Name: "vps.conf", Interface: "vps", Endpoint: "198.51.100.1:443", AllowedIPs: []string{"0.0.0.0/0"}}
+	serverCfg := ConfigMeta{
+		Name:       "server.conf",
+		Interface:  "server",
+		Address:    "10.99.0.1/30",
+		ListenPort: "51820",
+		AllowedIPs: []string{"10.99.0.2/32", "192.168.88.0/24", "0.0.0.0/0"},
+	}
+
+	// selectStartConfigs keeps client tunnel primary and starts server tunnel alongside it even without MultiTunnel.
+	ordered := selectStartConfigs([]ConfigMeta{serverCfg, clientCfg}, "server.conf", false)
+	if len(ordered) != 2 || ordered[0].Name != "vps.conf" || ordered[1].Name != "server.conf" {
+		t.Fatalf("unexpected start plan order: %+v", ordered)
+	}
+
+	dir := t.TempDir()
+	logger := NewRingLogger(20)
+	settings, err := NewSettingsStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := NewTunnelManager(dir, filepath.Join(dir, "run"), "eth0", true, true, logger)
+	serverText := "[Interface]\nAddress = 10.99.0.1/30\nListenPort = 51820\nPrivateKey = k=\n[Peer]\nPublicKey = p=\nAllowedIPs = 10.99.0.2/32, 192.168.88.0/24, 0.0.0.0/0\n"
+	injected := manager.injectAutoRouteWithIPv6(serverText, "off", false, false)
+	if !strings.Contains(injected, "Table = off") ||
+		!strings.Contains(injected, "ip route replace 10.99.0.2/32 dev %i") ||
+		!strings.Contains(injected, "ip route replace 192.168.88.0/24 dev %i") ||
+		strings.Contains(injected, "0.0.0.0/0 dev %i") ||
+		strings.Contains(injected, "POSTROUTING -o %i -j MASQUERADE") {
+		t.Fatalf("unexpected server auto-route injection:\n%s", injected)
+	}
+
+	manager.primaryCfg = "vps.conf"
+	manager.runningMeta = map[string]ConfigMeta{
+		"vps.conf":    clientCfg,
+		"server.conf": serverCfg,
+	}
+
+	ifaces := manager.IngressInterfaces()
+	if len(ifaces) != 1 || ifaces[0] != "server" {
+		t.Fatalf("expected [server] ingress interfaces, got %v", ifaces)
+	}
+
+	policy := NewPolicyEngine(dir, settings, nil, manager, logger)
+	policy.activeTunFn = func() string { return "vps" }
+	policy.detectRouteFn = func(string) (string, []netip.Prefix) { return "172.18.0.1", nil }
+	policy.ipv6PolicyFn = func() bool { return false }
+
+	liveRules := "250:\tfrom all iif eth0 lookup 210\n"
+	var cmds []string
+	var lastBatch string
+	policy.listIPRulesFn = func(string) (string, error) { return liveRules, nil }
+	policy.runBatchFn = func(script string) error {
+		lastBatch = script
+		return nil
+	}
+	policy.runCmdFn = func(name string, args ...string) error {
+		cmds = append(cmds, name+" "+strings.Join(args, " "))
+		return nil
+	}
+
+	if err := policy.ApplyRouting(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(lastBatch, "route replace throw 10.99.0.0/30 table 211") ||
+		!strings.Contains(lastBatch, "route replace throw 192.168.88.0/24 table 211") {
+		t.Fatalf("expected ingress prefixes thrown in policy table:\n%s", lastBatch)
+	}
+	joined := strings.Join(cmds, "\n")
+	if !strings.Contains(joined, "ip -4 rule add priority 251 iif eth0 lookup 211") ||
+		!strings.Contains(joined, "ip -4 rule add priority 251 iif server lookup 211") ||
+		!strings.Contains(joined, "ip -4 rule del priority 250 iif eth0 lookup 210") {
+		t.Fatalf("expected policy rules for eth0 and server, got:\n%s", joined)
+	}
+
+	// Stopping server.conf must clean up stale iif server rules on the next policy bank swap.
+	delete(manager.runningMeta, "server.conf")
+	cmds = nil
+	liveRules = "251:\tfrom all iif eth0 lookup 211\n251:\tfrom all iif server lookup 211\n250:\tfrom all iif server lookup 210\n"
+	if err := policy.ApplyRouting(); err != nil {
+		t.Fatal(err)
+	}
+	joined = strings.Join(cmds, "\n")
+	if !strings.Contains(joined, "ip -4 rule del priority 250 iif server lookup 210") ||
+		!strings.Contains(joined, "ip -4 rule del priority 251 iif server lookup 211") {
+		t.Fatalf("expected stale server rules removed, got:\n%s", joined)
+	}
+}

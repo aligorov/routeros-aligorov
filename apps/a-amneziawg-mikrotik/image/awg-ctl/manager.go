@@ -352,8 +352,13 @@ func (m *TunnelManager) listConfigs(requireInterfaces bool) ([]ConfigMeta, error
 	return out, nil
 }
 
-// selectStartConfigs: by default only ONE profile runs (the selected/first enabled one).
-// In Multi-Tunnel mode, all enabled configs start, with the selected active config placed FIRST (Primary -> table awg).
+func isServerConfig(cfg ConfigMeta) bool {
+	return strings.TrimSpace(cfg.ListenPort) != "" && strings.TrimSpace(cfg.Endpoint) == ""
+}
+
+// selectStartConfigs: by default only the selected/first enabled client profile runs
+// alongside any enabled inbound server profiles (ListenPort without Endpoint).
+// In Multi-Tunnel mode, all enabled configs start, with the active client profile placed FIRST (Primary -> table awg).
 func selectStartConfigs(cfgs []ConfigMeta, active string, multi bool) []ConfigMeta {
 	if len(cfgs) == 0 {
 		return cfgs
@@ -367,6 +372,41 @@ func selectStartConfigs(cfgs []ConfigMeta, active string, multi bool) []ConfigMe
 	if len(enabled) == 0 {
 		return nil
 	}
+
+	var primary *ConfigMeta
+	for i := range enabled {
+		if enabled[i].Name == active && !isServerConfig(enabled[i]) {
+			primary = &enabled[i]
+			break
+		}
+	}
+	if primary == nil {
+		for i := range enabled {
+			if !isServerConfig(enabled[i]) {
+				primary = &enabled[i]
+				break
+			}
+		}
+	}
+
+	var ordered []ConfigMeta
+	if primary != nil {
+		ordered = append(ordered, *primary)
+		if multi {
+			for _, c := range enabled {
+				if c.Name != primary.Name && !isServerConfig(c) {
+					ordered = append(ordered, c)
+				}
+			}
+		}
+		for _, c := range enabled {
+			if isServerConfig(c) {
+				ordered = append(ordered, c)
+			}
+		}
+		return ordered
+	}
+
 	if !multi {
 		for _, c := range enabled {
 			if c.Name == active {
@@ -375,7 +415,6 @@ func selectStartConfigs(cfgs []ConfigMeta, active string, multi bool) []ConfigMe
 		}
 		return enabled[:1]
 	}
-	var ordered []ConfigMeta
 	for _, c := range enabled {
 		if c.Name == active {
 			ordered = append(ordered, c)
@@ -521,6 +560,9 @@ func (m *TunnelManager) switchPrimaryFastOp(name string) error {
 	if disabled || !managed {
 		return fmt.Errorf("target %s is not a running, enabled profile", name)
 	}
+	if isServerConfig(target) {
+		return fmt.Errorf("cannot use inbound WG server profile %s as primary egress tunnel", name)
+	}
 	if prevPrimary == name {
 		return nil
 	}
@@ -561,7 +603,7 @@ func (m *TunnelManager) switchPrimaryFastOp(name string) error {
 			}
 		}
 		if lanIface != "" {
-			if err := m.ensurePrimaryRule(false, lanIface); err != nil {
+			if err := m.syncPrimaryRulesForFamily(false); err != nil {
 				return rollback(err)
 			}
 		}
@@ -576,7 +618,7 @@ func (m *TunnelManager) switchPrimaryFastOp(name string) error {
 				}
 			}
 			if lanIface != "" {
-				if err := m.ensurePrimaryRule(true, lanIface); err != nil {
+				if err := m.syncPrimaryRulesForFamily(true); err != nil {
 					return rollback(err)
 				}
 			}
@@ -652,6 +694,78 @@ func (m *TunnelManager) ProbeMarkForInterface(iface string) int {
 		return ProxyDNSFwmark
 	}
 	return 0
+}
+
+// IngressInterfaces returns running inbound WireGuard/AWG server interfaces
+// whose packets should pass through PolicyEngine and primary egress routing.
+func (m *TunnelManager) IngressInterfaces() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var ifaces []string
+	for name, cfg := range m.runningMeta {
+		if name == m.primaryCfg || cfg.HasTable || !isServerConfig(cfg) {
+			continue
+		}
+		ifc := strings.TrimSpace(cfg.Interface)
+		if ifc == "" || ifc == m.lanIface {
+			continue
+		}
+		ifaces = append(ifaces, ifc)
+	}
+	slices.Sort(ifaces)
+	return ifaces
+}
+
+func (m *TunnelManager) ruleIngressInterfaces() []string {
+	var out []string
+	seen := map[string]bool{}
+	if m.lanIface != "" {
+		out = append(out, m.lanIface)
+		seen[m.lanIface] = true
+	}
+	for _, ifc := range m.IngressInterfaces() {
+		if !seen[ifc] {
+			seen[ifc] = true
+			out = append(out, ifc)
+		}
+	}
+	return out
+}
+
+// IngressPrefixes returns masked interface and peer CIDRs for running server tunnels
+// so policy tables throw them back to main instead of routing replies out WAN/VPN.
+func (m *TunnelManager) IngressPrefixes() (v4, v6 []netip.Prefix) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	seen := map[netip.Prefix]bool{}
+	add := func(raw string) {
+		p, err := netip.ParsePrefix(strings.TrimSpace(raw))
+		if err != nil || !p.IsValid() || p.Bits() == 0 {
+			return
+		}
+		p = p.Masked()
+		if seen[p] {
+			return
+		}
+		seen[p] = true
+		if p.Addr().Is4() {
+			v4 = append(v4, p)
+		} else {
+			v6 = append(v6, p)
+		}
+	}
+	for name, cfg := range m.runningMeta {
+		if name == m.primaryCfg || cfg.HasTable || !isServerConfig(cfg) {
+			continue
+		}
+		for _, part := range strings.Split(cfg.Address, ",") {
+			add(part)
+		}
+		for _, cidr := range cfg.AllowedIPs {
+			add(cidr)
+		}
+	}
+	return v4, v6
 }
 
 func (m *TunnelManager) InterfaceStartedAt(iface string) time.Time {
@@ -1072,6 +1186,9 @@ func (m *TunnelManager) injectAutoRouteWithIPv6(text string, table string, prima
 	if meta.HasTable {
 		return text
 	}
+	if !primary && isServerConfig(meta) {
+		return injectServerAutoRoute(text, meta, ipv6Enabled)
+	}
 
 	var lines []string
 	lines = append(lines,
@@ -1118,6 +1235,61 @@ func (m *TunnelManager) injectAutoRouteWithIPv6(text string, table string, prima
 		}
 	}
 
+	block := strings.Join(lines, "\n")
+	rawLines := strings.Split(normalizeLF(text), "\n")
+	var out []string
+	inserted := false
+	for _, l := range rawLines {
+		out = append(out, l)
+		if !inserted && strings.TrimSpace(l) == "[Interface]" {
+			out = append(out, block)
+			inserted = true
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func injectServerAutoRoute(text string, meta ConfigMeta, ipv6Enabled bool) string {
+	var lines []string
+	lines = append(lines,
+		"PostUp = iptables -C FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -A FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+		"PostUp = iptables -C FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -A FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+		"PostDown = iptables -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu || true",
+		"PostDown = iptables -D FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu || true",
+	)
+	hasV6 := strings.Contains(meta.Address, ":") || slices.ContainsFunc(meta.AllowedIPs, func(cidr string) bool { return strings.Contains(cidr, ":") })
+	if ipv6Enabled && hasV6 {
+		lines = append(lines,
+			"PostUp = ip6tables -C FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || ip6tables -A FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+			"PostUp = ip6tables -C FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || ip6tables -A FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+			"PostDown = ip6tables -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true",
+			"PostDown = ip6tables -D FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true",
+		)
+	}
+	lines = append(lines, "Table = off")
+	seen := map[string]bool{}
+	for _, raw := range meta.AllowedIPs {
+		p, err := netip.ParsePrefix(strings.TrimSpace(raw))
+		if err != nil || !p.IsValid() || p.Bits() == 0 {
+			continue
+		}
+		cidr := p.String()
+		if seen[cidr] {
+			continue
+		}
+		seen[cidr] = true
+		if p.Addr().Is4() {
+			lines = append(lines,
+				fmt.Sprintf("PostUp = ip route replace %s dev %%i || true", cidr),
+				fmt.Sprintf("PostDown = ip route del %s dev %%i 2>/dev/null || true", cidr),
+			)
+		} else if ipv6Enabled {
+			lines = append(lines,
+				fmt.Sprintf("PostUp = ip -6 route replace %s dev %%i 2>/dev/null || true", cidr),
+				fmt.Sprintf("PostDown = ip -6 route del %s dev %%i 2>/dev/null || true", cidr),
+			)
+		}
+	}
 	block := strings.Join(lines, "\n")
 	rawLines := strings.Split(normalizeLF(text), "\n")
 	var out []string
@@ -1204,16 +1376,19 @@ func (m *TunnelManager) startPlanOp(plan []BackupProfile) error {
 		cfg := parseConfigMeta(profile.Name, profile.Content)
 		m.setApplying(true, "Запуск "+cfg.Name)
 		content := profile.Content
-		isPrimary := (startedCount == 0)
+		isServer := isServerConfig(cfg)
+		isPrimary := (startedCount == 0 && !isServer)
 		probeNum := probeTableBase + startedCount
 		table := "awg"
-		if !isPrimary {
+		if isServer {
+			table = "off"
+		} else if !isPrimary {
 			table = strconv.Itoa(probeNum)
 		}
 		prepared := m.prepareRuntimeConfig(cfg.Name, normalizeLF(content), table, isPrimary)
 		runPath := filepath.Join(m.runDir, cfg.Name)
 		probeMark := 0
-		if multi && ipCmd != nil {
+		if multi && ipCmd != nil && !isServer {
 			probeMark = 0x201 + startedCount
 			prepared = probeMarkComment + strconv.Itoa(probeMark) + "\n" + prepared
 		}
@@ -1249,7 +1424,7 @@ func (m *TunnelManager) startPlanOp(plan []BackupProfile) error {
 			m.mu.Unlock()
 			m.logger.Logf("ERROR starting %s: %v", cfg.Name, err)
 			firstErr = errors.Join(firstErr, fmt.Errorf("start %s: %w", cfg.Name, err))
-			if !multi {
+			if !multi && isPrimary {
 				break
 			}
 			continue
@@ -1268,7 +1443,19 @@ func (m *TunnelManager) startPlanOp(plan []BackupProfile) error {
 			m.ifaceMark[cfg.Interface] = probeMark
 		}
 		m.mu.Unlock()
-		startedCount++
+		if !isServer {
+			startedCount++
+		}
+	}
+
+	if autoRoute && m.lanIface != "" && m.ipCmdFn != nil {
+		m.mu.Lock()
+		pName := m.primaryCfg
+		pMeta, hasPrimary := m.runningMeta[pName]
+		m.mu.Unlock()
+		if hasPrimary && !pMeta.HasTable {
+			firstErr = errors.Join(firstErr, m.syncPrimaryRules(pMeta))
+		}
 	}
 
 	return firstErr

@@ -141,7 +141,19 @@ func (m *TunnelManager) applyTunnelPlan(primary, required string, boot bool) err
 	multi := m.multiTunnel
 	m.mu.Unlock()
 	if !multi && len(recovery) > 1 {
-		recovery = recovery[:1]
+		kept := make([]BackupProfile, 0, len(recovery))
+		hasClient := false
+		for _, p := range recovery {
+			if isServerConfig(parseConfigMeta(p.Name, p.Content)) {
+				kept = append(kept, p)
+				continue
+			}
+			if !hasClient {
+				kept = append(kept, p)
+				hasClient = true
+			}
+		}
+		recovery = kept
 	}
 	useCheckpoint := boot && pending && len(recovery) > 0
 	plan := recovery
@@ -251,7 +263,7 @@ func (m *TunnelManager) ensureIPv6Fallback() error {
 // Confirm the kernel installed the default routes requested by this primary.
 // A split-tunnel or operator-managed Table has no such default-route contract.
 func (m *TunnelManager) verifyPrimaryRoutes(cfg ConfigMeta) error {
-	if cfg.HasTable || m.lanIface == "" || m.ipCmdFn == nil {
+	if cfg.HasTable || isServerConfig(cfg) || m.lanIface == "" || m.ipCmdFn == nil {
 		return nil
 	}
 	m.mu.Lock()
@@ -283,7 +295,7 @@ func (m *TunnelManager) verifyPrimaryRoutes(cfg ConfigMeta) error {
 		if strings.TrimSpace(out) == "" {
 			return fmt.Errorf("missing route %s via %s in table awg", cidr, cfg.Interface)
 		}
-		if err := m.ensurePrimaryRule(len(args) > 0, m.lanIface); err != nil {
+		if err := m.syncPrimaryRulesForFamily(len(args) > 0); err != nil {
 			return err
 		}
 	}
@@ -415,4 +427,60 @@ func (m *TunnelManager) ensurePrimaryRule(ipv6 bool, lan string) error {
 		}
 	}
 	return m.ipCmdFn(append(family, "rule", "add", "priority", "300", "from", "all", "iif", lan, "lookup", "awg")...)
+}
+
+func (m *TunnelManager) syncPrimaryRules(primaryCfg ConfigMeta) error {
+	var errs []error
+	for _, cidr := range primaryCfg.AllowedIPs {
+		switch cidr {
+		case "0.0.0.0/0":
+			errs = append(errs, m.syncPrimaryRulesForFamily(false))
+		case "::/0":
+			if isRuntimeIPv6Active() {
+				errs = append(errs, m.syncPrimaryRulesForFamily(true))
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (m *TunnelManager) syncPrimaryRulesForFamily(ipv6 bool) error {
+	var family []string
+	if ipv6 {
+		family = []string{"-6"}
+	}
+	desired := m.ruleIngressInterfaces()
+	desiredSet := make(map[string]bool, len(desired))
+	for _, ifc := range desired {
+		desiredSet[ifc] = true
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultIPTimeout)
+	out, err := m.runCmdFn(ctx, "ip", append(family, "rule", "show", "priority", "300")...)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("inspect primary routing rules: %w", err)
+	}
+
+	present := map[string]bool{}
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 7 && fields[1] == "from" && fields[2] == "all" && fields[3] == "iif" && fields[5] == "lookup" && (fields[6] == "awg" || fields[6] == "103") {
+			ifc := fields[4]
+			if desiredSet[ifc] {
+				present[ifc] = true
+				continue
+			}
+			_ = m.ipCmdFn(append(family, "rule", "del", "priority", "300", "from", "all", "iif", ifc, "lookup", fields[6])...)
+		}
+	}
+	for _, ifc := range desired {
+		if present[ifc] {
+			continue
+		}
+		if err := m.ipCmdFn(append(family, "rule", "add", "priority", "300", "from", "all", "iif", ifc, "lookup", "awg")...); err != nil {
+			return err
+		}
+	}
+	return nil
 }

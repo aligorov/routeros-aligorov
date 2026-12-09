@@ -62,8 +62,15 @@ func runIPv6Batch(script string) error {
 	})
 }
 
-func (p *PolicyEngine) changePolicyRule(family, verb, lanIface string, bank int) error {
-	return p.runCmdFn("ip", family, "rule", verb, "priority", policyPriorities[bank], "iif", lanIface, "lookup", policyTables[bank])
+func (p *PolicyEngine) ingressIfaces() []string {
+	if p.mgr == nil {
+		return nil
+	}
+	return p.mgr.ruleIngressInterfaces()
+}
+
+func (p *PolicyEngine) changePolicyRule(family, verb, iface string, bank int) error {
+	return p.runCmdFn("ip", family, "rule", verb, "priority", policyPriorities[bank], "iif", iface, "lookup", policyTables[bank])
 }
 
 func (p *PolicyEngine) inspectPolicyRules(family, lanIface string, state *policyRoutingState) error {
@@ -169,33 +176,44 @@ func matchesForwardGuard(line, iface string) bool {
 }
 
 func (p *PolicyEngine) installForwardGuardLocked() error {
-	var installed []int
+	type guardEntry struct {
+		familyIdx int
+		iface     string
+	}
+	ifaces := p.ingressIfaces()
+	var installed []guardEntry
 	for i, family := range policyFamilies {
 		if i == 1 && !p.ipv6PolicyFn() {
 			break
 		}
 		rules, err := p.listIPRulesFn(family)
 		if err == nil {
-			p.forwardGuard[i] = false
-			for _, line := range strings.Split(rules, "\n") {
-				if matchesForwardGuard(line, p.mgr.lanIface) {
-					p.forwardGuard[i] = true
-					break
+			allPresent := true
+			for _, ifc := range ifaces {
+				present := false
+				for _, line := range strings.Split(rules, "\n") {
+					if matchesForwardGuard(line, ifc) {
+						present = true
+						break
+					}
+				}
+				if !present {
+					if addErr := p.changeForwardGuard("add", family, ifc); addErr != nil {
+						err = addErr
+						allPresent = false
+						break
+					}
+					installed = append(installed, guardEntry{familyIdx: i, iface: ifc})
 				}
 			}
-			if !p.forwardGuard[i] {
-				if err = p.changeForwardGuard("add", family); err == nil {
-					p.forwardGuard[i] = true
-					installed = append(installed, i)
-				}
-			}
+			p.forwardGuard[i] = allPresent
 		}
 		if err != nil {
 			for _, previous := range installed {
-				if rollbackErr := p.changeForwardGuard("del", policyFamilies[previous]); rollbackErr != nil {
+				if rollbackErr := p.changeForwardGuard("del", policyFamilies[previous.familyIdx], previous.iface); rollbackErr != nil {
 					err = errors.Join(err, rollbackErr)
 				} else {
-					p.forwardGuard[previous] = false
+					p.forwardGuard[previous.familyIdx] = false
 				}
 			}
 			return fmt.Errorf("apply %s forwarding guard: %w", family, err)
@@ -204,32 +222,51 @@ func (p *PolicyEngine) installForwardGuardLocked() error {
 	return nil
 }
 
-func (p *PolicyEngine) changeForwardGuard(verb, family string) error {
-	return p.runCmdFn("ip", family, "rule", verb, "priority", policyForwardGuardPriority, "iif", p.mgr.lanIface, "unreachable")
+func (p *PolicyEngine) changeForwardGuard(verb, family, iface string) error {
+	return p.runCmdFn("ip", family, "rule", verb, "priority", policyForwardGuardPriority, "iif", iface, "unreachable")
 }
 
 func (p *PolicyEngine) releaseForwardGuardLocked() error {
 	var errs []error
+	ifaces := p.ingressIfaces()
 	for i, family := range policyFamilies {
-		if !p.forwardGuard[i] && (i == 0 || p.ipv6PolicyFn()) {
+		var toDelete []string
+		if i == 0 || p.ipv6PolicyFn() {
 			rules, err := p.listIPRulesFn(family)
 			if err != nil {
 				errs = append(errs, err)
 				continue
 			}
+			seen := map[string]bool{}
 			for _, line := range strings.Split(rules, "\n") {
-				if matchesForwardGuard(line, p.mgr.lanIface) {
-					p.forwardGuard[i] = true
-					break
+				fields := strings.Fields(line)
+				if len(fields) == 6 && fields[0] == policyForwardGuardPriority+":" && fields[1] == "from" && fields[2] == "all" && fields[3] == "iif" && fields[5] == "unreachable" {
+					if !seen[fields[4]] {
+						seen[fields[4]] = true
+						toDelete = append(toDelete, fields[4])
+					}
+				}
+			}
+			for _, ifc := range ifaces {
+				if !seen[ifc] {
+					for _, line := range strings.Split(rules, "\n") {
+						if matchesForwardGuard(line, ifc) {
+							toDelete = append(toDelete, ifc)
+							break
+						}
+					}
 				}
 			}
 		}
-		if p.forwardGuard[i] {
-			if err := p.changeForwardGuard("del", family); err != nil {
+		hadErr := false
+		for _, ifc := range toDelete {
+			if err := p.changeForwardGuard("del", family, ifc); err != nil {
 				errs = append(errs, err)
-			} else {
-				p.forwardGuard[i] = false
+				hadErr = true
 			}
+		}
+		if !hadErr {
+			p.forwardGuard[i] = false
 		}
 	}
 	return errors.Join(errs...)
@@ -249,9 +286,11 @@ func (p *PolicyEngine) applyRoutingLocked() error {
 	// The entrypoint disables forwarding in IPv4-only mode. Keep a scoped
 	// forwarding rule as a second guard where IPv6 firewall support is available.
 	if strings.EqualFold(configValue("AWG_ENABLE_IPV6", "on"), "off") {
-		filters := []string{"FORWARD", "-i", lanIface, "-m", "comment", "--comment", "awg-ctl:ipv4-only", "-j", "DROP"}
-		if err := p.runCmdFn("ip6tables", append([]string{"-C"}, filters...)...); err != nil {
-			_ = p.runCmdFn("ip6tables", append([]string{"-I"}, filters...)...)
+		for _, inIface := range p.ingressIfaces() {
+			filters := []string{"FORWARD", "-i", inIface, "-m", "comment", "--comment", "awg-ctl:ipv4-only", "-j", "DROP"}
+			if err := p.runCmdFn("ip6tables", append([]string{"-C"}, filters...)...); err != nil {
+				_ = p.runCmdFn("ip6tables", append([]string{"-I"}, filters...)...)
+			}
 		}
 	}
 
@@ -265,12 +304,15 @@ func (p *PolicyEngine) applyRoutingLocked() error {
 	p.mu.Unlock()
 
 	gw4, connected4 := p.detectRouteFn(lanIface)
+	inV4, inV6 := p.mgr.IngressPrefixes()
+	connected4 = append(connected4, inV4...)
 	gateways := []string{gw4}
 	connected := [][]netip.Prefix{connected4}
 	families := []string{"-4"}
 	batch := []func(string) error{p.runBatchFn}
 	if p.ipv6PolicyFn() {
 		gw6, connected6 := p.detectRoute6Fn(lanIface)
+		connected6 = append(connected6, inV6...)
 		gateways = append(gateways, gw6)
 		connected = append(connected, connected6)
 		families = append(families, "-6")
@@ -374,13 +416,65 @@ func (p *PolicyEngine) applyRoutingLocked() error {
 }
 
 func (p *PolicyEngine) activatePolicyBank(family, lanIface string, desired, current int) error {
-	if err := p.changePolicyRule(family, "add", lanIface, desired); err != nil {
-		return fmt.Errorf("select %s table %s: %w", family, policyTables[desired], err)
+	ifaces := p.ingressIfaces()
+	if len(ifaces) == 0 && lanIface != "" {
+		ifaces = []string{lanIface}
+	}
+	desiredSet := make(map[string]bool, len(ifaces))
+	for _, ifc := range ifaces {
+		desiredSet[ifc] = true
+	}
+
+	presentDesired := map[string]bool{}
+	var staleDesired []string
+	var activeCurrent []string
+	if rules, err := p.listIPRulesFn(family); err == nil {
+		for _, line := range strings.Split(rules, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 7 || fields[1] != "from" || fields[2] != "all" || fields[3] != "iif" || fields[5] != "lookup" {
+				continue
+			}
+			prio := strings.TrimSuffix(fields[0], ":")
+			ifc := fields[4]
+			tbl := fields[6]
+			if prio == policyPriorities[desired] && tbl == policyTables[desired] {
+				if desiredSet[ifc] {
+					presentDesired[ifc] = true
+				} else {
+					staleDesired = append(staleDesired, ifc)
+				}
+			} else if current >= 0 && prio == policyPriorities[current] && tbl == policyTables[current] {
+				activeCurrent = append(activeCurrent, ifc)
+			}
+		}
+	} else if current >= 0 && lanIface != "" {
+		activeCurrent = []string{lanIface}
+	}
+
+	var added []string
+	for _, ifc := range ifaces {
+		if presentDesired[ifc] {
+			continue
+		}
+		if err := p.changePolicyRule(family, "add", ifc, desired); err != nil {
+			for _, prev := range added {
+				err = errors.Join(err, p.changePolicyRule(family, "del", prev, desired))
+			}
+			return fmt.Errorf("select %s table %s: %w", family, policyTables[desired], err)
+		}
+		added = append(added, ifc)
+	}
+	for _, ifc := range staleDesired {
+		_ = p.changePolicyRule(family, "del", ifc, desired)
 	}
 	if current >= 0 {
-		if err := p.changePolicyRule(family, "del", lanIface, current); err != nil {
-			return errors.Join(fmt.Errorf("deselect %s table %s: %w", family, policyTables[current], err),
-				p.changePolicyRule(family, "del", lanIface, desired))
+		for _, ifc := range activeCurrent {
+			if err := p.changePolicyRule(family, "del", ifc, current); err != nil {
+				for _, prev := range added {
+					err = errors.Join(err, p.changePolicyRule(family, "del", prev, desired))
+				}
+				return errors.Join(fmt.Errorf("deselect %s table %s: %w", family, policyTables[current], err))
+			}
 		}
 	}
 	return nil
