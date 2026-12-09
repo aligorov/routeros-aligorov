@@ -291,6 +291,16 @@
       </div>
       <div id="qrBox" style="margin-top:12px"></div>
     </div>
+
+    <section class="card" id="wgGatewayCard" aria-labelledby="wgGatewayTitle" tabindex="-1">
+      <div class="section-head" style="margin-bottom:0">
+        <div>
+          <h2 id="wgGatewayTitle" style="margin:0">WG-шлюз до контейнера (для MikroTik в режиме «Шлюз»)</h2>
+          <div class="mut" id="wgGwTabSummary">Подключение роутера MikroTik по WireGuard к контейнеру настраивается в разделе <strong>Настройки → RouterOS → Режим «Шлюз»</strong>.</div>
+        </div>
+        <button type="button" class="primary sm" onclick="openWGGatewayCard()">Настроить WG в режиме «Шлюз» →</button>
+      </div>
+    </section>
   </div>
 
   <!-- KEYGEN & VPS CLIENT MANAGER -->
@@ -513,6 +523,50 @@
         <p class="mut settings-note" id="rosModeHint"></p>
       </div>
       <p class="settings-note mut hide" id="rosModeDraft" role="status" style="color:var(--warn)"></p>
+
+      <div id="rosSetGatewayBox" class="settings-group" style="padding:12px;border:1px solid var(--bd);border-radius:10px;background:rgba(255,255,255,.02);margin-bottom:12px">
+        <div class="row" style="justify-content:space-between;margin-bottom:8px">
+          <div>
+            <strong style="font-size:.94rem">Подключение MikroTik к контейнеру по WireGuard (WG-шлюз)</strong>
+            <div class="mut" style="font-size:.82rem">Для Docker на отдельном сервере: MikroTik поднимает обычный WireGuard до порта :51821 контейнера, а весь трафик из WG идёт через GeoSite/GeoIP и основной VPS-туннель. (Если контейнер запущен локально через veth/macvlan — используйте «Подключение к RouterOS» ниже.)</div>
+          </div>
+          <div id="wgGwStatusPill"><span class="badge dim">проверка…</span></div>
+        </div>
+        <div id="wgGwLiveInfo" class="mut" style="margin-bottom:10px;padding:8px 10px;border-radius:8px;background:var(--sub);border:1px solid var(--bd)">Определение статуса WG-сервера…</div>
+        <div class="grid" style="margin-bottom:10px">
+          <div><label class="mut" for="wgGwEndpoint">Endpoint контейнера (IP/домен:порт)</label><input id="wgGwEndpoint" placeholder="10.10.21.8:51821"></div>
+          <div><label class="mut" for="wgGwProfile">Профиль сервера</label><input id="wgGwProfile" value="server.conf" maxlength="20"></div>
+          <div><label class="mut" for="wgGwSrvIP">IP контейнера в WG</label><input id="wgGwSrvIP" value="10.99.0.1/30"></div>
+          <div><label class="mut" for="wgGwCliIP">IP MikroTik в WG</label><input id="wgGwCliIP" value="10.99.0.2/30"></div>
+          <div><label class="mut" for="wgGwPort">ListenPort внутри контейнера</label><input id="wgGwPort" value="51820" type="number" min="1" max="65535"></div>
+          <div><label class="mut" for="wgGwLanCIDRs">Подсети LAN MikroTik (опц., без NAT)</label><input id="wgGwLanCIDRs" placeholder="напр. 192.168.88.0/24"></div>
+        </div>
+        <div class="grid" style="margin-bottom:10px">
+          <div><label class="mut" for="wgGwCustomCliPub">PublicKey с MikroTik (опц., если ключи уже на роутере)</label><input id="wgGwCustomCliPub" placeholder="Пусто — сгенерировать ключи автоматически"></div>
+        </div>
+        <label class="chk" style="margin-bottom:12px"><input type="checkbox" id="wgGwPlainWG" checked> Обычный WireGuard (без AWG-обфускации — нужен для MikroTik)</label>
+        <div class="row" style="margin-bottom:8px">
+          <button type="button" class="primary" id="btnWgGwApply" onclick="setupWGGateway(this)">Создать WG-сервер и скрипт MikroTik</button>
+          <span class="mut" id="wgGwMsg" role="status"></span>
+        </div>
+        <div id="wgGwOutputBox" class="hide" style="margin-top:10px;padding:12px;border-radius:8px;background:var(--sub);border:1px solid var(--bd)">
+          <div class="row" style="justify-content:space-between;margin-bottom:6px">
+            <strong style="font-size:.9rem">Команды для терминала MikroTik (RouterOS v7)</strong>
+            <button type="button" class="sm" onclick="copyText(document.getElementById('wgGwRosScript').textContent, 'Скрипт MikroTik скопирован')">Копировать скрипт</button>
+          </div>
+          <pre id="wgGwRosScript" style="margin:0 0 10px 0;padding:10px;border-radius:6px;background:var(--bg);border:1px solid var(--bd);overflow-x:auto;font-size:.78rem;white-space:pre-wrap;word-break:break-all"></pre>
+          <div class="mut" id="wgGwKeySummary" style="margin-bottom:8px;font-size:.82rem"></div>
+          <details id="wgGwClientDetails" class="hide">
+            <summary style="cursor:pointer;font-size:.84rem;color:var(--mut)">Клиентский .conf и QR-код (для телефона/ПК)</summary>
+            <textarea id="wgGwCliConf" style="margin-top:8px;min-height:140px" readonly></textarea>
+            <div class="row" style="margin-top:6px">
+              <button type="button" class="sm" onclick="copyText(document.getElementById('wgGwCliConf').value, '.conf скопирован')">Копировать .conf</button>
+              <button type="button" class="sm" onclick="showQRForText(document.getElementById('wgGwCliConf').value, 'wgGwQR')">Показать QR</button>
+            </div>
+            <div id="wgGwQR" style="margin-top:8px"></div>
+          </details>
+        </div>
+      </div>
 
       <div id="rosSetAddrListBox" class="grid" style="margin-bottom:12px">
         <div><label class="mut" for="setRosAL">Список адресов</label><input id="setRosAL" placeholder="AmneziaWGRoS"></div>
@@ -1255,6 +1309,14 @@ function openSettingsSection(id) {
   requestAnimationFrame(() => jumpToSettingsSection(id));
 }
 
+function openWGGatewayCard() {
+  openSettingsSection('settingsRouterOS');
+  const box = document.getElementById('rosSetGatewayBox');
+  if (box && !box.classList.contains('hide')) {
+    requestAnimationFrame(() => box.scrollIntoView({ block: 'nearest' }));
+  }
+}
+
 let authState = { ready: false, mode: 'login', source: '', authenticated: false, via: '', termEnabled: false };
 
 function openAuthModal(mode, errMsg = '', defUser = '') {
@@ -1706,11 +1768,20 @@ function renderRouterOverview(ros) {
   document.getElementById('rulesRouterMode').textContent = modeLabel;
   document.getElementById('rosSetInfo').textContent = [modeLabel, router].filter(Boolean).join(' · ');
 
+  const srvWG = (lastStatus?.configs || []).find(c => !c.endpoint && c.listen_port);
+  const srvLive = srvWG && (lastStatus?.interfaces || []).find(i => i.name === srvWG.interface);
   const facts = [
     ['Режим', modeLabel],
-    ['Роутер', router || ros.url || (ros.enabled ? 'API настроен' : 'API не настроен')],
+    ['Роутер', router || ros.url || (srvLive ? `WG-сервер ${srvLive.name} (:${srvLive.listen_port})` : (ros.enabled ? 'API настроен' : 'API не настроен'))],
     ['Шлюз AWG', ros.gateway_ip || '—'],
   ];
+  if (mode === 'gateway' && srvWG) {
+    const p = srvLive && srvLive.peers && srvLive.peers[0];
+    const wgTxt = srvLive
+      ? `${srvWG.name} (:${srvLive.listen_port})${p && p.handshake_age_sec >= 0 ? ` · Handshake ${p.handshake_age_sec}s` : ' · ждёт MikroTik'}`
+      : `${srvWG.name} (не поднят)`;
+    facts.push(['WG до контейнера', wgTxt]);
+  }
   const notices = [];
   if (mode === 'bgp') {
     const states = {established:'Установлена', connecting:'Подключение', error:'Ошибка', disabled:'Выключена', listening:'Ожидание', idle:'Ожидание'};
@@ -1995,6 +2066,7 @@ async function refresh(manual = false, btn = null) {
             <span class="mut">${c.priority ? '#' + c.priority : '—'}</span>
             <strong>${esc(c.name)}</strong>
             ${c.primary ? '<span class="badge info">PRIMARY</span>' : (c.active ? '<span class="badge ok">UP</span>' : '')}
+            ${(!c.endpoint && c.listen_port) ? `<span class="badge info">WG-СЕРВЕР :${esc(c.listen_port)}</span>` : ''}
             ${h ? stateBadge(h) : ''}
             ${c.table ? `<span class="badge dim">tbl ${esc(c.table)}</span>` : ''}
             <span class="mut">${esc(c.endpoint || c.address || '')}</span>
@@ -2016,7 +2088,8 @@ async function refresh(manual = false, btn = null) {
       }
     }
 
-    // 7. Logs
+    // 7. Logs & WG Gateway card state
+    refreshWGGatewayCard(st);
     const logsRaw = (st.logs || []).join('\n');
     if (logsRaw !== snap.logs) {
       snap.logs = logsRaw;
@@ -2430,11 +2503,246 @@ async function applyGeneratedServer(btn) {
   if (!confirm('Сохранить server.conf и активировать его на роутере?')) return;
   await withBusy(btn, async () => {
     try {
-      await api('/api/configs/server.conf', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({content, apply:true}), timeoutMs:60000});
+      await api('/api/configs/server.conf', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({content, apply:true, keep_primary:true}), timeoutMs:60000});
       toast('server.conf применён');
       await refresh(true);
     } catch (e) { toast(e.message, 'bad'); }
   });
+}
+
+let wgGwLoadedProfileKey = '';
+let wgGwGeneratedSession = false;
+
+function initWGGatewayDefaults() {
+  const ep = document.getElementById('wgGwEndpoint');
+  if (ep && !ep.value.trim()) {
+    const h = (window.location.hostname || '').trim();
+    ep.value = (h && h !== 'localhost' && h !== '127.0.0.1' && h !== '::1') ? (h.includes(':') ? `[${h}]:51821` : `${h}:51821`) : '10.10.21.8:51821';
+  }
+}
+
+function splitEndpointHostPort(raw) {
+  const s = (raw || '').trim();
+  if (!s) return { host: '', port: '51821' };
+  const br = s.match(/^\[([^\]]+)\](?::(\d+))?$/);
+  if (br) return { host: br[1], port: br[2] || '51821' };
+  const idx = s.lastIndexOf(':');
+  if (idx > 0 && !s.slice(0, idx).includes(':')) {
+    return { host: s.slice(0, idx), port: s.slice(idx + 1) || '51821' };
+  }
+  return { host: s, port: '51821' };
+}
+
+function hostFromCIDR(cidr) {
+  return String(cidr || '').trim().split('/')[0].trim();
+}
+
+function buildMikrotikWGScript(opts) {
+  const { epHost, epPort, srvIP, cliIP, lanCIDRs, srvPub, psk, cliPriv } = opts;
+  const srvHost = hostFromCIDR(srvIP) || '10.99.0.1';
+  const privStr = cliPriv ? `"${cliPriv}"` : `"<PRIVATE_KEY_С_МИКРОТИКА>"`;
+  const pskLine = psk ? ` preshared-key="${psk}"` : '';
+  const hasLAN = !!(lanCIDRs && lanCIDRs.trim());
+  const natLine = hasLAN
+    ? `# Режим без NAT (подсети LAN указаны в AllowedIPs сервера): masquerade не обязателен\n# /ip/firewall/nat add chain=srcnat out-interface=wg-awg action=masquerade`
+    : `/ip/firewall/nat add chain=srcnat out-interface=wg-awg action=masquerade`;
+  return [
+    `# === Подключение MikroTik -> Docker контейнер (${epHost}:${epPort}) ===`,
+    `/interface/wireguard add name=wg-awg mtu=1340 private-key=${privStr}`,
+    `/interface/wireguard/peers add interface=wg-awg public-key="${srvPub}"${pskLine} endpoint-address=${epHost} endpoint-port=${epPort} allowed-address=0.0.0.0/0 persistent-keepalive=25`,
+    `/ip/address add address=${cliIP} interface=wg-awg`,
+    ``,
+    `# === Таблица маршрутизации в wg-awg ===`,
+    `/routing/table add name="AmneziaWGRoS" fib`,
+    `/ip/route add dst-address=0.0.0.0/0 gateway=wg-awg routing-table="AmneziaWGRoS"`,
+    `/ip/route add blackhole dst-address=0.0.0.0/0 distance=254 routing-table="AmneziaWGRoS"`,
+    natLine,
+    ``,
+    `# === Завернуть устройство (подставьте нужный IP) и указать DNS контейнера ===`,
+    `/routing/rule add src-address=192.168.88.50/32 action=lookup table=AmneziaWGRoS`,
+    `# DNS для срабатывания доменных правил («запрещёнка»): укажите клиентам или роутеру DNS = ${srvHost}`
+  ].join('\n');
+}
+
+function parseWGConfForPreview(text) {
+  const out = { address: '', listenPort: '', peerPub: '', psk: '', allowedIPs: '' };
+  let sec = '';
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#') || line.startsWith(';')) continue;
+    if (line.startsWith('[') && line.endsWith(']')) { sec = line.slice(1, -1).trim().toLowerCase(); continue; }
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const k = line.slice(0, eq).trim().toLowerCase();
+    const v = line.slice(eq + 1).trim();
+    if (sec === 'interface') {
+      if (k === 'address' && !out.address) out.address = v;
+      if (k === 'listenport' && !out.listenPort) out.listenPort = v;
+    } else if (sec === 'peer') {
+      if (k === 'publickey' && !out.peerPub) out.peerPub = v;
+      if (k === 'presharedkey' && !out.psk) out.psk = v;
+      if (k === 'allowedips' && !out.allowedIPs) out.allowedIPs = v;
+    }
+  }
+  return out;
+}
+
+function showWGGatewayResult(opts) {
+  const { epHost, epPort, srvIP, cliIP, lanCIDRs, srvPub, cliPub, psk, cliPriv, cliConfText, hintMsg } = opts;
+  const script = buildMikrotikWGScript({ epHost, epPort, srvIP, cliIP, lanCIDRs, srvPub, psk, cliPriv });
+  document.getElementById('wgGwRosScript').textContent = script;
+  const summaryParts = [];
+  if (srvPub) summaryParts.push(`Server PublicKey: <code>${esc(srvPub)}</code>`);
+  if (cliPub) summaryParts.push(`Client PublicKey: <code>${esc(cliPub)}</code>`);
+  if (psk) summaryParts.push(`PresharedKey: <code>${esc(psk)}</code>`);
+  if (hintMsg) summaryParts.push(esc(hintMsg));
+  document.getElementById('wgGwKeySummary').innerHTML = summaryParts.join(' &nbsp;|&nbsp; ');
+  const cliBox = document.getElementById('wgGwClientDetails');
+  if (cliConfText) {
+    document.getElementById('wgGwCliConf').value = cliConfText;
+    cliBox.classList.remove('hide');
+  } else {
+    document.getElementById('wgGwCliConf').value = '';
+    cliBox.classList.add('hide');
+    hideQRBox('wgGwQR');
+  }
+  document.getElementById('wgGwOutputBox').classList.remove('hide');
+}
+
+async function setupWGGateway(btn) {
+  initWGGatewayDefaults();
+  const epRaw = document.getElementById('wgGwEndpoint').value.trim();
+  const profileRaw = (document.getElementById('wgGwProfile').value.trim() || 'server.conf');
+  const profile = profileRaw.endsWith('.conf') ? profileRaw : profileRaw + '.conf';
+  const srvIP = document.getElementById('wgGwSrvIP').value.trim() || '10.99.0.1/30';
+  const cliIP = document.getElementById('wgGwCliIP').value.trim() || '10.99.0.2/30';
+  const port = document.getElementById('wgGwPort').value.trim() || '51820';
+  const lanCIDRs = document.getElementById('wgGwLanCIDRs').value.trim();
+  const customCliPub = document.getElementById('wgGwCustomCliPub').value.trim();
+  const plainWG = document.getElementById('wgGwPlainWG').checked;
+  const msg = document.getElementById('wgGwMsg');
+
+  const ep = splitEndpointHostPort(epRaw);
+  if (!ep.host) {
+    toast('Укажите Endpoint контейнера (например 10.10.21.8:51821)', 'bad');
+    return;
+  }
+  const cliHost = hostFromCIDR(cliIP);
+  if (!cliHost) {
+    toast('Укажите IP MikroTik в туннеле (например 10.99.0.2/30)', 'bad');
+    return;
+  }
+  const peerAllowed = [cliHost + '/32', ...lanCIDRs.split(',').map(s => s.trim()).filter(Boolean)].join(', ');
+  const srvDNS = hostFromCIDR(srvIP) || '10.99.0.1';
+
+  msg.textContent = 'Генерация ключей и запуск WG-сервера…';
+  await withBusy(btn, async () => {
+    try {
+      const k = await api('/api/keygen', { method: 'POST' });
+      const a = k.awg || {};
+      const awgBlock = plainWG ? '' : `\nJc = ${a.jc}\nJmin = ${a.jmin}\nJmax = ${a.jmax}\nS1 = ${a.s1}\nS2 = ${a.s2}\nH1 = ${a.h1}\nH2 = ${a.h2}\nH3 = ${a.h3}\nH4 = ${a.h4}`;
+      const cliPub = customCliPub || k.client_public;
+      const cliPriv = customCliPub ? '' : k.client_private;
+      const srvConf = `[Interface]\nAddress = ${srvIP}\nListenPort = ${port}\nPrivateKey = ${k.server_private}${awgBlock}\n\n[Peer]\nPublicKey = ${cliPub}\nPresharedKey = ${k.preshared_key}\nAllowedIPs = ${peerAllowed}\n`;
+      const cliConf = customCliPub ? '' : `[Interface]\nPrivateKey = ${cliPriv}\nAddress = ${cliIP}\nDNS = ${srvDNS}\nMTU = 1340${awgBlock}\n\n[Peer]\nPublicKey = ${k.server_public}\nPresharedKey = ${k.preshared_key}\nAllowedIPs = 0.0.0.0/0\nEndpoint = ${ep.host}:${ep.port}\nPersistentKeepalive = 25\n`;
+
+      await api('/api/configs/' + encodeURIComponent(profile), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: srvConf, apply: true, keep_primary: true }),
+        timeoutMs: 60000
+      });
+
+      wgGwGeneratedSession = true;
+      wgGwLoadedProfileKey = profile + '|' + k.server_public;
+      msg.textContent = `Применён ${profile}`;
+      showWGGatewayResult({
+        epHost: ep.host,
+        epPort: ep.port,
+        srvIP,
+        cliIP,
+        lanCIDRs,
+        srvPub: k.server_public,
+        cliPub,
+        psk: k.preshared_key,
+        cliPriv,
+        cliConfText: cliConf,
+        hintMsg: customCliPub ? 'Укажите PrivateKey вашего MikroTik в команде выше.' : 'Ключи сгенерированы и подставлены в скрипт — скопируйте в New Terminal на MikroTik.'
+      });
+      toast(`WG-сервер ${profile} запущен`, 'ok');
+      await refresh(true);
+    } catch (e) {
+      msg.textContent = 'Ошибка: ' + e.message;
+      toast('Ошибка настройки WG-сервера: ' + e.message, 'bad');
+    }
+  });
+}
+
+async function refreshWGGatewayCard(st) {
+  initWGGatewayDefaults();
+  const cfgs = st.configs || [];
+  const ifaces = st.interfaces || [];
+  const srvCfg = cfgs.find(c => !c.endpoint && c.listen_port && c.name === 'server.conf') ||
+    cfgs.find(c => !c.endpoint && c.listen_port);
+  const pillEl = document.getElementById('wgGwStatusPill');
+  const infoEl = document.getElementById('wgGwLiveInfo');
+  const tabSummary = document.getElementById('wgGwTabSummary');
+  if (!pillEl || !infoEl) return;
+
+  if (!srvCfg) {
+    pillEl.innerHTML = '<span class="badge dim">не настроен</span>';
+    infoEl.innerHTML = 'WG-сервер ещё не создан. Нажмите <strong>«Создать WG-сервер и скрипт MikroTik»</strong> ниже.';
+    if (tabSummary) tabSummary.innerHTML = 'Подключение роутера MikroTik по WireGuard к контейнеру настраивается в разделе <strong>Настройки → RouterOS → Режим «Шлюз»</strong>.';
+    wgGwLoadedProfileKey = '';
+    return;
+  }
+
+  const liveIfc = ifaces.find(i => i.name === srvCfg.interface);
+  if (liveIfc) {
+    const peer = (liveIfc.peers && liveIfc.peers[0]) || null;
+    const hsText = (peer && peer.handshake_age_sec >= 0) ? `Handshake: ${peer.handshake_age_sec}s назад (↓${fmtBytes(peer.rx_bytes)} ↑${fmtBytes(peer.tx_bytes)})` : 'ожидает подключения MikroTik';
+    pillEl.innerHTML = `<span class="badge ok">● АКТИВЕН :${esc(liveIfc.listen_port)}</span>`;
+    infoEl.innerHTML = `Профиль <strong>${esc(srvCfg.name)}</strong> (${esc(srvCfg.address || '')}) · Server PublicKey: <code>${esc(liveIfc.public_key)}</code> <button type="button" class="sm" style="margin-left:4px" onclick="copyText('${esc(liveIfc.public_key)}', 'PublicKey скопирован')">Копировать</button> · ${esc(hsText)}`;
+    if (tabSummary) tabSummary.innerHTML = `<span class="badge ok">● АКТИВЕН</span> <strong>${esc(srvCfg.name)}</strong> (:${esc(liveIfc.listen_port)}) · ${esc(hsText)}`;
+  } else {
+    pillEl.innerHTML = '<span class="badge warn">остановлен</span>';
+    infoEl.innerHTML = `Профиль <strong>${esc(srvCfg.name)}</strong> сохранён (${srvCfg.start_error ? esc(srvCfg.start_error) : 'интерфейс не поднят'}).`;
+    if (tabSummary) tabSummary.innerHTML = `<span class="badge warn">остановлен</span> <strong>${esc(srvCfg.name)}</strong>`;
+  }
+
+  const stateKey = srvCfg.name + '|' + (liveIfc ? liveIfc.public_key : 'down');
+  if (!wgGwGeneratedSession && wgGwLoadedProfileKey !== stateKey) {
+    wgGwLoadedProfileKey = stateKey;
+    try {
+      const r = await api('/api/configs/' + encodeURIComponent(srvCfg.name));
+      const parsed = parseWGConfForPreview(r.content || '');
+      const srvIP = parsed.address || srvCfg.address || '10.99.0.1/30';
+      const cliHost = hostFromCIDR((parsed.allowedIPs || '').split(',')[0]) || '10.99.0.2';
+      const cliIP = cliHost + '/30';
+      const extraLAN = (parsed.allowedIPs || '').split(',').slice(1).map(s => s.trim()).filter(Boolean).join(', ');
+      document.getElementById('wgGwProfile').value = srvCfg.name;
+      if (parsed.address) document.getElementById('wgGwSrvIP').value = parsed.address;
+      if (parsed.listenPort) document.getElementById('wgGwPort').value = parsed.listenPort;
+      document.getElementById('wgGwCliIP').value = cliIP;
+      if (extraLAN) document.getElementById('wgGwLanCIDRs').value = extraLAN;
+      const ep = splitEndpointHostPort(document.getElementById('wgGwEndpoint').value);
+      if (liveIfc && liveIfc.public_key) {
+        showWGGatewayResult({
+          epHost: ep.host || '10.10.21.8',
+          epPort: ep.port || '51821',
+          srvIP,
+          cliIP,
+          lanCIDRs: extraLAN,
+          srvPub: liveIfc.public_key,
+          cliPub: parsed.peerPub,
+          psk: parsed.psk,
+          cliPriv: '',
+          cliConfText: '',
+          hintMsg: 'PrivateKey клиента хранится только на MikroTik; при утере перегенерируйте кнопкой выше.'
+        });
+      }
+    } catch (_) {}
+  }
 }
 
 // --- Rules & Geo ---
@@ -3461,6 +3769,7 @@ function requireSavedRouterSettings() {
 function onSettingsROSModeChange() {
   const mode = document.getElementById('setRosMode').value;
   const ruleMode = mode === 'address_list' || mode === 'bgp';
+  document.getElementById('rosSetGatewayBox').classList.toggle('hide', mode !== 'gateway');
   document.getElementById('rosSetAddrListBox').classList.toggle('hide', mode !== 'address_list');
   document.getElementById('rosSetPolicyTable').classList.toggle('hide', mode !== 'address_list' && mode !== 'manual');
   document.getElementById('rosSetBGPBox').classList.toggle('hide', mode !== 'bgp');

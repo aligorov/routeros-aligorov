@@ -2,7 +2,7 @@
 
 Клиент и сервер **AmneziaWG 3.1** (`amneziawg-go v3.1.20260828` + `awg-quick v3.1.20260812`) для **MikroTik RouterOS (`/app`)** с современным **WebUI (`:8092`)**, одновременной работой нескольких туннелей (**Multi-Tunnel**), автоматическим переключением (**Auto-Failover**), маршрутизацией по **GeoSite / GeoIP**, встроенным **DoH DNS-форвардером (`:53`)**, **Telegram-уведомлениями** и 4-режимной синхронизацией с **RouterOS (Binary API `:8728/:8729`, REST API, Address-List + Mangle, BGP)**.
 
-- **Образ:** `ghcr.io/aligorov/routeros-aligorov/amneziawg-mikrotik:stable` (выпуск 1.7.27 для `linux/arm64` и `linux/amd64`). Образ выпуска доступен под тегом `:1.7.27`. Для отката доступен тег `:1.7.26`.
+- **Образ:** `ghcr.io/aligorov/routeros-aligorov/amneziawg-mikrotik:stable` (выпуск 1.7.29 для `linux/arm64` и `linux/amd64`). Образ выпуска доступен под тегом `:1.7.29`. Для отката доступен тег `:1.7.28`.
 - **WebUI:** `http://<ip-роутера>:8092` (кнопка **Open WebUI** в Winbox)
 - **Сеть:** `/app` автоматически создаёт выделенный `veth` (без ручной подготовки интерфейсов)
 - **Том:** `awg-config` → `/etc/amnezia/amneziawg` (настройки и профили в `awg-config.db`, служебные данные в `geo/` и `ros-dynamic.json`)
@@ -213,7 +213,7 @@ docker compose -f docker-compose.yml -f docker-compose.ipv6.yml up -d --build
 
 Контейнер в обычном `bridge` (`51821:51820/udp`) может сам выступать WireGuard-шлюзом для MikroTik (без `macvlan` и настроек на Linux-хосте):
 
-1. В WebUI (`Конфиги (.conf)` → **Локальный генератор ключей**) отметьте **«Обычный WireGuard (без AWG-обфускации — для MikroTik)»**, задайте `ListenPort = 51820`, `Address = 10.99.0.1/30`, добавьте при необходимости подсеть роутера в `AllowedIPs` сервера (например `10.99.0.2/32, 192.168.88.0/24`, без `0.0.0.0/0` на стороне сервера) и сохраните как `server.conf` (ваш основной VPS-профиль AWG 3.1 остаётся Primary `#1`).
+1. В WebUI (`Настройки → RouterOS → Режим маршрутизации: Шлюз` → **Подключение MikroTik к контейнеру по WireGuard**, либо со вкладки `Туннели`) нажмите **«Создать WG-сервер и скрипт MikroTik»** — контейнер сам создаст `server.conf` (обычный WireGuard без AWG-обфускации, ваш основной VPS-профиль AWG 3.1 останется Primary `#1`) и выдаст готовый скрипт для MikroTik.
 2. `awg-ctl` автоматически направит входящий трафик с такого серверного интерфейса (`ListenPort` без `Endpoint`) через правила GeoSite/GeoIP и основной туннель в VPS.
 3. На MikroTik подключитесь штатным `/interface/wireguard` к `<IP-сервера>:51821` (поставьте `MTU=1340`), а нужный трафик/устройства отправьте в этот WG-интерфейс и укажите DNS `10.99.0.1` (или `<IP-сервера>:53` при `--dns-port 53`).
 
