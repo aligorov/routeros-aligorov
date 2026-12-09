@@ -194,6 +194,7 @@ curl -fsSL https://raw.githubusercontent.com/aligorov/routeros-aligorov/main/app
 - `--dns-port 53` (или `5353`) — опубликовать встроенный DNS-форвардер контейнера на хост
 - `--health-port 8081` — опубликовать строгий эндпоинт `:8081/health` (возвращает `503`, пока не поднят хотя бы один туннель; `:8092/health` отвечает `200` как readiness check)
 - `--web-port 8092 --wg-port 51821` — сменить порты Web UI и UDP-туннеля
+- `--check-ports` — предварительно проверить занятость портов в Docker и на хосте (при обычной установке проверка выполняется автоматически)
 - `--dir /opt/amneziawg-docker` — каталог установки (по умолчанию `/opt/amneziawg-docker` от `root`, иначе `~/amneziawg-docker`)
 
 ### Ручной запуск через Docker Compose из клона

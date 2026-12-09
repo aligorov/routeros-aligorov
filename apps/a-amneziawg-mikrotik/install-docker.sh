@@ -96,6 +96,8 @@ Options:
   --tz TZ               Container timezone (default: system / ${DEFAULT_TZ})
   --ipv6                Force-enable IPv6 sysctls and AWG_ENABLE_IPV6=on
   --no-ipv6             Disable IPv6 sysctls and set AWG_ENABLE_IPV6=off
+  --check-ports         Check Docker and host ports for conflicts and exit
+  --skip-port-check     Skip preflight port conflict checks during install
   --no-start            Prepare files and image without starting the container
   -h, --help            Show this help
 
@@ -108,6 +110,10 @@ Examples:
 
   # Build from Git sources using host build network & Alpine mirror:
   $(basename "$0") --mode build --build-network host --apk-mirror https://mirror.yandex.ru/mirrors/alpine --no-ipv6
+
+  # Check whether default Docker/host ports (or custom ports) are free:
+  $(basename "$0") --check-ports
+  $(basename "$0") --check-ports --web-port 8092 --wg-port 51821 --dns-port 53
 EOF
 }
 
@@ -178,6 +184,351 @@ make_temp_file() {
   tmp="$(mktemp "$1")"
   TMP_FILES+=("$tmp")
   printf '%s\n' "$tmp"
+}
+
+strip_ip_addr() {
+  local ip="$1"
+  ip="${ip#\[}"
+  ip="${ip%\]}"
+  ip="${ip%%%*}"
+  printf '%s\n' "$ip"
+}
+
+ip_overlaps() {
+  local w b
+  w="$(strip_ip_addr "$1")"
+  b="$(strip_ip_addr "$2")"
+
+  if [[ -z "$w" || "$w" == "*" ]]; then
+    return 0
+  fi
+  if [[ "$w" == "0.0.0.0" ]]; then
+    [[ -z "$b" || "$b" == "*" || "$b" == "0.0.0.0" || "$b" == "::" || "$b" != *:* ]]
+    return $?
+  fi
+  if [[ "$w" == "::" ]]; then
+    [[ -z "$b" || "$b" == "*" || "$b" == "::" || "$b" == "0.0.0.0" || "$b" == *:* ]]
+    return $?
+  fi
+  if [[ "$w" == *:* ]]; then
+    [[ -z "$b" || "$b" == "*" || "$b" == "::" || "$b" == "$w" ]]
+    return $?
+  fi
+  [[ -z "$b" || "$b" == "*" || "$b" == "0.0.0.0" || "$b" == "::" || "$b" == "$w" ]]
+}
+
+collect_docker_port_bindings() {
+  local project="$1" container="$2"
+  local cids line
+  local -a cids_arr=()
+  cids="$(docker ps -q 2>/dev/null || true)"
+  [[ -n "$cids" ]] || return 0
+
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && cids_arr+=("$line")
+  done <<< "$cids"
+  [[ ${#cids_arr[@]} -gt 0 ]] || return 0
+
+  docker inspect -f '{{.Name}}|{{.Config.Image}}|{{with .Config.Labels}}{{index . "com.docker.compose.project"}}{{end}}|{{with .Config.Labels}}{{index . "com.docker.compose.service"}}{{end}}|{{range $p, $bs := .NetworkSettings.Ports}}{{if $bs}}{{range $bs}}{{$p}}={{.HostIp}}:{{.HostPort}};{{end}}{{end}}{{end}}' "${cids_arr[@]}" 2>/dev/null | \
+    while IFS= read -r line; do
+      local c_name c_image c_project c_service ports_raw is_own=0
+      IFS='|' read -r c_name c_image c_project c_service ports_raw <<< "$line"
+      c_name="${c_name#/}"
+      if [[ ( -n "$c_project" && "$c_project" == "$project" && "$c_service" == "amneziawg" ) || \
+            ( -z "$c_project" && "$c_name" == "$container" ) ]]; then
+        is_own=1
+      fi
+      [[ -n "$ports_raw" ]] || continue
+      local entry_list entry proto host_part host_port host_ip
+      entry_list="$ports_raw"
+      while [[ -n "$entry_list" ]]; do
+        entry="${entry_list%%;*}"
+        if [[ "$entry_list" == *";"* ]]; then
+          entry_list="${entry_list#*;}"
+        else
+          entry_list=""
+        fi
+        [[ -n "$entry" && "$entry" == *"="* ]] || continue
+        proto="${entry%%=*}"
+        proto="${proto##*/}"
+        host_part="${entry#*=}"
+        host_port="${host_part##*:}"
+        host_ip="${host_part%:*}"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$is_own" "$c_name" "$c_image" "$host_ip" "$host_port" "$proto"
+      done
+    done
+}
+
+check_container_name_conflict() {
+  local project="$1" container="$2"
+  docker info >/dev/null 2>&1 || return 0
+  local line c_name c_project c_service c_status
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    IFS='|' read -r c_name c_project c_service c_status <<< "$line"
+    if [[ "$c_name" == "$container" && -n "$c_project" && "$c_project" != "$project" ]]; then
+      printf 'Docker container name "%s" (%s) is already owned by compose project "%s"\n' "$c_name" "$c_status" "$c_project"
+      return 1
+    fi
+  done < <(docker ps -a --filter "name=^/${container}$" --format '{{.Names}}|{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.service"}}|{{.Status}}' 2>/dev/null || true)
+  return 0
+}
+
+parse_ss_output() {
+  local proto="$1" target_port="$2"
+  awk -v want_proto="$proto" -v want_port="$target_port" '
+    {
+      if ($1 == "tcp" || $1 == "udp") {
+        st = $2; addr = $5; proc_start = 7
+      } else {
+        st = $1; addr = $4; proc_start = 6
+      }
+      if (want_proto == "tcp" && st != "LISTEN") next
+      if (want_proto == "udp" && st != "UNCONN") next
+      if (!match(addr, /:[0-9]+$/)) next
+      p = substr(addr, RSTART + 1)
+      if (p != want_port) next
+      ip = substr(addr, 1, RSTART - 1)
+      gsub(/^\[|\]$/, "", ip)
+      sub(/%.*$/, "", ip)
+      if (ip == ":::" ) ip = "::"
+      owner = ""
+      for (i = proc_start; i <= NF; i++) {
+        owner = (owner == "" ? $i : owner " " $i)
+      }
+      print ip "\t" owner
+    }
+  '
+}
+
+parse_proc_net() {
+  local proc_file="$1" target_state="$2" target_port="$3" is_v6="$4"
+  awk -v want_st="$target_state" -v want_port="$target_port" -v is_v6="$is_v6" '
+    function hex2dec(s,   i, ch, n, v) {
+      s = toupper(s)
+      v = 0
+      for (i = 1; i <= length(s); i++) {
+        ch = substr(s, i, 1)
+        n = index("0123456789ABCDEF", ch) - 1
+        if (n < 0) return -1
+        v = v * 16 + n
+      }
+      return v
+    }
+    NR == 1 { next }
+    {
+      if (toupper($4) != want_st) next
+      split($2, parts, ":")
+      if (length(parts[2]) == 0) next
+      p = hex2dec(parts[2])
+      if (p != want_port) next
+      h = toupper(parts[1])
+      if (is_v6 == 1) {
+        if (h == "00000000000000000000000000000000") {
+          ip = "::"
+        } else if (h == "00000000000000000000000001000000" || h == "00000000000000000000000000000001") {
+          ip = "::1"
+        } else if (substr(h, 1, 24) == "0000000000000000FFFF0000" || substr(h, 1, 24) == "00000000000000000000FFFF") {
+          ip = hex2dec(substr(h, 31, 2)) "." hex2dec(substr(h, 29, 2)) "." hex2dec(substr(h, 27, 2)) "." hex2dec(substr(h, 25, 2))
+        } else {
+          ip = h
+        }
+      } else {
+        ip = hex2dec(substr(h, 7, 2)) "." hex2dec(substr(h, 5, 2)) "." hex2dec(substr(h, 3, 2)) "." hex2dec(substr(h, 1, 2))
+      }
+      print ip "\t"
+    }
+  ' "$proc_file"
+}
+
+parse_lsof_output() {
+  local target_port="$1"
+  awk -v want_port="$target_port" '
+    /^c/ { cmd = substr($0, 2); next }
+    /^n/ {
+      addr = substr($0, 2)
+      if (index(addr, "->") > 0) next
+      if (!match(addr, /:[0-9]+$/)) next
+      p = substr(addr, RSTART + 1)
+      if (p != want_port) next
+      ip = substr(addr, 1, RSTART - 1)
+      gsub(/^\[|\]$/, "", ip)
+      sub(/%.*$/, "", ip)
+      print ip "\t" cmd
+    }
+  '
+}
+
+collect_host_listeners() {
+  local proto="$1" port="$2"
+  if command -v ss >/dev/null 2>&1; then
+    if [[ "$proto" == "tcp" ]]; then
+      (ss -H -l -n -t -p 2>/dev/null || ss -H -l -n -t 2>/dev/null || true) | parse_ss_output tcp "$port"
+    else
+      (ss -H -a -n -u -p 2>/dev/null || ss -H -a -n -u 2>/dev/null || true) | parse_ss_output udp "$port"
+    fi
+    return 0
+  fi
+
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    local st="0A"
+    [[ "$proto" == "udp" ]] && st="07"
+    [[ -r "/proc/net/${proto}" ]] && parse_proc_net "/proc/net/${proto}" "$st" "$port" 0
+    [[ -r "/proc/net/${proto}6" ]] && parse_proc_net "/proc/net/${proto}6" "$st" "$port" 1
+    return 0
+  fi
+
+  if command -v lsof >/dev/null 2>&1; then
+    if [[ "$proto" == "tcp" ]]; then
+      lsof -nP -iTCP:"$port" -sTCP:LISTEN -F cn 2>/dev/null | parse_lsof_output "$port"
+    else
+      lsof -nP -iUDP:"$port" -F cn 2>/dev/null | parse_lsof_output "$port"
+    fi
+  fi
+}
+
+check_ports() {
+  local project="$1" container="$2" bind_addr="$3" web_port="$4" wg_port="$5" \
+        health_port="$6" dns_port="$7" strict="$8" verbose="$9"
+
+  local conflicts=0
+  local docker_ok=0
+  local docker_bindings=""
+
+  if [[ -n "$health_port" && "$health_port" == "$web_port" ]]; then
+    printf '[CONFLICT] --web-port (%s) and --health-port (%s) use the same TCP port.\n' "$web_port" "$health_port" >&2
+    conflicts=$((conflicts + 1))
+  fi
+  if [[ -n "$dns_port" && "$dns_port" == "$web_port" ]]; then
+    printf '[CONFLICT] --web-port (%s) and --dns-port (%s) use the same TCP port.\n' "$web_port" "$dns_port" >&2
+    conflicts=$((conflicts + 1))
+  fi
+  if [[ -n "$dns_port" && -n "$health_port" && "$dns_port" == "$health_port" ]]; then
+    printf '[CONFLICT] --health-port (%s) and --dns-port (%s) use the same TCP port.\n' "$health_port" "$dns_port" >&2
+    conflicts=$((conflicts + 1))
+  fi
+  if [[ -n "$dns_port" && "$dns_port" == "$wg_port" ]]; then
+    printf '[CONFLICT] --wg-port (%s) and --dns-port (%s) use the same UDP port.\n' "$wg_port" "$dns_port" >&2
+    conflicts=$((conflicts + 1))
+  fi
+
+  if docker info >/dev/null 2>&1; then
+    docker_ok=1
+    local name_err=""
+    if ! name_err="$(check_container_name_conflict "$project" "$container")"; then
+      printf '[CONFLICT] %s\n' "$name_err" >&2
+      conflicts=$((conflicts + 1))
+    fi
+    docker_bindings="$(collect_docker_port_bindings "$project" "$container" || true)"
+  else
+    warn "Docker daemon unavailable during port check; checking host sockets only."
+  fi
+
+  local specs="${web_port}|tcp|Web UI and /health
+${wg_port}|udp|AmneziaWG UDP tunnel"
+  if [[ -n "$health_port" ]]; then
+    specs="${specs}
+${health_port}|tcp|Strict tunnel /health (8081)"
+  fi
+  if [[ -n "$dns_port" ]]; then
+    specs="${specs}
+${dns_port}|udp|Built-in DNS (UDP)
+${dns_port}|tcp|Built-in DNS (TCP)"
+  fi
+
+  local port proto label
+  while IFS='|' read -r port proto label; do
+    [[ -n "$port" ]] || continue
+    local own_matched=0 other_matched=0 port_conflict=0
+    local own_ips=""
+
+    if [[ -n "$docker_bindings" ]]; then
+      local row is_own c_name c_image h_ip h_port h_proto
+      while IFS=$'\t' read -r is_own c_name c_image h_ip h_port h_proto; do
+        [[ -n "$h_port" && "$h_port" == "$port" && "$h_proto" == "$proto" ]] || continue
+        if [[ "$is_own" -eq 1 ]]; then
+          own_ips="${own_ips}
+${h_ip:-*}"
+        fi
+        ip_overlaps "$bind_addr" "$h_ip" || continue
+        if [[ "$is_own" -eq 1 ]]; then
+          own_matched=1
+        else
+          other_matched=1
+          port_conflict=1
+          conflicts=$((conflicts + 1))
+          printf '[CONFLICT] Port %s/%s (%s) is already published by Docker container "%s" (%s) on %s:%s\n' \
+            "$port" "$proto" "$label" "$c_name" "$c_image" "${h_ip:-0.0.0.0}" "$h_port" >&2
+        fi
+      done <<< "$docker_bindings"
+    fi
+
+    if [[ "$other_matched" -eq 0 ]]; then
+      local listeners lip owner seen_host=""
+      listeners="$(collect_host_listeners "$proto" "$port" || true)"
+      if [[ -n "$listeners" ]]; then
+        while IFS=$'\t' read -r lip owner; do
+          [[ -n "$lip" || -n "$owner" ]] || continue
+          ip_overlaps "$bind_addr" "$lip" || continue
+
+          # Skip host listener if our own container already binds this exact address/wildcard.
+          local covered_by_own=0 oip
+          if [[ -n "$own_ips" ]]; then
+            while IFS= read -r oip; do
+              [[ -n "$oip" ]] || continue
+              if ip_overlaps "$oip" "$lip" && ip_overlaps "$lip" "$oip"; then
+                covered_by_own=1
+                break
+              fi
+            done <<< "$own_ips"
+          fi
+          [[ "$covered_by_own" -eq 0 ]] || continue
+
+          local key="${lip}|${owner}"
+          if [[ "$seen_host" == *"|$key|"* ]]; then
+            continue
+          fi
+          seen_host="${seen_host}|${key}|"
+          port_conflict=1
+          conflicts=$((conflicts + 1))
+          printf '[CONFLICT] Port %s/%s (%s) is already in use on host at %s:%s%s\n' \
+            "$port" "$proto" "$label" "${lip:-*}" "$port" "${owner:+ (${owner})}" >&2
+        done <<< "$listeners"
+      fi
+    fi
+
+    if [[ "$verbose" -eq 1 && "$port_conflict" -eq 0 ]]; then
+      local bind_disp="${bind_addr:-0.0.0.0}"
+      if [[ "$own_matched" -eq 1 ]]; then
+        printf '[OK] %s:%s/%s (%s) — in use by current project container "%s"\n' \
+          "$bind_disp" "$port" "$proto" "$label" "$container"
+      else
+        printf '[OK] %s:%s/%s (%s) — free\n' "$bind_disp" "$port" "$proto" "$label"
+      fi
+    fi
+  done <<< "$specs"
+
+  if [[ "$verbose" -eq 1 && "$docker_ok" -eq 1 ]]; then
+    local active_ports
+    active_ports="$(docker ps --format '  - {{.Names}} ({{.Image}}): {{if .Ports}}{{.Ports}}{{else}}no published ports{{end}}' 2>/dev/null || true)"
+    if [[ -n "$active_ports" ]]; then
+      printf '\nActive Docker containers and published ports:\n%s\n' "$active_ports"
+    else
+      printf '\nActive Docker containers: none\n'
+    fi
+  fi
+
+  if [[ "$conflicts" -gt 0 ]]; then
+    if [[ "$strict" -eq 1 ]]; then
+      die "Detected ${conflicts} port/container conflict(s). Free those ports or pass --web-port / --wg-port / --health-port / --dns-port / --bind (or --skip-port-check to ignore)."
+    fi
+    return 1
+  fi
+
+  if [[ "$verbose" -eq 0 ]]; then
+    info "Port availability check passed."
+  fi
+  return 0
 }
 
 check_prereqs() {
@@ -356,7 +707,7 @@ wait_for_ready() {
 main() {
   local install_dir repo_url branch project container mode image_tag platform \
         web_port wg_port health_port dns_port bind_addr tz ipv6_mode start_stack \
-        apk_mirror build_network container_explicit=0
+        apk_mirror build_network check_ports_only skip_port_check container_explicit=0
 
   install_dir="${AWG_INSTALL_DIR:-$(default_install_dir)}"
   repo_url="${AWG_REPO_URL:-$DEFAULT_REPO_URL}"
@@ -380,6 +731,8 @@ main() {
   ipv6_mode="${AWG_IPV6_MODE:-$DEFAULT_IPV6_MODE}"
   apk_mirror="${AWG_APK_MIRROR:-}"
   build_network="${AWG_BUILD_NETWORK:-}"
+  check_ports_only=0
+  skip_port_check=0
   start_stack=1
 
   while [[ $# -gt 0 ]]; do
@@ -418,6 +771,8 @@ main() {
       --tz) [[ $# -ge 2 ]] || die "Missing value for --tz"; tz="$2"; shift 2 ;;
       --ipv6) ipv6_mode="on"; shift ;;
       --no-ipv6) ipv6_mode="off"; shift ;;
+      --check-ports) check_ports_only=1; shift ;;
+      --skip-port-check) skip_port_check=1; shift ;;
       --no-start) start_stack=0; shift ;;
       -h|--help) usage; exit 0 ;;
       *) die "Unknown option: $1 (use --help for usage)" ;;
@@ -449,7 +804,23 @@ main() {
   esac
   validate_identifier "image tag" "$image_tag"
 
+  if [[ "$check_ports_only" -eq 1 ]]; then
+    if check_ports "$project" "$container" "$bind_addr" "$web_port" "$wg_port" "$health_port" "$dns_port" 0 1; then
+      exit 0
+    fi
+    exit 1
+  fi
+
   check_prereqs "$start_stack"
+
+  if [[ "$skip_port_check" -eq 0 ]]; then
+    if [[ "$start_stack" -eq 1 ]]; then
+      check_ports "$project" "$container" "$bind_addr" "$web_port" "$wg_port" "$health_port" "$dns_port" 1 0
+    else
+      check_ports "$project" "$container" "$bind_addr" "$web_port" "$wg_port" "$health_port" "$dns_port" 0 0 || \
+        warn "Port conflicts detected (continuing because --no-start is set)."
+    fi
+  fi
 
   if [[ -d "$repo_url" ]]; then
     repo_url="$(cd -- "$repo_url" && pwd -P)"
@@ -533,6 +904,9 @@ main() {
     display_host="<host-ip>"
   fi
 
+  local docker_ports
+  docker_ports="$(docker port "$container" 2>/dev/null | sed 's/^/  Docker port : /' || true)"
+
   printf '\n'
   info "A-amneziawg-mikrotik is running and ready."
   printf '  Install dir : %s\n' "$install_dir"
@@ -546,6 +920,9 @@ main() {
     printf '  DNS listener: %s:%s (udp/tcp)\n' "$display_host" "$dns_port"
   fi
   printf '  AWG UDP port: %s/udp\n' "$wg_port"
+  if [[ -n "$docker_ports" ]]; then
+    printf '%s\n' "$docker_ports"
+  fi
   printf '\n'
   printf 'Useful commands:\n'
   printf '  cd "%s" && docker compose ps\n' "$install_dir"
