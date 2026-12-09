@@ -2,15 +2,18 @@ ARG GO_VERSION=1.25-alpine3.21
 ARG ALPINE_VERSION=3.21
 ARG AWG_GO_REF=v3.1.20260828
 ARG AWG_TOOLS_REF=v3.1.20260812
+ARG ALPINE_MIRROR=""
 
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION} AS build-go
 ARG TARGETOS
 ARG TARGETARCH
 ARG TARGETVARIANT
 ARG AWG_GO_REF
+ARG ALPINE_MIRROR=""
 
 WORKDIR /src
-RUN apk add --no-cache git make bash
+RUN { [ -z "$ALPINE_MIRROR" ] || sed -i "s|https://dl-cdn.alpinelinux.org/alpine|${ALPINE_MIRROR%/}|g; s|http://dl-cdn.alpinelinux.org/alpine|${ALPINE_MIRROR%/}|g" /etc/apk/repositories; } && \
+    apk add --no-cache git make bash
 RUN git clone --depth=1 --branch "${AWG_GO_REF}" https://github.com/amnezia-vpn/amneziawg-go.git
 RUN set -eux; \
     GOARM=""; \
@@ -41,15 +44,19 @@ RUN set -eux; \
 
 FROM golang:${GO_VERSION} AS build-tools
 ARG AWG_TOOLS_REF
+ARG ALPINE_MIRROR=""
 
 WORKDIR /src
-RUN apk add --no-cache git make bash build-base linux-headers
+RUN { [ -z "$ALPINE_MIRROR" ] || sed -i "s|https://dl-cdn.alpinelinux.org/alpine|${ALPINE_MIRROR%/}|g; s|http://dl-cdn.alpinelinux.org/alpine|${ALPINE_MIRROR%/}|g" /etc/apk/repositories; } && \
+    apk add --no-cache git make bash build-base linux-headers
 RUN git clone --depth=1 --branch "${AWG_TOOLS_REF}" https://github.com/amnezia-vpn/amneziawg-tools.git
 RUN cd /src/amneziawg-tools/src && make && strip wg
 
 FROM alpine:${ALPINE_VERSION}
+ARG ALPINE_MIRROR=""
 
-RUN apk add --no-cache bash ca-certificates iptables iptables-legacy openresolv iproute2 && \
+RUN { [ -z "$ALPINE_MIRROR" ] || sed -i "s|https://dl-cdn.alpinelinux.org/alpine|${ALPINE_MIRROR%/}|g; s|http://dl-cdn.alpinelinux.org/alpine|${ALPINE_MIRROR%/}|g" /etc/apk/repositories; } && \
+    apk add --no-cache bash ca-certificates iptables iptables-legacy openresolv iproute2 && \
     rm -f /usr/sbin/iptables /usr/sbin/iptables-save /usr/sbin/iptables-restore && \
     ln -s /usr/sbin/iptables-legacy /usr/sbin/iptables && \
     ln -s /usr/sbin/iptables-legacy-save /usr/sbin/iptables-save && \

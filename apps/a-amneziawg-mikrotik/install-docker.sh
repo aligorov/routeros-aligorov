@@ -6,7 +6,7 @@ DEFAULT_REPO_URL="https://github.com/aligorov/routeros-aligorov.git"
 DEFAULT_BRANCH="main"
 DEFAULT_PROJECT="amneziawg-docker"
 DEFAULT_CONTAINER="amneziawg-mikrotik"
-DEFAULT_MODE="build"
+DEFAULT_MODE="pull"
 DEFAULT_IMAGE_TAG="stable"
 DEFAULT_WEB_PORT="8092"
 DEFAULT_WG_PORT="51821"
@@ -79,10 +79,12 @@ Options:
   --dir PATH            Install directory (default: /opt/amneziawg-docker as root, ~/amneziawg-docker otherwise)
   --repo URL            Git repository URL or local path (default: ${DEFAULT_REPO_URL})
   --branch BRANCH       Git branch or tag (default: ${DEFAULT_BRANCH})
-  --mode MODE           build | pull (default: ${DEFAULT_MODE})
+  --mode MODE           pull | build (default: ${DEFAULT_MODE})
+                          pull:  pull prebuilt multi-arch image from GHCR (recommended, fast)
                           build: build Docker image locally from Git sources
-                          pull:  pull prebuilt multi-arch image from GHCR
   --tag TAG             GHCR image tag for --mode pull (default: ${DEFAULT_IMAGE_TAG})
+  --apk-mirror URL      Alpine APK mirror URL for --mode build (e.g. http://dl-cdn.alpinelinux.org/alpine or https://mirror.yandex.ru/mirrors/alpine)
+  --build-network NET   Docker build network mode for --mode build (e.g. host)
   --platform PLATFORM   Target Docker platform, e.g. linux/amd64 or linux/arm64 (default: host arch)
   --project NAME        Docker Compose project name (default: ${DEFAULT_PROJECT})
   --name NAME           Container name (default: ${DEFAULT_CONTAINER}, or project name when --project differs)
@@ -98,14 +100,14 @@ Options:
   -h, --help            Show this help
 
 Examples:
-  # Default x64/arm64 build from Git sources:
+  # Fast install from GHCR multi-arch image (x64 & arm64):
   $(basename "$0")
 
-  # Fast install from GHCR multi-arch image with optional DNS port 5353:
-  $(basename "$0") --mode pull --dns-port 5353
+  # Install with optional DNS port 5353 and Linux x64 explicit platform:
+  $(basename "$0") --platform linux/amd64 --dns-port 5353
 
-  # Explicit linux/amd64 build without IPv6 sysctls:
-  $(basename "$0") --platform linux/amd64 --no-ipv6
+  # Build from Git sources using host build network & Alpine mirror:
+  $(basename "$0") --mode build --build-network host --apk-mirror https://mirror.yandex.ru/mirrors/alpine --no-ipv6
 EOF
 }
 
@@ -142,6 +144,12 @@ validate_tz() {
   local value="$1"
   [[ -n "$value" && "$value" =~ ^[a-zA-Z0-9._:+/-]+$ ]] || \
     die "Invalid timezone: '${value}'"
+}
+
+validate_apk_mirror() {
+  local value="$1"
+  [[ "$value" =~ ^https?://[a-zA-Z0-9._:/-]+$ ]] || \
+    die "Invalid --apk-mirror URL: '${value}'"
 }
 
 normalize_bind_addr() {
@@ -241,8 +249,13 @@ detect_ipv6() {
 }
 
 write_override_file() {
-  local override_file="$1" platform="$2" bind_addr="$3" health_port="$4" dns_port="$5"
-  if [[ -z "$platform" && -z "$health_port" && -z "$dns_port" ]]; then
+  local override_file="$1" platform="$2" bind_addr="$3" health_port="$4" dns_port="$5" \
+        mode="$6" apk_mirror="$7" build_network="$8"
+  local include_build=0
+  if [[ "$mode" == "build" && ( -n "$apk_mirror" || -n "$build_network" ) ]]; then
+    include_build=1
+  fi
+  if [[ -z "$platform" && -z "$health_port" && -z "$dns_port" && "$include_build" -eq 0 ]]; then
     rm -f -- "$override_file"
     return 1
   fi
@@ -258,6 +271,16 @@ write_override_file() {
     printf '  amneziawg:\n'
     if [[ -n "$platform" ]]; then
       printf '    platform: "%s"\n' "$platform"
+    fi
+    if [[ "$include_build" -eq 1 ]]; then
+      printf '    build:\n'
+      if [[ -n "$build_network" ]]; then
+        printf '      network: "%s"\n' "$build_network"
+      fi
+      if [[ -n "$apk_mirror" ]]; then
+        printf '      args:\n'
+        printf '        ALPINE_MIRROR: "%s"\n' "$apk_mirror"
+      fi
     fi
     if [[ -n "$health_port" || -n "$dns_port" ]]; then
       printf '    ports:\n'
@@ -333,7 +356,7 @@ wait_for_ready() {
 main() {
   local install_dir repo_url branch project container mode image_tag platform \
         web_port wg_port health_port dns_port bind_addr tz ipv6_mode start_stack \
-        container_explicit=0
+        apk_mirror build_network container_explicit=0
 
   install_dir="${AWG_INSTALL_DIR:-$(default_install_dir)}"
   repo_url="${AWG_REPO_URL:-$DEFAULT_REPO_URL}"
@@ -355,6 +378,8 @@ main() {
   bind_addr="${AWG_BIND_ADDR:-}"
   tz="$(default_tz)"
   ipv6_mode="${AWG_IPV6_MODE:-$DEFAULT_IPV6_MODE}"
+  apk_mirror="${AWG_APK_MIRROR:-}"
+  build_network="${AWG_BUILD_NETWORK:-}"
   start_stack=1
 
   while [[ $# -gt 0 ]]; do
@@ -369,6 +394,10 @@ main() {
       --mode) [[ $# -ge 2 ]] || die "Missing value for --mode"; mode="$2"; shift 2 ;;
       --tag=*) image_tag="${1#*=}"; shift ;;
       --tag) [[ $# -ge 2 ]] || die "Missing value for --tag"; image_tag="$2"; shift 2 ;;
+      --apk-mirror=*) apk_mirror="${1#*=}"; shift ;;
+      --apk-mirror) [[ $# -ge 2 ]] || die "Missing value for --apk-mirror"; apk_mirror="$2"; shift 2 ;;
+      --build-network=*) build_network="${1#*=}"; shift ;;
+      --build-network) [[ $# -ge 2 ]] || die "Missing value for --build-network"; build_network="$2"; shift 2 ;;
       --platform=*) platform="${1#*=}"; shift ;;
       --platform) [[ $# -ge 2 ]] || die "Missing value for --platform"; platform="$2"; shift 2 ;;
       --project=*) project="${1#*=}"; shift ;;
@@ -409,6 +438,8 @@ main() {
   [[ -z "$health_port" ]] || validate_port "health port" "$health_port"
   [[ -z "$dns_port" ]] || validate_port "dns port" "$dns_port"
   [[ -z "$platform" ]] || validate_platform "$platform"
+  [[ -z "$apk_mirror" ]] || validate_apk_mirror "$apk_mirror"
+  [[ -z "$build_network" ]] || validate_identifier "build network" "$build_network"
   validate_tz "$tz"
   bind_addr="$(normalize_bind_addr "$bind_addr")"
 
@@ -441,7 +472,7 @@ main() {
     warn "IPv6 disabled (mode: ${ipv6_mode} or host lacks /proc/sys/net/ipv6); configuring AWG_ENABLE_IPV6=off."
   fi
 
-  if write_override_file "$override_file" "$platform" "$bind_addr" "$health_port" "$dns_port"; then
+  if write_override_file "$override_file" "$platform" "$bind_addr" "$health_port" "$dns_port" "$mode" "$apk_mirror" "$build_network"; then
     compose_files="${compose_files}:${override_file}"
   fi
 

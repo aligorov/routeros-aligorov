@@ -173,21 +173,23 @@ printf '%s\n' '{"UI_LISTEN":":8080","AWG_ENABLE_IPV6":"on"}' | /usr/bin/awg-ctl 
 
 ### Быстрая установка из Git одной командой
 
-Сборка локального образа напрямую из исходников репозитория (подходит для x64 и ARM64; при отсутствии IPv6 на хосте автоматически выставляет `AWG_ENABLE_IPV6=off` и сохраняет volume `awg-config` при повторном запуске для обновления):
+По умолчанию скрипт клонирует/обновляет репозиторий в `/opt/amneziawg-docker/repo` (или `~/amneziawg-docker/repo`), скачивает готовый multi-arch образ с GHCR (`linux/amd64` и `linux/arm64`), при отсутствии IPv6 на хосте автоматически выставляет `AWG_ENABLE_IPV6=off` и сохраняет volume `awg-config` при повторном запуске для обновления:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/aligorov/routeros-aligorov/main/apps/a-amneziawg-mikrotik/install-docker.sh | bash
 ```
 
-Быстрый вариант без локальной компиляции (подтягивает готовый multi-arch образ с GHCR):
+Если нужно пересобрать образ локально из исходников в Git (в том числе с обходом блокировок/проблем `dl-cdn.alpinelinux.org` или bridge MTU во время `docker build`):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/aligorov/routeros-aligorov/main/apps/a-amneziawg-mikrotik/install-docker.sh | bash -s -- --mode pull
+curl -fsSL https://raw.githubusercontent.com/aligorov/routeros-aligorov/main/apps/a-amneziawg-mikrotik/install-docker.sh | bash -s -- --mode build --build-network host --apk-mirror https://mirror.yandex.ru/mirrors/alpine
 ```
 
 Дополнительные полезные флаги:
 
 - `--platform linux/amd64` — принудительно указать платформу x64
+- `--mode pull|build` — тянуть готовый образ с GHCR (по умолчанию) или собирать локально
+- `--apk-mirror URL` и `--build-network host` — альтернативное зеркало Alpine и host-сеть для этапа сборки (`--mode build`)
 - `--no-ipv6` — отключить IPv6 sysctl и `AWG_ENABLE_IPV6` (для серверов с `ipv6.disable=1`)
 - `--dns-port 53` (или `5353`) — опубликовать встроенный DNS-форвардер контейнера на хост
 - `--health-port 8081` — опубликовать строгий эндпоинт `:8081/health` (возвращает `503`, пока не поднят хотя бы один туннель; `:8092/health` отвечает `200` как readiness check)
