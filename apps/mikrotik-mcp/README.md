@@ -1,8 +1,8 @@
 # A-mikrotik-mcp
 
-Полнофункциональный мульти-роутерный **MCP-шлюз (`mikrotik-mcp-server` 3.0.3, Rust `FROM scratch` Edition)** для **MikroTik RouterOS 7.24+** по протоколам **REST API** (`/rest`) и **Binary API** (`8728`/`8729`), без использования SSH.
+Полнофункциональный мульти-роутерный **MCP-шлюз (`mikrotik-mcp-server` 3.0.4, Rust `FROM scratch` Edition)** для **MikroTik RouterOS 7.24+** по протоколам **REST API** (`/rest`) и **Binary API** (`8728`/`8729`), без использования SSH.
 
-- Образ: `ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:3.0.3` (`linux/arm64`, `linux/amd64`)
+- Образ: `ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:3.0.4` (`linux/arm64`, `linux/amd64`)
 - Образ в App Store: `ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:3` (релизы `3.x`)
 - База образа: `FROM scratch` + статический `musl`-бинарник с аллокатором `mimalloc`
 - Алиас последней версии: `ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:latest`
@@ -20,7 +20,7 @@
 
 **Apps → Update** загружает образ, указанный в YAML установленного приложения. Установки с образом `:3` получают релизы `3.x` после их публикации в этот тег. Файлы `release-*.yaml` сохраняют точную версию каждого релиза. [Руководство MikroTik](https://manual.mikrotik.com/docs/containers/apps/#update-restart-and-stop-apps)
 
-Установка с закреплённым образом `:3.0.0`, `:3.0.1`, `:3.0.2` или `:3.0.3` продолжает обновляться из этого тега, пока RouterOS не применит YAML с `:3` из каталога.
+Установка с закреплённым образом `:3.0.0`, `:3.0.1`, `:3.0.2`, `:3.0.3` или `:3.0.4` продолжает обновляться из этого тега, пока RouterOS не применит YAML с `:3` из каталога.
 
 Профили роутеров, настройки шлюза и хеши Bearer-токенов сохраняются в `/app/data/gateway.db`. При обновлении сохраните тома `mcp-data` и `mcp-config`. Настроенный шлюз продолжит принимать действующий Admin Bearer токен. Если в `3.0.0` был только автоматически созданный токен и ни одного роутера, после обновления откроется мастер настройки.
 
@@ -32,7 +32,7 @@
 ./apps/mikrotik-mcp/build-image.sh ../mcp_mikrotik --load -t local/mikrotik-mcp:db-local
 ```
 
-## Основные возможности v3.0.3
+## Основные возможности v3.0.4
 
 - **56 MCP-инструментов**: полное управление RouterOS 7.24+ через REST API и Binary API, аудит безопасности (0-100), автодискавери, снапшоты и откат, диагностика `/routing/route`, BGP/OSPF и STP/LACP, анализ changelog прошивок, управление `/app` и контейнерами, а также IDS-ремедиация (`mikrotik_ids_remediate`).
 - **Guarded Auto-Ban и интеграция с Suricata / CrowdSec / EveBox**: выделенная SQLite-база `/app/data/incidents.db`, эндпоинт `POST /api/ingest/alerts` (токен с ролью `ingest` и `ingestAllowedIps`), дедупликация всплесков, автопровижининг цепочек `mcp-ids-raw` / `Suricata_Quarantine` (IPv4 + IPv6) и опциональный автономный auto-ban (`idsAutoBanEnabled`) с fail-closed проверками (`My_IP`, `BF_Allowlist`, анти-спуфинг UDP, удаление активных FastTrack-соединений строго после добавления RAM-TTL правила `Suricata_Drop`).

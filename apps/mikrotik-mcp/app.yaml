@@ -1,5 +1,5 @@
 name: A-mikrotik-mcp
-descr: "MCP-шлюз нового поколения (v3.0.3) на Rust (FROM scratch) для RouterOS 7.24+ (REST API + Binary API over Streamable HTTP) — веб-настройка, 56 инструментов, аудит безопасности (0-100), автодискавери, снапшоты, диагностика (/routing/route, STP/LACP), анализ changelog, SQLite SSOT и Guarded Auto-Ban"
+descr: "MCP-шлюз нового поколения (v3.0.4) на Rust (FROM scratch) для RouterOS 7.24+ (REST API + Binary API over Streamable HTTP) — веб-настройка, 56 инструментов, аудит безопасности (0-100), автодискавери, снапшоты, диагностика (/routing/route, STP/LACP), анализ changelog, SQLite SSOT и Guarded Auto-Ban"
 page: https://github.com/aligorov/routeros-aligorov/tree/main/apps/mikrotik-mcp
 category: ai
 icon: icon.png
