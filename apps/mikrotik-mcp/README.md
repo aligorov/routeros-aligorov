@@ -1,9 +1,9 @@
 # A-mikrotik-mcp
 
-Полнофункциональный мульти-роутерный **MCP-шлюз (`mikrotik-mcp-server` 3.0.5, Rust `FROM scratch` Edition)** для **MikroTik RouterOS 7.24+** по протоколам **REST API** (`/rest`) и **Binary API** (`8728`/`8729`), без использования SSH.
+Полнофункциональный мульти-роутерный **MCP-шлюз (`mikrotik-mcp-server` 3.0.6, Rust `FROM scratch` Edition)** для **MikroTik RouterOS 7.24+** по протоколам **REST API** (`/rest`) и **Binary API** (`8728`/`8729`), без использования SSH.
 
 - Репозиторий кода и плагинов: [`aligorov/mikrotik-mcp-server`](https://github.com/aligorov/mikrotik-mcp-server)
-- Образ: `ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:3.0.5` (`linux/arm64`, `linux/amd64`)
+- Образ: `ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:3.0.6` (`linux/arm64`, `linux/amd64`)
 - Образ в App Store: `ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:3` (релизы `3.x`)
 - База образа: `FROM scratch` + статический `musl`-бинарник с аллокатором `mimalloc`
 - Алиас последней версии: `ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:latest`
@@ -17,11 +17,18 @@
 3. Нажмите **Test connection**, затем **Save setup**. Скопируйте выданный Admin Bearer токен. При следующем входе вставьте его в верхнее поле **MCP Bearer Token** и нажмите **Connect**. Этот же токен используется для подключения к `/mcp`.
 4. В **Settings & Routers** можно управлять роутерами, токенами и IP-фильтрами.
 
+## Сброс утерянного Admin Bearer-токена
+
+Настроенные роутеры и параметры шлюза в `gateway.db` при сбросе сохраняются:
+
+- **Через WinBox → Files (без shell, подходит для `FROM scratch` на RouterOS `/app`)**: создайте или загрузите пустой файл `reset-admin-token` в папку `mcp-data` приложения (`mcp-data/reset-admin-token`). В течение ~2 секунд (или сразу при открытии `/dashboard`) шлюз удалит триггер и запишет одноразовый код в `reset-code.txt`. Скачайте `reset-code.txt`, откройте `/dashboard` и задайте новый Admin Bearer-токен.
+- **Через Docker CLI**: `docker exec -it <container> /mikrotik-mcp-gateway --reset-admin-token` (живой контейнер подхватит новый токен автоматически без перезапуска; `--revoke-other-admins` отключает прочие admin-токены; `--token-stdin` читает токен из stdin).
+
 ## Данные и обновление
 
 **Apps → Update** загружает образ, указанный в YAML установленного приложения. Установки с образом `:3` получают релизы `3.x` после их публикации в этот тег. Файлы `release-*.yaml` сохраняют точную версию каждого релиза. [Руководство MikroTik](https://manual.mikrotik.com/docs/containers/apps/#update-restart-and-stop-apps)
 
-Установка с закреплённым образом `:3.0.0`, `:3.0.1`, `:3.0.2`, `:3.0.3`, `:3.0.4` или `:3.0.5` продолжает обновляться из этого тега, пока RouterOS не применит YAML с `:3` из каталога.
+Установка с закреплённым образом `:3.0.0`, `:3.0.1`, `:3.0.2`, `:3.0.3`, `:3.0.4`, `:3.0.5` или `:3.0.6` продолжает обновляться из этого тега, пока RouterOS не применит YAML с `:3` из каталога.
 
 Профили роутеров, настройки шлюза и хеши Bearer-токенов сохраняются в `/app/data/gateway.db`. При обновлении сохраните тома `mcp-data` и `mcp-config`. Настроенный шлюз продолжит принимать действующий Admin Bearer токен. Если в `3.0.0` был только автоматически созданный токен и ни одного роутера, после обновления откроется мастер настройки.
 
@@ -30,10 +37,12 @@
 Для локальной сборки из исходников используйте следующую команду.
 
 ```bash
-./apps/mikrotik-mcp/build-image.sh ../mcp_mikrotik --load -t local/mikrotik-mcp:3.0.5
+./apps/mikrotik-mcp/build-image.sh ../mcp_mikrotik --load -t local/mikrotik-mcp:3.0.6
 ```
 
-## Основные возможности v3.0.5
+## Основные возможности v3.0.6
+
+- **Сброс Admin Bearer-токена при доступе к контейнеру или `mcp-data`**: CLI-команды `--reset-admin-token` / `--reset-token-code` с live reload работающего шлюза через `PRAGMA data_version` и zero-shell триггер `reset-admin-token` → `reset-code.txt` для восстановления через `/dashboard`.
 
 - **56 MCP-инструментов**: полное управление RouterOS 7.24+ через REST API и Binary API, аудит безопасности (0-100), автодискавери, снапшоты и откат, диагностика `/routing/route`, BGP/OSPF и STP/LACP, анализ changelog прошивок, управление `/app` и контейнерами, а также IDS-ремедиация (`mikrotik_ids_remediate`).
 - **Гранулярный RBAC (6 ролей)**: наряду с `admin`, `readonly` и `ingest` поддерживаются узкоспециализированные роли `operator` (повседневная настройка сети/VPN/FW без доступа к политикам шлюза, пользователям RouterOS, PKI и AAA), `firewall-admin` (чтение флота + запись только firewall/IDS/incidents/snapshots/sniffer/safe-mode) и `vpn-operator` (чтение флота + запись только WireGuard/PPP/IPsec/ZeroTier/snapshots/sniffer/safe-mode) с автоматическим маскированием секретов для всех не-`admin` ролей и миграцией `gateway.db`.

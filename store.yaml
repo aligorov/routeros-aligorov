@@ -84,7 +84,7 @@
     relay-keys: {}
     relay-certs: {}
 - name: A-mikrotik-mcp
-  descr: MCP-шлюз нового поколения (v3.0.5) на Rust (FROM scratch) для RouterOS 7.24+
+  descr: MCP-шлюз нового поколения (v3.0.6) на Rust (FROM scratch) для RouterOS 7.24+
     (REST API + Binary API over Streamable HTTP) — 56 инструментов, аудит безопасности
     (0-100), гранулярный RBAC, MCP Elicitation, прогресс-стриминг, OTLP-трейсинг,
     автодискавери, снапшоты, SQLite SSOT и Guarded Auto-Ban
