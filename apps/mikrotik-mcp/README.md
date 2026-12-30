@@ -1,8 +1,9 @@
 # A-mikrotik-mcp
 
-Полнофункциональный мульти-роутерный **MCP-шлюз (`mikrotik-mcp-server` 3.0.4, Rust `FROM scratch` Edition)** для **MikroTik RouterOS 7.24+** по протоколам **REST API** (`/rest`) и **Binary API** (`8728`/`8729`), без использования SSH.
+Полнофункциональный мульти-роутерный **MCP-шлюз (`mikrotik-mcp-server` 3.0.5, Rust `FROM scratch` Edition)** для **MikroTik RouterOS 7.24+** по протоколам **REST API** (`/rest`) и **Binary API** (`8728`/`8729`), без использования SSH.
 
-- Образ: `ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:3.0.4` (`linux/arm64`, `linux/amd64`)
+- Репозиторий кода и плагинов: [`aligorov/mikrotik-mcp-server`](https://github.com/aligorov/mikrotik-mcp-server)
+- Образ: `ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:3.0.5` (`linux/arm64`, `linux/amd64`)
 - Образ в App Store: `ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:3` (релизы `3.x`)
 - База образа: `FROM scratch` + статический `musl`-бинарник с аллокатором `mimalloc`
 - Алиас последней версии: `ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server:latest`
@@ -20,7 +21,7 @@
 
 **Apps → Update** загружает образ, указанный в YAML установленного приложения. Установки с образом `:3` получают релизы `3.x` после их публикации в этот тег. Файлы `release-*.yaml` сохраняют точную версию каждого релиза. [Руководство MikroTik](https://manual.mikrotik.com/docs/containers/apps/#update-restart-and-stop-apps)
 
-Установка с закреплённым образом `:3.0.0`, `:3.0.1`, `:3.0.2`, `:3.0.3` или `:3.0.4` продолжает обновляться из этого тега, пока RouterOS не применит YAML с `:3` из каталога.
+Установка с закреплённым образом `:3.0.0`, `:3.0.1`, `:3.0.2`, `:3.0.3`, `:3.0.4` или `:3.0.5` продолжает обновляться из этого тега, пока RouterOS не применит YAML с `:3` из каталога.
 
 Профили роутеров, настройки шлюза и хеши Bearer-токенов сохраняются в `/app/data/gateway.db`. При обновлении сохраните тома `mcp-data` и `mcp-config`. Настроенный шлюз продолжит принимать действующий Admin Bearer токен. Если в `3.0.0` был только автоматически созданный токен и ни одного роутера, после обновления откроется мастер настройки.
 
@@ -29,16 +30,19 @@
 Для локальной сборки из исходников используйте следующую команду.
 
 ```bash
-./apps/mikrotik-mcp/build-image.sh ../mcp_mikrotik --load -t local/mikrotik-mcp:db-local
+./apps/mikrotik-mcp/build-image.sh ../mcp_mikrotik --load -t local/mikrotik-mcp:3.0.5
 ```
 
-## Основные возможности v3.0.4
+## Основные возможности v3.0.5
 
 - **56 MCP-инструментов**: полное управление RouterOS 7.24+ через REST API и Binary API, аудит безопасности (0-100), автодискавери, снапшоты и откат, диагностика `/routing/route`, BGP/OSPF и STP/LACP, анализ changelog прошивок, управление `/app` и контейнерами, а также IDS-ремедиация (`mikrotik_ids_remediate`).
-- **Guarded Auto-Ban и интеграция с Suricata / CrowdSec / EveBox**: выделенная SQLite-база `/app/data/incidents.db`, эндпоинт `POST /api/ingest/alerts` (токен с ролью `ingest` и `ingestAllowedIps`), дедупликация всплесков, автопровижининг цепочек `mcp-ids-raw` / `Suricata_Quarantine` (IPv4 + IPv6) и опциональный автономный auto-ban (`idsAutoBanEnabled`) с fail-closed проверками (`My_IP`, `BF_Allowlist`, анти-спуфинг UDP, удаление активных FastTrack-соединений строго после добавления RAM-TTL правила `Suricata_Drop`).
-- **SQLite SSOT (`gateway.db`)**: хранение профилей роутеров (включая раздельную учётную запись чтения), политик доступа (`admin` / `readonly` / `ingest`) и состояния шлюза. Аудит пишется в отдельный журнал.
-- **Контроль прав и аудит**: проверка Bearer-политики перед мутациями, выделенная очередь REST-запросов, опциональные маркеры `[MCP]` в логах RouterOS и отдельный `mcpdisk` лог.
-- **Graceful shutdown**: корректная обработка `SIGTERM` как PID 1, закрытие SQLite WAL без повреждения базы при обновлении контейнера в RouterOS.
+- **Гранулярный RBAC (6 ролей)**: наряду с `admin`, `readonly` и `ingest` поддерживаются узкоспециализированные роли `operator` (повседневная настройка сети/VPN/FW без доступа к политикам шлюза, пользователям RouterOS, PKI и AAA), `firewall-admin` (чтение флота + запись только firewall/IDS/incidents/snapshots/sniffer/safe-mode) и `vpn-operator` (чтение флота + запись только WireGuard/PPP/IPsec/ZeroTier/snapshots/sniffer/safe-mode) с автоматическим маскированием секретов для всех не-`admin` ролей и миграцией `gateway.db`.
+- **MCP Elicitation и стриминг прогресса (`notifications/progress`)**: интерактивное подтверждение рискованных изменений (`elicitation/create` для `mikrotik_fleet_execute`, `mikrotik_execute_script`, удаления правил firewall/маршрутизации/интерфейсов, действий питания, отзыва токенов и профилей; управляется флагами `elicitationEnabled` и `requireElicitationForRisky` в `/dashboard`) и уведомления о прогрессе долгих операций (`mikrotik_fleet_execute`, `mikrotik_packet_capture`, `mikrotik_export_config`, `mikrotik_security_audit`, `mikrotik_topology_map`, `mikrotik_torch`, `mikrotik_monitor_traffic`, `mikrotik_watch_logs`), включая доставку в `GET /mcp` SSE-поток.
+- **Опциональный OpenTelemetry OTLP/HTTP-трейсинг**: встроенный асинхронный экспортёр без внешних SDK-зависимостей (`POST .../v1/traces`) с поддержкой W3C `traceparent` (HTTP-заголовок и `_meta.traceparent`), SSRF-валидацией и настройкой эндпоинта/заголовков прямо в `/dashboard` и `mikrotik_manage_gateway_policy`.
+- **Guarded Auto-Ban и интеграция с Suricata / CrowdSec / EveBox**: выделенная SQLite-база `/app/data/incidents.db`, эндпоинт `POST /api/ingest/alerts` (токен с ролью `ingest` и `ingestAllowedIps`), дедупликация всплесков, автопровижининг цепочек `mcp-ids-raw` / `Suricata_Quarantine` (IPv4 + IPv6) и опциональный автономный auto-ban (`idsAutoBanEnabled`) с двусторонней проверкой UDP-потока или верифицированного решения CrowdSec, защитой `My_IP` / `BF_Allowlist` и очисткой FastTrack-соединений после добавления `Suricata_Drop`.
+- **SQLite SSOT (`gateway.db`) и устойчивость шлюза**: хранение профилей роутеров (включая раздельную учётную запись чтения), политик доступа, rate-limiting и CSP-защищённого `/dashboard`, буферизация аудита/инцидентов с повторами при сбоях, идемпотентные повторы webhook и безопасное переподключение Binary API после таймаута записи.
+- **Подключение плагинами за одну команду**: в репозитории шлюза поставляется бандл `plugins/mikrotik-mcp/` для Claude Code, Codex, Google Antigravity, Cursor и Gemini CLI (включая remote Streamable HTTP с scoped Bearer-токеном).
+- **Graceful shutdown**: корректная обработка `SIGTERM` как PID 1, сброс отложенных OTLP-спанов/вебхуков и закрытие SQLite WAL без повреждения базы при обновлении контейнера в RouterOS.
 
 ## Подготовка RouterOS перед запуском
 
